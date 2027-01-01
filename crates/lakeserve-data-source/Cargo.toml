@@ -1,7 +1,7 @@
 [package]
 name = "lakeserve-data-source"
 version = { workspace = true }
-description = "File data sources: Parquet, CSV, JSON, text, binary and Arrow"
+description = "File data sources: Parquet, CSV, JSON, Avro, text, binary and Arrow"
 edition = { workspace = true }
 rust-version = { workspace = true }
 license = { workspace = true }
@@ -12,6 +12,7 @@ publish = { workspace = true }
 workspace = true
 
 [dependencies]
+lakeserve-common = { path = "../lakeserve-common" }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
 lakeserve-function = { path = "../lakeserve-function" }
 lakeserve-memory = { path = "../lakeserve-memory" }
@@ -38,9 +39,11 @@ log = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true }
 arrow = { workspace = true }
+arrow-avro = { workspace = true }
 arrow-schema = { workspace = true }
 thiserror = { workspace = true }
 educe = { workspace = true }
+serde_json = { workspace = true }
 
 [build-dependencies]
 lakeserve-build-scripts = { path = "../lakeserve-build-scripts" }

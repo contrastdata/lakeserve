@@ -51,6 +51,7 @@ indexmap = { workspace = true }
 [dev-dependencies]
 lakeserve-function = { path = "../lakeserve-function" }
 lakeserve-maintenance = { path = "../lakeserve-maintenance" }
+apache-avro = { workspace = true, features = ["snappy"] }
 datasketches = { workspace = true }
 env_logger = { workspace = true }
 serde = { workspace = true }

@@ -43,11 +43,12 @@ use crate::resolver::state::PlanResolverState;
 
 /// The table functions that read files, as DuckDB names them, and the data source each reads;
 /// `read_files` reads the one its `format` argument or its files' extension names.
-const FILE_READ_FUNCTIONS: [(&str, Option<&str>); 5] = [
+const FILE_READ_FUNCTIONS: [(&str, Option<&str>); 6] = [
     ("read_files", None),
     ("read_parquet", Some("parquet")),
     ("read_csv", Some("csv")),
     ("read_json", Some("json")),
+    ("read_avro", Some("avro")),
     ("read_iceberg", Some("iceberg")),
 ];
 

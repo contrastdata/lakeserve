@@ -106,6 +106,10 @@ use lakeserve_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, SchemaEvolutionTimezoneMode,
     StructFieldMatching,
 };
+use lakeserve_data_source::formats::avro::schema::{AvroSchema, UnionNames};
+use lakeserve_data_source::formats::avro::source::{AvroReading, AvroSource};
+use lakeserve_data_source::formats::avro::writer::{AvroSink, codec_name};
+use lakeserve_data_source::formats::avro::{Matching, codec};
 use lakeserve_data_source::formats::binary::source::BinarySource;
 use lakeserve_data_source::formats::csv::CsvSource;
 use lakeserve_data_source::formats::noop::NoopSinkExec;

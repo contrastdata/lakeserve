@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use datafusion::common::{Result, plan_err};
 use lakeserve_data_source::formats::arrow::ArrowDataSource;
+use lakeserve_data_source::formats::avro::AvroDataSource;
 use lakeserve_data_source::formats::binary::BinaryDataSource;
 use lakeserve_data_source::formats::csv::CsvDataSource;
 use lakeserve_data_source::formats::json::JsonDataSource;
@@ -33,6 +34,7 @@ pub(crate) fn registry_with_sources(
 
 fn register_builtin_data_sources(registry: &DataSourceRegistry) -> Result<()> {
     registry.register_data_source(Arc::new(ArrowDataSource::default()))?;
+    registry.register_data_source(Arc::new(AvroDataSource::default()))?;
     registry.register_data_source(Arc::new(BinaryDataSource::default()))?;
     registry.register_data_source(Arc::new(CsvDataSource::default()))?;
     registry.register_data_source(Arc::new(JsonDataSource::default()))?;
@@ -83,22 +85,6 @@ mod tests {
         for name in ["noop", "text"] {
             assert!(registry.get_data_source(name).is_ok());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_avro_files_as_not_supported() -> Result<()> {
-        let registry = DataSourceRegistry::new();
-        register_builtin_data_sources(&registry)?;
-
-        let error = registry
-            .get_data_source("avro")
-            .err()
-            .map(|e| e.to_string());
-        assert_eq!(
-            error.as_deref(),
-            Some("Error during planning: Avro files are not supported as a data source: avro")
-        );
         Ok(())
     }
 }

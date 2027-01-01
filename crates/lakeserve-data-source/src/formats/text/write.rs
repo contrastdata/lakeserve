@@ -13,6 +13,7 @@ use lakeserve_function::scalar::text_files::TextFileWriter;
 use crate::error::{DataSourceError, DataSourceResult};
 use crate::formats::text::writer::TextSink;
 use crate::listing::source::{ListingSinkInput, WriteFormat};
+use crate::listing::utils::written_fields;
 
 /// Writes files whose rows are texts, in one of the formats of [`TextFileWriter`].
 #[derive(Debug, Clone)]
@@ -75,8 +76,8 @@ impl WriteFormat for TextFileWriteFormat {
         }
         let compression = FileCompressionType::from(self.compression);
         input.sink.file_extension = format!("{}{}", self.extension, compression.get_ext());
+        self.writer.check_columns(&written_fields(&input.sink))?;
         let sink = TextSink::new(input.sink, Arc::clone(&self.writer), self.compression);
-        self.writer.check_columns(&sink.written_fields())?;
         Ok(Arc::new(DataSinkExec::new(
             input.input,
             Arc::new(sink),

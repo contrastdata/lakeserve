@@ -1,0 +1,183 @@
+# References:
+#   - https://spark.apache.org/docs/latest/sql-data-sources-avro.html
+
+- key: path_glob_filter
+  description: |
+    A glob pattern to only include files with file names matching the pattern.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - path_glob_filter
+        - pathGlobFilter
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.path_glob_filter
+        - option.pathGlobFilter
+      parser: crate::options::parsers::parse_optional_string
+
+- key: avro_schema
+  description: |
+    A record schema in JSON. Records are read as this schema, by the rules with which Avro resolves
+    schemas: with its defaults for fields that a file lacks. A write uses it instead of the one that
+    follows from the columns.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+    - write
+  origins:
+    - type: option
+      keys:
+        - avro_schema
+        - avroSchema
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.avro_schema
+        - option.avroSchema
+      parser: crate::options::parsers::parse_optional_string
+
+- key: positional_field_matching
+  description: |
+    If true, match the columns of a given schema with the fields of the records by position
+    instead of name.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - positional_field_matching
+        - positionalFieldMatching
+      parser: crate::options::parsers::parse_bool
+    - type: table_property
+      keys:
+        - option.positional_field_matching
+        - option.positionalFieldMatching
+      parser: crate::options::parsers::parse_bool
+
+- key: enable_stable_identifiers_for_union_type
+  description: |
+    If true, name the fields of a union of several types after these types instead of their
+    positions.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - enable_stable_identifiers_for_union_type
+        - enableStableIdentifiersForUnionType
+      parser: crate::options::parsers::parse_bool
+    - type: table_property
+      keys:
+        - option.enable_stable_identifiers_for_union_type
+        - option.enableStableIdentifiersForUnionType
+      parser: crate::options::parsers::parse_bool
+
+- key: stable_identifier_prefix_for_union_type
+  description: |
+    What the names of the fields of a union start with if they are those of its types.
+  default:
+    value: "member_"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - stable_identifier_prefix_for_union_type
+        - stableIdentifierPrefixForUnionType
+      parser: crate::options::parsers::parse_string
+    - type: table_property
+      keys:
+        - option.stable_identifier_prefix_for_union_type
+        - option.stableIdentifierPrefixForUnionType
+      parser: crate::options::parsers::parse_string
+
+- key: compression
+  description: |
+    The compression of the blocks: `uncompressed`, `snappy`, `deflate`, `bzip2`, `xz` or `zstandard`.
+  default:
+    value: "snappy"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - compression
+        - codec
+      parser: crate::options::parsers::parse_string
+    - type: table_property
+      keys:
+        - option.compression
+        - option.codec
+      parser: crate::options::parsers::parse_string
+
+- key: record_name
+  description: |
+    The name of the record in the schema of a write.
+  default:
+    value: "topLevelRecord"
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - record_name
+        - recordName
+      parser: crate::options::parsers::parse_string
+    - type: table_property
+      keys:
+        - option.record_name
+        - option.recordName
+      parser: crate::options::parsers::parse_string
+
+- key: record_namespace
+  description: |
+    The namespace of the record in the schema of a write.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - record_namespace
+        - recordNamespace
+      parser: crate::options::parsers::parse_string
+    - type: table_property
+      keys:
+        - option.record_namespace
+        - option.recordNamespace
+      parser: crate::options::parsers::parse_string

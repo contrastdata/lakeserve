@@ -33,11 +33,11 @@ glob, on the local file system or S3 (see [where files are read from](#where-fil
 |---|---|---|
 | A path in quotes, whose extension names the format | `SELECT * FROM 'data/*.parquet'` | Experimental |
 | `read_files(path, ...)`, with the format from `format => '...'` or the extension | `read_files('data/', format => 'json')` | Experimental |
-| `read_parquet`, `read_csv`, `read_json`, `read_iceberg` | `read_csv('a.csv', 'b.csv', header => false)` | Experimental |
+| `read_parquet`, `read_csv`, `read_json`, `read_avro`, `read_iceberg` | `read_csv('a.csv', 'b.csv', header => false)` | Experimental |
 | ``<format>.`path` `` | ``SELECT * FROM csv.`data/a.csv` `` | Stable |
 
 - The extension names the format: `.parquet` and `.pq` Parquet, `.csv` CSV, `.tsv` CSV separated by
-  tabs, `.json`, `.jsonl` and `.ndjson` JSON, `.arrow`, `.feather` and `.ipc` Arrow,
+  tabs, `.json`, `.jsonl` and `.ndjson` JSON, `.avro` Avro, `.arrow`, `.feather` and `.ipc` Arrow,
   and `.txt`, `.text` and `.log` text. A compression suffix such as `.gz` is passed over
   (`events.csv.gz` is CSV). A path without one of these, such as a directory, needs
   `read_files(path, format => '...')`.
@@ -57,12 +57,13 @@ glob, on the local file system or S3 (see [where files are read from](#where-fil
 | `json` | Yes | Yes, newline-delimited | Experimental |
 | `text` | Yes | Yes | Stable |
 | `binaryFile` | Yes | No (error) | Stable |
-| `avro` | No (error) | No (error) | Not implemented |
+| `avro` | Yes | Yes | Experimental |
 | `arrow` | Yes | Yes | Experimental |
 | `noop` | No (error) | Yes, discards the rows | Experimental |
 
-Format names are case-insensitive. Spark's legacy JSON provider names, such as
-`org.apache.spark.sql.json`, mean `json`. Use `binaryFile`, not `binary`.
+Format names are case-insensitive. Spark's legacy provider names, such as
+`org.apache.spark.sql.json` and `com.databricks.spark.avro`, mean `json` and `avro`. Use
+`binaryFile`, not `binary`.
 
 ## Where files are read from
 
@@ -405,16 +406,44 @@ lines. More columns fail. Compressed files are recognized as for CSV.
 
 ## Avro
 
-Lakeserve does not read or write Avro files. These fail with "Avro files are not supported as a
-data source":
+Reads and writes Avro's container files, with the types that Spark gives them. Blocks of any codec
+of Avro are read, and a large file is read by several threads and servers.
 
-- `spark.read.format("avro")` and `df.write.format("avro")`, also with Spark's other Avro
-  provider names (`org.apache.spark.sql.avro`, `com.databricks.spark.avro`).
-- Any read or write of a table created with `USING avro`.
+The columns are the fields of the first file's records, which the files after it are matched with by
+name. A field that a file lacks is `NULL`. With a [`schema`](#reading-files-by-path) a field can be read
+as another type where that loses nothing: `INT` as `BIGINT` or `DOUBLE`, `FLOAT` as `DOUBLE`, a
+`DECIMAL` with more digits. Anything else fails with `AVRO_INCOMPATIBLE_READ_TYPE`.
 
-A path-style name such as ``avro.`s3://bucket/dir` `` is looked up as a table and fails because
-no such table exists. `from_avro`, `to_avro` and `schema_of_avro` are not implemented
-([SQL functions](sql-functions.md)). Avro manifests in Iceberg tables are unaffected.
+| Avro | Type |
+|---|---|
+| `int`, `long`, `float`, `double`, `boolean`, `string`, `bytes` | `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `BOOLEAN`, `STRING`, `BINARY` |
+| `date`, `decimal` | `DATE`, `DECIMAL` |
+| `timestamp-millis`, `timestamp-micros` | `TIMESTAMP` |
+| `local-timestamp-millis`, `local-timestamp-micros` | `TIMESTAMP_NTZ` |
+| `enum`, `fixed` | `STRING`, `BINARY` |
+| `record`, `array`, `map` | `STRUCT`, `ARRAY`, `MAP<STRING, ...>` |
+| A union with `null` | The other type |
+| A union of `int` and `long`, or of `float` and `double` | `BIGINT`, `DOUBLE` |
+| Another union | A `STRUCT` with a field for each type, of which one is not `NULL` |
+| Other logical types, such as `time-millis` and `uuid` | The type that stores them |
+
+A record that contains itself cannot be read. Writes have the schema that Spark writes. `VARIANT`,
+calendar intervals, `TIME` and maps whose keys are not strings cannot be written, nor columns whose
+names have other characters than letters, digits and `_`.
+
+| Property | Scope | Default | Meaning | Status |
+|---|---|---|---|---|
+| `avroSchema` (`avro_schema`) | Read, write | none | A schema in JSON. Records are read as it says, with its defaults for fields that a file lacks. A write uses it instead of the schema of the columns, for instance for an `enum`. | Experimental |
+| `positionalFieldMatching` (`positional_field_matching`) | Read | `false` | Matches columns with fields by position instead of name. | Experimental |
+| `enableStableIdentifiersForUnionType` (`enable_stable_identifiers_for_union_type`) | Read | `false` | Names the fields of a union after their types, as in `member_int`, instead of `member0`. | Experimental |
+| `stableIdentifierPrefixForUnionType` (`stable_identifier_prefix_for_union_type`) | Read | `member_` | What these names start with. | Experimental |
+| `pathGlobFilter` (`path_glob_filter`) | Read | none | Reads only files whose names match this glob pattern. | Experimental |
+| `compression` (`codec`) | Write | `snappy` | The codec of the blocks: `snappy`, `deflate`, `bzip2`, `xz`, `zstandard` or `uncompressed`. | Experimental |
+| `recordName` (`record_name`) | Write | `topLevelRecord` | The name of the record in the schema. | Experimental |
+| `recordNamespace` (`record_namespace`) | Write | none | The namespace of the record in the schema. | Experimental |
+
+`from_avro`, `to_avro` and `schema_of_avro` are [not implemented](sql-functions.md), nor are
+`avroSchemaUrl`, `recursiveFieldMaxDepth`, `mode` and `datetimeRebaseMode`, which are ignored.
 
 ## Arrow
 

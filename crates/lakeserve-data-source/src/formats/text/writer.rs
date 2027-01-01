@@ -19,6 +19,8 @@ use datafusion_datasource::write::orchestration::spawn_writer_tasks_and_join;
 use lakeserve_function::scalar::text_files::TextFileWriter;
 use object_store::ObjectStore;
 
+use crate::listing::utils::written_fields;
+
 struct TextSerializer {
     writer: Arc<TextFileWriter>,
     fields: Fields,
@@ -80,19 +82,6 @@ impl TextSink {
     pub fn compression(&self) -> CompressionTypeVariant {
         self.compression
     }
-
-    /// The columns of the files, which the directories of a partitioned write leave.
-    pub(crate) fn written_fields(&self) -> Fields {
-        let partitions = &self.config.table_partition_cols;
-        let fields = self.config.output_schema().fields().iter();
-        fields
-            .filter(|field| {
-                self.config.keep_partition_by_columns
-                    || !partitions.iter().any(|(name, _)| name == field.name())
-            })
-            .cloned()
-            .collect()
-    }
 }
 
 #[async_trait::async_trait]
@@ -110,7 +99,7 @@ impl FileSink for TextSink {
     ) -> Result<u64> {
         let serializer = Arc::new(TextSerializer {
             writer: Arc::clone(&self.writer),
-            fields: self.written_fields(),
+            fields: written_fields(&self.config),
         });
         spawn_writer_tasks_and_join(
             context,

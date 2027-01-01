@@ -57,6 +57,8 @@ message ExtendedPhysicalPlanNode {
     PartitionedUnionExecNode partitioned_union = 42;
     TextRowsExecNode text_rows = 43;
     TextColumnRowsExecNode text_column_rows = 44;
+    AvroExecNode avro = 45;
+    AvroSinkExecNode avro_sink = 46;
   }
 }
 
@@ -734,6 +736,16 @@ message TextExecNode {
   optional bytes line_sep = 4;
 }
 
+// A scan of Avro files
+message AvroExecNode {
+  bytes base_config = 1;
+  // The schema in JSON to read the records as, if it is not that of each file
+  optional string schema = 2;
+  // What the names of the fields of a union start with if they are those of its types
+  optional string union_prefix = 3;
+  bool positional = 4;
+}
+
 // A scan of text files with the options of Spark's reader of their format
 message TextRowsExecNode {
   bytes base_config = 1;
@@ -844,6 +856,16 @@ message TextSinkExecNode {
   string format = 7;
   repeated TextFileOption options = 8;
   string session_timezone = 9;
+}
+
+message AvroSinkExecNode {
+  bytes input = 1;
+  bytes base_config = 2;
+  bytes input_schema = 3;
+  optional PhysicalSortExprNodeCollection sort_order = 4;
+  // The schema of the records in JSON
+  string schema = 5;
+  string compression = 6;
 }
 
 message MergeCardinalityCheckExecNode {

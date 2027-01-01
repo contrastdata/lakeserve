@@ -437,6 +437,33 @@ impl RemoteExecutionCodec {
                 )?;
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
+            NodeKind::Avro(r#gen::AvroExecNode {
+                base_config,
+                schema,
+                union_prefix,
+                positional,
+            }) => {
+                let base_config = try_decode_message(&base_config)?;
+                let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let reading = AvroReading {
+                    schema: schema.as_deref().map(AvroSchema::parse).transpose()?,
+                    unions: match union_prefix {
+                        None => UnionNames::Position,
+                        Some(prefix) => UnionNames::Type(prefix),
+                    },
+                    matching: match positional {
+                        true => Matching::Position,
+                        false => Matching::Name,
+                    },
+                };
+                let source = parse_protobuf_file_scan_config(
+                    &base_config,
+                    &PhysicalPlanDecodeContext::new(ctx, self),
+                    proto_converter,
+                    Arc::new(AvroSource::new(table_schema, reading)),
+                )?;
+                Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
+            }
             NodeKind::Text(r#gen::TextExecNode {
                 base_config,
                 file_compression_type,
@@ -713,34 +740,37 @@ impl RemoteExecutionCodec {
                 )?;
                 let data_sink =
                     TextSink::new(file_sink_config, Arc::new(writer), compression_type_variant);
-                let physical_sort_expr_nodes = if let Some(sort_order) = sort_order {
-                    let physical_sort_expr_nodes: Vec<PhysicalSortExprNode> = sort_order
-                        .physical_sort_expr_nodes
-                        .iter()
-                        .map(|x| try_decode_message(x))
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(physical_sort_expr_nodes)
-                } else {
-                    None
-                };
-                let sort_order = physical_sort_expr_nodes
-                    .as_ref()
-                    .map(|physical_sort_expr_nodes| {
-                        parse_physical_sort_exprs(
-                            physical_sort_expr_nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &schema,
-                            proto_converter,
-                        )
-                        .map(|sort_exprs| {
-                            LexRequirement::new(sort_exprs.into_iter().map(Into::into))
-                        })
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.try_decode_sort_order(sort_order, &schema, ctx, proto_converter)?;
                 Ok(Arc::new(DataSinkExec::new(
                     input,
                     Arc::new(data_sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::AvroSink(r#gen::AvroSinkExecNode {
+                input,
+                base_config,
+                input_schema,
+                sort_order,
+                schema,
+                compression,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let input_schema = try_decode_schema(&input_schema)?;
+                let config: datafusion_proto::protobuf::FileSinkConfig =
+                    try_decode_message(&base_config)?;
+                let sink = AvroSink::try_new(
+                    FileSinkConfig::try_from(&config)?,
+                    AvroSchema::parse(&schema)?,
+                    codec(&compression)?,
+                )?;
+                let sort_order =
+                    self.try_decode_sort_order(sort_order, &input_schema, ctx, proto_converter)?;
+                Ok(Arc::new(DataSinkExec::new(
+                    input,
+                    Arc::new(sink),
                     sort_order,
                 )))
             }

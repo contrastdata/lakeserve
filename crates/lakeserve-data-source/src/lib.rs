@@ -1,4 +1,4 @@
-//! File data sources for Parquet, CSV, JSON, text, binary and Arrow files: [`listing`] resolves
+//! File data sources for Parquet, CSV, JSON, Avro, text, binary and Arrow files: [`listing`] resolves
 //! paths and globs to files, plans their scans and writes, and deletes files; [`formats`] holds
 //! each format and [`options`] their read and write options.
 

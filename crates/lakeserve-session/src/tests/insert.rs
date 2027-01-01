@@ -139,26 +139,6 @@ async fn insert_raises_spark_errors() -> Result<()> {
 }
 
 #[tokio::test]
-async fn avro_tables_are_rejected_as_not_supported() -> Result<()> {
-    let tables = Tables::new()?;
-    tables.create("t", "id BIGINT", "avro").await?;
-    for sql in ["INSERT INTO t VALUES (1)", "SELECT * FROM t"] {
-        let error = tables
-            .sql(sql)
-            .await
-            .err()
-            .ok_or_else(|| format!("{sql} succeeded"))?;
-        assert!(
-            error
-                .to_string()
-                .contains("Avro files are not supported as a data source: avro"),
-            "{sql}: {error}"
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn insert_converts_values_as_spark_casts_them() -> Result<()> {
     let tables = Tables::new()?;
     tables

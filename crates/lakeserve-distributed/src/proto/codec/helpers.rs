@@ -4,6 +4,28 @@
 use super::*;
 
 impl RemoteExecutionCodec {
+    /// The order of the rows that a sink takes.
+    pub(super) fn try_decode_sort_order(
+        &self,
+        sort_order: Option<r#gen::PhysicalSortExprNodeCollection>,
+        schema: &Schema,
+        ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Option<LexRequirement>> {
+        let Some(sort_order) = sort_order else {
+            return Ok(None);
+        };
+        let nodes = sort_order.physical_sort_expr_nodes.iter();
+        let nodes = nodes.map(|node| try_decode_message::<PhysicalSortExprNode>(node));
+        let order = parse_physical_sort_exprs(
+            &nodes.collect::<Result<Vec<_>>>()?,
+            &PhysicalPlanDecodeContext::new(ctx, self),
+            schema,
+            proto_converter,
+        )?;
+        Ok(LexRequirement::new(order.into_iter().map(Into::into)))
+    }
+
     #[expect(clippy::type_complexity)]
     pub(super) fn try_decode_cast_column_expr(
         &self,

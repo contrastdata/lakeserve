@@ -308,7 +308,7 @@ As in Spark, comparison and logical operators are listed as functions.
 | Function | Status | Notes |
 |---|---|---|
 | `current_path`, `java_method`, `reflect`, `try_reflect` | Not implemented | Spark's SQL path, and calls of JVM methods. |
-| `from_avro`, `to_avro`, `schema_of_avro`, `from_protobuf`, `to_protobuf` | Not implemented | Avro files are not supported as a data source either ([Avro](sql-data-sources.md#avro)). |
+| `from_avro`, `to_avro`, `schema_of_avro`, `from_protobuf`, `to_protobuf` | Not implemented | [Avro files](sql-data-sources.md#avro) can be read and written. |
 | `try_aes_encrypt` | Stable | Lakeserve extension: `aes_encrypt` that returns NULL instead of failing. |
 | `version` | Stable | Returns the Lakeserve version. |
 

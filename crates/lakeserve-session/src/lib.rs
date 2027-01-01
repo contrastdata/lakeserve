@@ -39,6 +39,7 @@ mod tests {
     mod aggregate_arguments;
     mod arguments_by_name;
     mod array_items;
+    mod avro_files;
 
     mod altered_views;
     mod batch_shapes;

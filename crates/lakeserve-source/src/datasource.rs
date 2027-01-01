@@ -604,19 +604,22 @@ impl DataSourceRegistry {
             .read()
             .map_err(|_| plan_datafusion_err!("data source registry poisoned"))?;
         let normalized = name.to_lowercase();
-        // Spark's legacy JSON provider names still occur in saved client configurations.
+        // Spark's legacy provider names still occur in saved client configurations.
         let canonical = match normalized.as_str() {
             "org.apache.spark.sql.json"
             | "org.apache.spark.sql.json.defaultsource"
             | "org.apache.spark.sql.execution.datasources.json"
             | "org.apache.spark.sql.execution.datasources.json.defaultsource"
             | "org.apache.spark.sql.execution.datasources.json.jsonfileformat" => "json",
+            "org.apache.spark.sql.avro"
+            | "org.apache.spark.sql.avro.avrofileformat"
+            | "com.databricks.spark.avro" => "avro",
             _ => &normalized,
         };
         sources
             .get(canonical)
             .cloned()
-            .ok_or_else(|| missing_data_source_error(name))
+            .ok_or_else(|| plan_datafusion_err!("No data source found for: {name}"))
     }
 
     /// [`DataSource::read_files_by`] of every data source.
@@ -679,20 +682,6 @@ impl DataSourceRegistry {
             .collect::<Vec<_>>();
         lake_sources.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         Ok(lake_sources)
-    }
-}
-
-fn missing_data_source_error(name: &str) -> datafusion::common::DataFusionError {
-    // Spark's Avro provider names, which Lakeserve rejects explicitly. Avro inside Iceberg
-    // tables (manifests and manifest lists) is unaffected.
-    match name.to_lowercase().as_str() {
-        "avro"
-        | "org.apache.spark.sql.avro"
-        | "org.apache.spark.sql.avro.avrofileformat"
-        | "com.databricks.spark.avro" => {
-            plan_datafusion_err!("Avro files are not supported as a data source: {name}")
-        }
-        _ => plan_datafusion_err!("No data source found for: {name}"),
     }
 }
 
@@ -940,29 +929,6 @@ mod tests {
             error,
             "Error during planning: No data source found for: unknown"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn avro_data_source_is_rejected_as_not_supported() -> std::result::Result<(), String> {
-        let registry = DataSourceRegistry::new();
-        for name in [
-            "avro",
-            "AVRO",
-            "org.apache.spark.sql.avro",
-            "com.databricks.spark.avro",
-        ] {
-            let error = match registry.get_data_source(name) {
-                Ok(_) => return Err(format!("expected {name} to be rejected")),
-                Err(error) => error.to_string(),
-            };
-            assert_eq!(
-                error,
-                format!(
-                    "Error during planning: Avro files are not supported as a data source: {name}"
-                )
-            );
-        }
         Ok(())
     }
 

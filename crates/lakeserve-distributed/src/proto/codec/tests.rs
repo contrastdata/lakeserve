@@ -1224,6 +1224,65 @@ fn test_round_trip_csv_source_preserves_compression_and_options() -> Result<()> 
 }
 
 #[test]
+fn test_round_trip_avro_source_and_sink() -> Result<()> {
+    use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    let round_trip = |plan: Arc<dyn ExecutionPlan>| {
+        let codec = RemoteExecutionCodec;
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+        crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)
+    };
+    let json = r#"{"type":"record","name":"r","fields":[{"name":"a","type":"long"}]}"#;
+    let schema = AvroSchema::parse(json)?;
+    let columns = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+    let url = datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+    for reading in [
+        AvroReading {
+            schema: None,
+            unions: UnionNames::Position,
+            matching: Matching::Name,
+        },
+        AvroReading {
+            schema: Some(schema.clone()),
+            unions: UnionNames::Type("m_".to_string()),
+            matching: Matching::Position,
+        },
+    ] {
+        let source = Arc::new(AvroSource::new(Arc::clone(&columns), reading.clone()));
+        let scan = FileScanConfigBuilder::new(url.clone(), source).build();
+        let decoded = round_trip(DataSourceExec::from_data_source(scan))?;
+        let source = decoded
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|scan| scan.downcast_to_file_source::<AvroSource>())
+            .map(|(_, source)| source.reading().clone());
+        assert_eq!(source, Some(reading));
+    }
+
+    let config = FileSinkConfig {
+        original_url: "file:///t/".to_string(),
+        object_store_url: url,
+        file_group: Default::default(),
+        table_paths: vec![ListingTableUrl::parse("file:///t/")?],
+        output_schema: Arc::clone(&columns),
+        table_partition_cols: vec![],
+        insert_op: datafusion::logical_expr::dml::InsertOp::Append,
+        keep_partition_by_columns: false,
+        file_extension: "xz.avro".to_string(),
+        file_output_mode: Default::default(),
+    };
+    let sink = AvroSink::try_new(config, schema.clone(), codec("xz")?)?;
+    let input = Arc::new(EmptyExec::new(columns));
+    let decoded = round_trip(Arc::new(DataSinkExec::new(input, Arc::new(sink), None)))?;
+    let sink = decoded
+        .downcast_ref::<DataSinkExec>()
+        .and_then(|plan| plan.sink().downcast_ref::<AvroSink>())
+        .map(|sink| (sink.schema().clone(), codec_name(sink.codec())));
+    assert_eq!(sink, Some((schema, "xz")));
+    Ok(())
+}
+
+#[test]
 fn test_remote_plan_round_trip_preserves_task_local_dynamic_filter_state() -> Result<()> {
     use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
     use datafusion::physical_plan::filter::FilterExec;

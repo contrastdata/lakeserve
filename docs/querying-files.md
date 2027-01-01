@@ -57,7 +57,7 @@ SELECT level, count(*) FROM 'logs/2026-*.jsonl.gz' GROUP BY level;
   SELECT * FROM read_parquet('a.parquet', 'b.parquet');
   ```
 
-  `read_files`, `read_parquet`, `read_csv`, `read_json` and `read_iceberg` take one or more paths,
+  `read_files`, `read_parquet`, `read_csv`, `read_json`, `read_avro` and `read_iceberg` take one or more paths,
   and their named arguments are the format's [read options](sql-data-sources.md).
 - **Where files are.** A path without a scheme is relative to the directory you run the command
   in. `s3://bucket/dir/` reads S3 with the credentials of the AWS environment (`AWS_PROFILE`,
@@ -233,4 +233,3 @@ redirect, or `INSERT OVERWRITE DIRECTORY`.
 | `URL names no single file` | A web server lists no files: name each file, or read the directory from S3. |
 | `no file at URL` | The server answered 404. URLs that need a query string, such as presigned links, are not supported yet. |
 | `a statement reads stdin, but nothing is piped to standard input` | Pipe the data in, or name a file instead of `stdin`. |
-| `Avro files are not supported` | Lakeserve does not read Avro; convert the files to Parquet. |

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use arrow_schema::FieldRef;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use datafusion::execution::cache::TableScopedPath;
 use datafusion::execution::cache::cache_manager::CachedFileList;
 use datafusion::logical_expr::utils::split_conjunction;
@@ -11,6 +11,7 @@ use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DataFusionError, GetExt, Result, internal_datafusion_err, plan_err};
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::file_compression_type::FileCompressionType;
+use datafusion_datasource::file_sink_config::FileSinkConfig;
 use datafusion_session::Session;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -356,6 +357,17 @@ pub fn remove_partition_collisions(
         .cloned()
         .collect::<Vec<_>>();
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// The columns of the files of a write, which the directories of a partitioned write leave.
+pub(crate) fn written_fields(config: &FileSinkConfig) -> Fields {
+    let partitions = &config.table_partition_cols;
+    let is_partition = |field: &FieldRef| partitions.iter().any(|(name, _)| name == field.name());
+    let fields = config.output_schema().fields().iter();
+    fields
+        .filter(|field| config.keep_partition_by_columns || !is_partition(field))
+        .cloned()
+        .collect()
 }
 
 /// DataFusion uses simple equalities as directory prefixes *before* it decodes

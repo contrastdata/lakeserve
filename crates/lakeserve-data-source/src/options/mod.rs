@@ -7,6 +7,7 @@ use crate::error::DataSourceResult;
 
 pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/parquet.rs"));
+    include!(concat!(env!("OUT_DIR"), "/options/avro.rs"));
     include!(concat!(env!("OUT_DIR"), "/options/csv.rs"));
     include!(concat!(env!("OUT_DIR"), "/options/json.rs"));
     include!(concat!(env!("OUT_DIR"), "/options/text.rs"));

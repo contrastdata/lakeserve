@@ -280,6 +280,26 @@ impl RemoteExecutionCodec {
                     NodeKind::InputFileMetadata(r#gen::InputFileMetadataExecNode {
                         projection_plan,
                     })
+                } else if let Some(avro_source) = file_source.downcast_ref::<AvroSource>() {
+                    let base_config = try_encode_message(serialize_file_scan_config(
+                        file_scan,
+                        self,
+                        proto_converter,
+                    )?)?;
+                    let AvroReading {
+                        schema,
+                        unions,
+                        matching,
+                    } = avro_source.reading();
+                    NodeKind::Avro(r#gen::AvroExecNode {
+                        base_config,
+                        schema: schema.as_ref().map(AvroSchema::json),
+                        union_prefix: match unions {
+                            UnionNames::Position => None,
+                            UnionNames::Type(prefix) => Some(prefix.clone()),
+                        },
+                        positional: *matching == Matching::Position,
+                    })
                 } else if let Some(text_source) = file_source.downcast_ref::<TextSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
@@ -507,6 +527,17 @@ impl RemoteExecutionCodec {
                     format: writer.format().to_string(),
                     options: text_file_options(writer.options()),
                     session_timezone: writer.session_timezone().to_string(),
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<AvroSink>() {
+                let config = datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())
+                    .map_err(|e| plan_datafusion_err!("failed to encode Avro sink: {e}"))?;
+                NodeKind::AvroSink(r#gen::AvroSinkExecNode {
+                    input,
+                    base_config: try_encode_message(config)?,
+                    input_schema: try_encode_schema(data_sink.schema().as_ref())?,
+                    sort_order,
+                    schema: sink.schema().json(),
+                    compression: codec_name(sink.codec()).to_string(),
                 })
             } else {
                 return plan_err!("unsupported data sink node: {data_sink:?}");

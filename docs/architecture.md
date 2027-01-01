@@ -201,7 +201,7 @@ README with the rules for adding to it, `lakeserve-common-datafusion` and `lakes
 | `lakeserve-catalog-memory` | In-memory catalog of table and view entries | `provider.rs` |
 | `lakeserve-catalog-system` | The read-only `system` catalog, read from the system store | `provider.rs`, `service.rs` |
 | `lakeserve-source` | Traits a data source implements: `DataSource`, `LakeSource` | `datasource.rs`, `lakesource.rs` |
-| `lakeserve-data-source` | Parquet, CSV, JSON, text, binary and Arrow files: listing, scans, writes, options | `listing/`, `formats/` |
+| `lakeserve-data-source` | Parquet, CSV, JSON, Avro, text, binary and Arrow files: listing, scans, writes, options | `listing/`, `formats/` |
 | `lakeserve-storage` | Reads from object stores: block cache, Parquet prefetch, decompressed pages, metadata caches | `block_cache/`, `parquet.rs` |
 | `lakeserve-object-store` | Per-URL S3, local and in-memory stores, wrapped in the server's layers | `registry.rs`, `layers/` |
 | `lakeserve-system-store` | In-process storage behind the system tables (memory or fjall) | `engine/`, `backend/` |
