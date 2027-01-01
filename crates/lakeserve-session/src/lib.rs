@@ -109,6 +109,7 @@ mod tests {
     mod overlay;
 
     mod modes;
+
     mod pivoting;
     mod pivots_after_aliases;
     mod plan_approval;
@@ -135,6 +136,7 @@ mod tests {
     mod sql_keywords;
 
     mod stack_rows;
+
     mod statistics_on_write;
     mod storage_credentials;
     mod stored_binary;
@@ -153,6 +155,8 @@ mod tests {
     mod unix_time;
 
     mod variant_casts;
+
+    mod unordered_types;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;

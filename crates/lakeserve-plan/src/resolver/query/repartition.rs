@@ -6,6 +6,7 @@ use lakeserve_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepar
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::check_distribution_key;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -60,6 +61,9 @@ impl PlanResolver<'_> {
         let (expr, input) = self
             .resolve_expressions_with_missing_inputs(partition_expressions, input, state)
             .await?;
+        for key in &expr {
+            check_distribution_key(key, input.schema())?;
+        }
         let (input, expr) = self.rewrite_partition_expressions(input, expr, state)?;
         let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(ExplicitRepartitionNode::new(

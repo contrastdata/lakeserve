@@ -9,6 +9,7 @@ use lakeserve_function::scalar::spark_cast::SparkCastMode;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::ordering::check_argument_types;
 
 /// What a function makes of a STRING argument.
 #[derive(Clone, Copy)]
@@ -144,7 +145,8 @@ pub(super) fn is_binary(data_type: &DataType) -> bool {
 
 impl PlanResolver<'_> {
     /// `arguments` of the built-in function or operator `name` with the casts that Spark adds
-    /// where one of them is a STRING. An aggregate does not cast the rows that `filter` excludes.
+    /// where one of them is a STRING. Refuses those of a type without the order that `name` needs.
+    /// An aggregate does not cast the rows that `filter` excludes.
     pub(super) fn cast_string_arguments(
         &self,
         name: &str,
@@ -157,6 +159,7 @@ impl PlanResolver<'_> {
             .iter()
             .map(|argument| argument.get_type(schema).ok())
             .collect::<Vec<_>>();
+        check_argument_types(name, &types)?;
         let has_string = types.iter().flatten().any(DataType::is_string);
         if !has_string
             && !types

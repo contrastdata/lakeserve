@@ -95,6 +95,18 @@ fn strings_from_binary() -> Result<()> {
             .await?;
         let query = "SELECT reverse(b), typeof(reverse(b)) FROM stored";
         assert_eq!(rows(&tables, true, query).await?, ["{73, string}"]);
+        for refused in [
+            // DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
+            "SELECT str_to_map(b) FROM stored",
+            // DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
+            "SELECT get_json_object(b, '$') FROM stored",
+            // DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
+            "SELECT mask(b) FROM stored",
+            // DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
+            "SELECT collate(b, 'UTF8_BINARY') FROM stored",
+        ] {
+            assert!(rows(&tables, true, refused).await.is_err(), "{refused}");
+        }
         Ok(())
     })
 }

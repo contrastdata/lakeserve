@@ -23,6 +23,7 @@ mod grouping;
 mod lambda;
 mod literal;
 mod misc;
+mod ordering;
 mod predicate;
 mod sort;
 mod string_arguments;
@@ -34,6 +35,9 @@ mod window;
 pub(super) use coercion::{Compared, ComparedBy, Comparison};
 pub(crate) use coercion::{
     Unified, Widening, cast_implicitly, common_type, unify, with_units_of, with_units_of_value,
+};
+pub(crate) use ordering::{
+    check_distinct_columns, check_distribution_key, check_grouping_key, check_order,
 };
 pub(crate) use predicate::coerce_comparison_predicate;
 

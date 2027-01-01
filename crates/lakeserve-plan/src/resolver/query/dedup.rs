@@ -5,6 +5,7 @@ use lakeserve_common::spec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::check_distinct_columns;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -28,11 +29,9 @@ impl PlanResolver<'_> {
             return Err(PlanError::todo("deduplicate within watermark"));
         }
         if !column_names.is_empty() && !all_columns_as_keys {
-            let on_expr: Vec<Expr> = self
-                .resolve_columns(schema, &column_names, state)?
-                .into_iter()
-                .map(Expr::Column)
-                .collect();
+            let on_expr = self.resolve_columns(schema, &column_names, state)?;
+            check_distinct_columns(&on_expr, schema, state)?;
+            let on_expr = on_expr.into_iter().map(Expr::Column).collect();
             let select_expr: Vec<Expr> = schema.columns().into_iter().map(Expr::Column).collect();
             Ok(LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(
                 on_expr,
@@ -41,6 +40,7 @@ impl PlanResolver<'_> {
                 Arc::new(input),
             )?)))
         } else if column_names.is_empty() && all_columns_as_keys {
+            check_distinct_columns(&schema.columns(), schema, state)?;
             if dataframe && !schema.fields().is_empty() {
                 let columns = schema
                     .columns()

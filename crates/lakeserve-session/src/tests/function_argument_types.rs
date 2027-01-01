@@ -157,6 +157,14 @@ fn nulls_without_a_type() -> Result<()> {
         ] {
             assert_eq!(rows(&tables, true, query).await?, expected, "{query}");
         }
+        for refused in [
+            // DATATYPE_MISMATCH.NULL_TYPE
+            "SELECT array_contains(array(v), v) FROM (SELECT NULL AS v)",
+            // DATATYPE_MISMATCH.NULL_TYPE
+            "SELECT array_position(array(v), v) FROM (SELECT NULL AS v)",
+        ] {
+            assert!(rows(&tables, true, refused).await.is_err(), "{refused}");
+        }
         Ok(())
     })
 }

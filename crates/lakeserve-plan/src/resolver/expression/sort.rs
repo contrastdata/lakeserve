@@ -1,10 +1,10 @@
 use datafusion_common::{Column, DFSchemaRef};
-use datafusion_expr::expr;
+use datafusion_expr::{ExprSchemable, expr};
 use lakeserve_common::spec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::{NamedExpr, check_order};
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -55,6 +55,10 @@ impl PlanResolver<'_> {
             }
             _ => self.resolve_expression(*child, schema, state).await?,
         };
+        // The type of a parameter of a lambda function is not known yet.
+        if let Ok(data_type) = expression.get_type(schema) {
+            check_order("sortorder", &data_type)?;
+        }
         Ok(Self::sort_with_options(
             expression,
             direction,

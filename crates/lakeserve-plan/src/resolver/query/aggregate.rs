@@ -38,7 +38,7 @@ use lakeserve_logical_plan::spark_partition_id::SparkPartitionIdNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::{NamedExpr, check_grouping_key};
 use crate::resolver::state::{AggregateState, PlanResolverState};
 use crate::resolver::tree::exists::ExistsRewriter;
 use crate::resolver::tree::explode::ExplodeRewriter;
@@ -242,6 +242,15 @@ impl PlanResolver<'_> {
         let (input, grouping, generator_replacements) =
             self.expand_grouping_generators(input, grouping, state)?;
         let schema = input.schema();
+        for group in &grouping {
+            let keys = match &group.expr {
+                Expr::GroupingSet(set) => Self::grouping_set_columns(set),
+                key => vec![key],
+            };
+            for key in keys {
+                check_grouping_key(key, schema)?;
+            }
+        }
 
         // Resolve the deferred projections (grouping columns are now in scope) and
         // inline any re-used generator expressions.

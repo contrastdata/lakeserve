@@ -12,6 +12,7 @@ use datafusion_spark::function::string::elt::SparkElt;
 use datafusion_spark::function::string::expr_fn as string_fn;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
+use lakeserve_common_datafusion::type_name::spark_type_to_string;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
@@ -170,6 +171,19 @@ fn decode(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let Some(([search, result], rest)) = branches.split_first() else {
         return Err(PlanError::invalid("decode requires a search and a result"));
     };
+    if default.is_none() {
+        // Spark's default is a NULL of type STRING, which has no type in common with these.
+        let schema = input.function_context.schema;
+        for [_, result] in branches {
+            let data_type = result.get_type(schema)?;
+            if data_type.is_nested() {
+                return Err(PlanError::AnalysisError(format!(
+                    "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"decode\" due to data type mismatch: Input to `decode` should all be the same type, but it's [\"{}\", \"STRING\"].",
+                    spark_type_to_string(&data_type)?.to_uppercase()
+                )));
+            }
+        }
+    }
     let mut case = when(matches(search), result.clone());
     for [search, result] in rest {
         case.when(matches(search), result.clone());

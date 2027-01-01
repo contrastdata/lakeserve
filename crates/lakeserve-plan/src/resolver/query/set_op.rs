@@ -18,7 +18,9 @@ use lakeserve_logical_optimizer::type_coercion::{TypeCoercion, with_names_of};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::{Widening, cast_implicitly, common_type, with_units_of};
+use crate::resolver::expression::{
+    Widening, cast_implicitly, check_distinct_columns, common_type, with_units_of,
+};
 use crate::resolver::query::recursion::with_nullable_values;
 use crate::resolver::state::PlanResolverState;
 
@@ -235,6 +237,9 @@ impl PlanResolver<'_> {
                     (left, right)
                 };
                 let (left, right) = self.unify_set_operation_inputs(left, right)?;
+                if !is_all {
+                    check_distinct_columns(&left.schema().columns(), left.schema(), state)?;
+                }
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
@@ -251,6 +256,7 @@ impl PlanResolver<'_> {
             SetOpType::Except | SetOpType::Intersect => {
                 // Set equality and multiplicity apply to coerced values. In
                 // particular, distinct integers may become the same float.
+                check_distinct_columns(&left.schema().columns(), left.schema(), state)?;
                 let config = self.ctx.state();
                 let left = TypeCoercion::new().analyze(left, config.config_options())?;
                 let right = TypeCoercion::new().analyze(right, config.config_options())?;

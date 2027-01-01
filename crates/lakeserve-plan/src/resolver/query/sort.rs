@@ -16,6 +16,7 @@ use lakeserve_logical_plan::sort::SortWithinPartitionsNode;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::check_order;
 use crate::resolver::query::aggregate::GroupingColumns;
 use crate::resolver::state::PlanResolverState;
 
@@ -81,13 +82,15 @@ impl PlanResolver<'_> {
                         .is_ok_and(|info| !info.is_hidden())
                 })
                 .map(|column| {
-                    Self::sort_with_options(
+                    let (_, field) = input.schema().qualified_field_from_column(&column)?;
+                    check_order("sortorder", field.data_type())?;
+                    Ok(Self::sort_with_options(
                         Expr::Column(column),
                         order[0].direction.clone(),
                         order[0].null_ordering.clone(),
-                    )
+                    ))
                 })
-                .collect()
+                .collect::<PlanResult<Vec<_>>>()?
         } else {
             let (expressions, _) = resolved?;
             expressions

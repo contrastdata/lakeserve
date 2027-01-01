@@ -48,6 +48,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   block storage serves several times faster. After a reboot it answered up to 0.7 s later than
   it does now on a general-purpose EBS volume.
 
+- `MAP`, `VARIANT` and calendar intervals (`make_interval`) can no longer be compared, sorted, or used
+  in `DISTINCT`, joins, `max` and similar, where Spark has no order for them. Results depended on how
+  the values were stored. `GROUP BY` of a `MAP` still works.
+
 - When an Iceberg writer knows that at most a tenth of its last batch remains, it
   can keep those rows in the same file instead of opening a tiny final file.
 
