@@ -718,6 +718,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `WHERE` sees the columns of a `LATERAL VIEW`, as in `SELECT x FROM t LATERAL VIEW explode(a) v AS x
   WHERE x > 1`. It failed because the filter ran before the view.
 
+- A VARIANT in an array, struct or map stays one when `to_variant_object` or `CAST(... AS VARIANT)`
+  makes a VARIANT of the whole, and NULL fields stay in it. Map keys that are not strings,
+  intervals and two fields of the same name are refused, as in Spark. `schema_of_variant` finds the
+  common type of numbers and of times.
+
 - `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
   not implemented.
 

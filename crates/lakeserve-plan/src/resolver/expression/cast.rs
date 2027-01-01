@@ -74,7 +74,18 @@ impl PlanResolver<'_> {
             let (name, written, expr) = self
                 .resolve_cast_input(expr, "VARIANT", is_try, schema, state)
                 .await?;
-            let expr = ScalarUDF::new_from_impl(SparkCastToVariant::new()).call(vec![expr]);
+            let to_variant = ScalarUDF::new_from_impl(SparkCastToVariant::new());
+            let from = expr.to_field(schema)?.1;
+            let expr = if is_variant_storage_field(&from) {
+                expr
+            } else {
+                let cast = to_variant.call(vec![expr]);
+                let mode = SparkCastMode::new(self.config.ansi_mode);
+                if let Some(mismatch) = cast_mismatch(&from, &cast.to_field(schema)?.1, mode) {
+                    return Err(PlanError::AnalysisError(mismatch));
+                }
+                cast
+            };
             return Ok(NamedExpr::new(name, expr).with_written(written));
         }
 
@@ -159,10 +170,7 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
     ) -> PlanResult<expr::Expr> {
         let from = expr.to_field(schema)?.1;
-        if !is_variant_storage_field(from.as_ref())
-            && !is_variant_storage_field(to)
-            && let Some(mismatch) = cast_mismatch(&from, to, mode)
-        {
+        if let Some(mismatch) = cast_mismatch(&from, to, mode) {
             return Err(PlanError::AnalysisError(mismatch));
         }
         self.cast_value(expr, to, mode, schema)
