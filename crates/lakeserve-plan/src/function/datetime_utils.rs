@@ -1,9 +1,10 @@
+use std::ops::{Div, Rem, Sub};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, ExprSchema, ScalarValue};
-use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
+use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit, when};
 use lakeserve_common::spec;
 use lakeserve_common::utils::datetime::is_fixed_zero_offset_timezone;
 use lakeserve_function::scalar::datetime::spark_timestamp_add_interval::SparkTimestampAddInterval;
@@ -13,6 +14,20 @@ use lakeserve_function::scalar::datetime::timestamp_cast::{
 
 use crate::error::PlanResult;
 use crate::function::common::ScalarFunctionInput;
+
+/// `dividend / divisor` of BIGINT values, rounded down. The operator `/` truncates, which takes a
+/// time before 1970 to the unit after it.
+pub(crate) fn floor_divide(dividend: expr::Expr, divisor: i64) -> PlanResult<expr::Expr> {
+    if divisor == 1 {
+        return Ok(dividend);
+    }
+    let quotient = dividend.clone().div(lit(divisor));
+    Ok(when(
+        dividend.rem(lit(divisor)).lt(lit(0_i64)),
+        quotient.clone().sub(lit(1_i64)),
+    )
+    .otherwise(quotient)?)
+}
 
 /// Spark's TIMESTAMP +/- INTERVAL, which adds the months and days of the interval to the
 /// wall-clock time in the session time zone (`DateTimeUtils.timestampAddInterval`). Arrow adds a

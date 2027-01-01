@@ -53,10 +53,11 @@ use super::lambda::lambda_with_fresh_parameter;
 use crate::config::DefaultTimestampType;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
-    ScalarFunction, ScalarFunctionInput, expr_contains_spark_cast_to_variant,
+    ScalarFunction, ScalarFunctionBuilder, ScalarFunctionInput, expr_contains_spark_cast_to_variant,
 };
 use crate::function::datetime_utils::{
-    add_interval_in_session_timezone, has_constant_offset, with_session_timezone_label,
+    add_interval_in_session_timezone, floor_divide, has_constant_offset,
+    with_session_timezone_label,
 };
 
 fn integer_part(expr: Expr, part: &str) -> Expr {
@@ -64,6 +65,18 @@ fn integer_part(expr: Expr, part: &str) -> Expr {
         expr_fn::date_part(lit(part.to_uppercase()), expr),
         DataType::Int32,
     )
+}
+
+/// A function of a date or timestamp. A NULL without a type is a TIMESTAMP.
+fn of_timestamp(function: impl Fn(Expr) -> Expr + Send + Sync + 'static) -> ScalarFunction {
+    ScalarFunctionBuilder::custom(move |input| {
+        let arg = input.arguments.one()?;
+        let arg = match arg.get_type(input.function_context.schema)? {
+            DataType::Null => cast(arg, DataType::Timestamp(TimeUnit::Microsecond, None)),
+            _ => arg,
+        };
+        Ok(function(arg))
+    })
 }
 
 fn years(arg: Expr) -> Expr {
@@ -945,18 +958,18 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
     Ok(date_format(expr, format, timezone.to_string()))
 }
 
-fn unix_time_unit(input: ScalarFunctionInput, time_unit: TimeUnit) -> PlanResult<Expr> {
+/// The whole units of `micros_per_unit` since 1970. A unit that began before 1970 is negative.
+fn unix_time_unit(input: ScalarFunctionInput, micros_per_unit: i64) -> PlanResult<Expr> {
     let arg = input.arguments.one()?;
-    Ok(cast(
+    let timezone = input.function_context.plan_config.session_timezone.clone();
+    let micros = cast(
         cast(
             arg,
-            DataType::Timestamp(
-                time_unit,
-                Some(input.function_context.plan_config.session_timezone.clone()),
-            ),
+            DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
         ),
         DataType::Int64,
-    ))
+    );
+    floor_divide(micros, micros_per_unit)
 }
 
 fn current_timestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -1787,15 +1800,15 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ("dateadd", F::custom(|input| dateadd(input, "dateadd"))),
         ("datediff", F::custom(datediff)),
         ("datepart", F::binary(date_part)),
-        ("day", F::unary(|arg| integer_part(arg, "DAY"))),
+        ("day", of_timestamp(|arg| integer_part(arg, "DAY"))),
         ("dayname", F::custom(|input| date_to_char(input, "%a"))),
-        ("dayofmonth", F::unary(|arg| integer_part(arg, "DAY"))),
-        ("dayofweek", F::unary(day_of_week)),
-        ("dayofyear", F::unary(|arg| integer_part(arg, "DOY"))),
+        ("dayofmonth", of_timestamp(|arg| integer_part(arg, "DAY"))),
+        ("dayofweek", of_timestamp(day_of_week)),
+        ("dayofyear", of_timestamp(|arg| integer_part(arg, "DOY"))),
         ("extract", F::binary(date_part)),
         ("from_unixtime", F::custom(from_unixtime)),
         ("from_utc_timestamp", F::custom(from_utc_timestamp)),
-        ("hour", F::unary(|arg| integer_part(arg, "HOUR"))),
+        ("hour", of_timestamp(|arg| integer_part(arg, "HOUR"))),
         ("last_day", F::udf(SparkLastDay::new())),
         (
             "localtimestamp",
@@ -1824,14 +1837,14 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             F::custom(|input| make_timestamp_ntz(input.arguments, false)),
         ),
         ("make_ym_interval", F::udf(SparkMakeYmInterval::new())),
-        ("minute", F::unary(|arg| integer_part(arg, "MINUTE"))),
-        ("month", F::unary(|arg| integer_part(arg, "MONTH"))),
+        ("minute", of_timestamp(|arg| integer_part(arg, "MINUTE"))),
+        ("month", of_timestamp(|arg| integer_part(arg, "MONTH"))),
         ("monthname", F::custom(|input| date_to_char(input, "%b"))),
         ("months_between", F::custom(months_between)),
         ("next_day", F::custom(next_day)),
         ("now", F::custom(current_timestamp_microseconds)),
-        ("quarter", F::unary(|arg| integer_part(arg, "QUARTER"))),
-        ("second", F::unary(|arg| integer_part(arg, "SECOND"))),
+        ("quarter", of_timestamp(|arg| integer_part(arg, "QUARTER"))),
+        ("second", of_timestamp(|arg| integer_part(arg, "SECOND"))),
         ("time_bucket", F::custom(time_bucket)),
         (
             "time_from_micros",
@@ -1936,20 +1949,17 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "unix_date",
             F::unary(|arg| cast(cast(arg, DataType::Date32), DataType::Int32)),
         ),
-        (
-            "unix_micros",
-            F::custom(|input| unix_time_unit(input, TimeUnit::Microsecond)),
-        ),
+        ("unix_micros", F::custom(|input| unix_time_unit(input, 1))),
         (
             "unix_millis",
-            F::custom(|input| unix_time_unit(input, TimeUnit::Millisecond)),
+            F::custom(|input| unix_time_unit(input, 1_000)),
         ),
         (
             "unix_seconds",
-            F::custom(|input| unix_time_unit(input, TimeUnit::Second)),
+            F::custom(|input| unix_time_unit(input, 1_000_000)),
         ),
         ("unix_timestamp", F::custom(unix_timestamp)),
-        ("weekday", F::unary(weekday)),
+        ("weekday", of_timestamp(weekday)),
         (
             "weekofyear",
             F::custom(|input| Ok(cast(date_to_char(input, "%V")?, DataType::Int32))),
