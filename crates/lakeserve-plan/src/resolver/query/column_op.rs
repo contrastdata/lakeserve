@@ -160,7 +160,8 @@ impl PlanResolver<'_> {
         // and `None` when no metadata was specified on the alias.
         type AliasEntry = (Expr, bool, Option<Vec<(String, String)>>);
 
-        let input = self.resolve_query_plan(input, state).await?;
+        // The new columns may be made from the metadata columns of the input, which are not kept.
+        let input = self.resolve_query_plan_with_metadata(input, state).await?;
         let schema = Arc::clone(input.schema());
         if aliases
             .iter()
@@ -196,6 +197,11 @@ impl PlanResolver<'_> {
         let mut expr = schema
             .columns()
             .into_iter()
+            .filter(|column| {
+                !state
+                    .get_field_info(column.name())
+                    .is_ok_and(|info| info.is_metadata())
+            })
             .map(|column| {
                 let name = state.get_field_info(column.name())?.name();
                 // Spark replaces a column whose name matches a new column (case-insensitively

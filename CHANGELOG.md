@@ -840,6 +840,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   by that key. It is off by default.
 - The table function `sql_keywords()` lists the keywords of the SQL dialect.
 
+- The metadata columns of Iceberg tables: `_file`, `_pos`, `_spec_id` and `_partition` say where a row
+  is stored, and `_row_id` and `_last_updated_sequence_number` give its lineage in format version 3.
+  A query reads them by name, as in `SELECT *, _file FROM t`; `*` leaves them out.
+
 - `GROUP BY a, b GROUPING SETS (...)` whose sets leave out some of the listed expressions or name them
   in another order. It was refused.
 

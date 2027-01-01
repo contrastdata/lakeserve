@@ -266,8 +266,7 @@ impl IcebergScan {
             && self.scoped.is_none()
             && !self.input_file_metadata_required
             && self.copy_on_write_predicate.is_none()
-            && self.file_column_name.is_none()
-            && self.row_index_column_name.is_none()
+            && !self.names_rows()
             && !files.has_delete_manifests()
             && self.shared_identities().is_some()
     }

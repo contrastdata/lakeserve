@@ -27,10 +27,9 @@ impl PlanResolver<'_> {
             .schema()
             .iter()
             .map(|(qualifier, field)| {
-                Ok((
-                    state.get_field_info(field.name())?.is_hidden(),
-                    qualifier.cloned(),
-                ))
+                let info = state.get_field_info(field.name())?;
+                // The alias names the metadata columns of a table as its others.
+                Ok((info.is_hidden() && !info.is_metadata(), qualifier.cloned()))
             })
             .collect::<PlanResult<Vec<_>>>()?;
         let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
@@ -68,10 +67,10 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
         let input = if columns.is_empty() {
-            input
+            self.resolve_query_plan_with_metadata(input, state).await?
         } else {
+            let input = self.resolve_query_plan(input, state).await?;
             Self::rename_query_output(input, columns, state)?
         };
         let alias = TableReference::Bare {

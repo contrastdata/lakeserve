@@ -12,7 +12,9 @@ use crate::datasource::type_converter::iceberg_type_to_arrow;
 use crate::spec::schema::visit_fields_bfs;
 use crate::spec::types::values::{Literal, PrimitiveLiteral};
 use crate::spec::types::{ListType, MapType, NestedField, PrimitiveType, StructType, Type};
-use crate::spec::{DataContentType, DataFile, DataFileFormat, TableMetadata};
+use crate::spec::{
+    DataContentType, DataFile, DataFileFormat, PartitionSpec, Schema, TableMetadata,
+};
 use crate::utils::conversions::to_scalar;
 
 #[derive(Clone)]
@@ -228,7 +230,7 @@ fn nested_value(
     name: &str,
 ) -> Result<ScalarValue> {
     Ok(match name {
-        "partition" => partition_value(metadata, file, partition_type)?,
+        "partition" => partition_value(&metadata.partition_specs, file, partition_type)?,
         "column_sizes" => count_map_scalar(&file.column_sizes)?,
         "value_counts" => count_map_scalar(&file.value_counts)?,
         "null_value_counts" => count_map_scalar(&file.null_value_counts)?,
@@ -371,14 +373,14 @@ fn i32_list_scalar(values: &[i32]) -> Result<ScalarValue> {
 }
 
 /// The `partition` column of `file`: its partition values as fields of `partition_type`, the
-/// type that [`unified_partition_type`] makes.
-pub(super) fn partition_value(
-    metadata: &TableMetadata,
+/// type that [`partition_type_of`] makes.
+pub(crate) fn partition_value(
+    specs: &[PartitionSpec],
     file: &DataFile,
     partition_type: &StructType,
 ) -> Result<ScalarValue> {
     to_scalar(
-        &unified_partition(metadata, file, partition_type)?,
+        &unified_partition(specs, file, partition_type)?,
         &Type::Struct(partition_type.clone()),
     )
 }
@@ -386,12 +388,11 @@ pub(super) fn partition_value(
 /// The partition values of `file` as fields of `partition_type`, by their field ids: null for a
 /// field that the file's own partition spec does not have.
 pub(super) fn unified_partition(
-    metadata: &TableMetadata,
+    specs: &[PartitionSpec],
     file: &DataFile,
     partition_type: &StructType,
 ) -> Result<Literal> {
-    let spec = metadata
-        .partition_specs
+    let spec = specs
         .iter()
         .find(|spec| spec.spec_id() == file.partition_spec_id)
         .ok_or_else(|| {
@@ -546,8 +547,13 @@ pub(super) fn unified_partition_type(metadata: &TableMetadata) -> Result<StructT
     let schema = metadata.current_schema().ok_or_else(|| {
         DataFusionError::Plan("Iceberg table metadata is missing the current schema".to_string())
     })?;
+    partition_type_of(&metadata.partition_specs, schema)
+}
+
+/// The partition fields of all of `specs`, which partition by columns of `schema`.
+pub(crate) fn partition_type_of(specs: &[PartitionSpec], schema: &Schema) -> Result<StructType> {
     let mut fields: BTreeMap<i32, (Arc<NestedField>, bool)> = BTreeMap::new();
-    let mut specs = metadata.partition_specs.iter().collect::<Vec<_>>();
+    let mut specs = specs.iter().collect::<Vec<_>>();
     specs.sort_by_key(|spec| std::cmp::Reverse(spec.spec_id()));
     for spec in specs {
         for partition_field in spec.fields() {

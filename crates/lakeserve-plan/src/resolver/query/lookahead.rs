@@ -22,13 +22,13 @@ const MAX_TABLES: usize = 32;
 const MAX_LOOKUPS: usize = 8;
 
 impl PlanResolver<'_> {
-    /// Looks up together the catalog entries of the tables that `plan` reads by name, for its
+    /// Looks up together the catalog entries of the tables of `reads`, those of a plan, for its
     /// reads to take in turn, if the statement is a query that allows its tables a staleness
     /// and reads at least two of them. A name that may be a CTE or a file path, or that the
     /// statement read already, is left to its read; so is a read of a table as of a version.
     pub(in crate::resolver) async fn look_up_tables_ahead(
         &self,
-        plan: &spec::QueryPlan,
+        reads: Mentions,
         state: &mut PlanResolverState,
     ) {
         let staleness = state.max_staleness();
@@ -41,8 +41,6 @@ impl PlanResolver<'_> {
         ) else {
             return;
         };
-        let mut reads = NamedReads::default();
-        reads.plan(plan);
         let mut seen = HashSet::new();
         let names = (reads.names.iter())
             .filter(|name| !reads.may_be_cte(name))
@@ -85,21 +83,75 @@ impl PlanResolver<'_> {
     }
 }
 
-/// The names of the tables that a query plan reads, as far as its common relational nodes and
-/// the subqueries of their expressions show them, and the names of the CTEs it defines. The
-/// tables of other nodes are looked up as they are read.
+/// What a query plan names, as far as its common relational nodes and the subqueries of their
+/// expressions show it: the tables it reads, the CTEs it defines, and what may be a metadata column
+/// of a table. The tables of other nodes are looked up as they are read.
 #[derive(Default)]
-struct NamedReads {
+pub(in crate::resolver) struct Mentions {
     names: Vec<spec::ObjectName>,
     ctes: HashSet<String>,
+    metadata_columns: HashSet<String>,
 }
 
-impl NamedReads {
+impl Mentions {
+    pub(in crate::resolver) fn of(plan: &spec::QueryPlan) -> Self {
+        let mut mentions = Self::default();
+        mentions.plan(plan);
+        mentions
+    }
+
+    /// What the queries of a command name.
+    pub(in crate::resolver) fn of_command(command: &spec::CommandNode) -> Self {
+        let mut mentions = Self::default();
+        mentions.command(command);
+        mentions
+    }
+
+    /// The names of columns that begin with an underscore, as those of metadata columns do, in
+    /// lower case.
+    pub(in crate::resolver) fn metadata_columns(&self) -> impl Iterator<Item = String> + '_ {
+        self.metadata_columns.iter().cloned()
+    }
+
     /// Whether `name` may name one of the CTEs.
     fn may_be_cte(&self, name: &spec::ObjectName) -> bool {
         match name.parts() {
             [name] => self.ctes.contains(&name.as_ref().to_ascii_lowercase()),
             _ => false,
+        }
+    }
+
+    fn command(&mut self, command: &spec::CommandNode) {
+        use spec::CommandNode;
+        match command {
+            CommandNode::ShowString(spec::ShowString { input, .. })
+            | CommandNode::HtmlString(spec::HtmlString { input, .. })
+            | CommandNode::InsertInto { input, .. }
+            | CommandNode::InsertOverwriteDirectory { input, .. }
+            | CommandNode::RemoteCheckpoint { input, .. }
+            | CommandNode::DescribeQuery { query: input }
+            | CommandNode::CreateTableAsSelect { query: input, .. }
+            | CommandNode::CacheTable {
+                query: Some(input), ..
+            } => self.plan(input),
+            CommandNode::CreateView { definition, .. } => self.plan(&definition.input),
+            CommandNode::CreateTemporaryView { definition, .. } => self.plan(&definition.input),
+            CommandNode::SetSessionVariables {
+                values: spec::SessionVariableValues::Query(query),
+                ..
+            } => self.plan(query),
+            CommandNode::MultiInsert { inserts } => {
+                for insert in inserts {
+                    self.command(insert);
+                }
+            }
+            CommandNode::WithRelations { root, references } => {
+                self.command(&root.node);
+                for reference in references {
+                    self.plan(reference);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -180,6 +232,26 @@ impl NamedReads {
                     self.plan(reference);
                 }
             }
+            QueryNode::WithColumns {
+                input,
+                aliases: expressions,
+            }
+            | QueryNode::RepartitionByExpression {
+                input,
+                partition_expressions: expressions,
+                ..
+            } => {
+                self.plan(input);
+                self.exprs(expressions);
+            }
+            QueryNode::LateralView {
+                input, arguments, ..
+            } => {
+                if let Some(input) = input {
+                    self.plan(input);
+                }
+                self.exprs(arguments);
+            }
             QueryNode::Deduplicate(spec::Deduplicate { input, .. })
             | QueryNode::Sample(spec::Sample { input, .. })
             | QueryNode::Limit { input, .. }
@@ -189,12 +261,10 @@ impl NamedReads {
             | QueryNode::TableSample { input, .. }
             | QueryNode::Hint { input, .. }
             | QueryNode::ToDf { input, .. }
-            | QueryNode::WithColumns { input, .. }
             | QueryNode::WithColumnsRenamed { input, .. }
             | QueryNode::Drop { input, .. }
             | QueryNode::Tail { input, .. }
             | QueryNode::Repartition { input, .. }
-            | QueryNode::RepartitionByExpression { input, .. }
             | QueryNode::NamedWindows { input, .. }
             | QueryNode::WithParameters { input, .. } => self.plan(input),
             _ => {}
@@ -210,6 +280,13 @@ impl NamedReads {
     fn expr(&mut self, expr: &spec::Expr) {
         use spec::Expr;
         match expr {
+            Expr::UnresolvedAttribute { name, .. } => {
+                let columns = (name.parts().iter())
+                    .map(AsRef::<str>::as_ref)
+                    .filter(|part| part.starts_with('_'))
+                    .map(str::to_ascii_lowercase);
+                self.metadata_columns.extend(columns);
+            }
             Expr::InSubquery { expr, subquery, .. } => {
                 self.expr(expr);
                 self.plan(subquery);
@@ -225,8 +302,44 @@ impl NamedReads {
                 if let Some(filter) = &function.filter {
                     self.expr(filter);
                 }
+                for order in function.order_by.iter().flatten() {
+                    self.expr(&order.child);
+                }
             }
-            Expr::CallFunction { arguments, .. } => self.exprs(arguments),
+            Expr::CallFunction { arguments, .. }
+            | Expr::Rollup(arguments)
+            | Expr::Cube(arguments) => self.exprs(arguments),
+            Expr::GroupingSets(sets) => {
+                for set in sets {
+                    self.exprs(set);
+                }
+            }
+            Expr::Window {
+                window_function,
+                window,
+            } => {
+                self.expr(window_function);
+                if let spec::Window::Unnamed {
+                    partition_by,
+                    order_by,
+                    ..
+                } = window
+                {
+                    self.exprs(partition_by);
+                    for order in order_by {
+                        self.expr(&order.child);
+                    }
+                }
+            }
+            Expr::UnresolvedExtractValue { child, extraction } => {
+                self.expr(child);
+                self.expr(extraction);
+            }
+            Expr::SimilarTo { expr, pattern, .. } => {
+                self.expr(expr);
+                self.expr(pattern);
+            }
+            Expr::LambdaFunction { function, .. } => self.expr(function),
             Expr::InList { expr, list, .. } => {
                 self.expr(expr);
                 self.exprs(list);
@@ -271,8 +384,7 @@ mod tests {
         let spec::Plan::Query(plan) = from_ast_statement(parse_one_statement(sql)?)? else {
             return Err(PlanError::internal("not a query"));
         };
-        let mut reads = NamedReads::default();
-        reads.plan(&plan);
+        let reads = Mentions::of(&plan);
         let names = (reads.names.iter())
             .filter(|name| !reads.may_be_cte(name))
             .map(|name| Vec::<String>::from(name.clone()).join("."))

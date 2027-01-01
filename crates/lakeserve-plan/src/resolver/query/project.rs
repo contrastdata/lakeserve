@@ -484,7 +484,7 @@ impl PlanResolver<'_> {
                 ));
             };
             let info = state.get_field_info(column.name())?;
-            if info.is_hidden() && !qualified {
+            if info.is_metadata() || (info.is_hidden() && !qualified) {
                 return Ok(None);
             }
             Ok(Some(NamedExpr::new(

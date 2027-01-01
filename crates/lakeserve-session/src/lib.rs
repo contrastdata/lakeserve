@@ -91,6 +91,7 @@ mod tests {
     mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod metadata_columns;
     mod metadata_tables;
 
     mod ordered_aggregates_over_windows;

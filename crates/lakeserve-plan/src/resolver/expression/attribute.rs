@@ -29,6 +29,15 @@ enum FieldResolution {
     Unsupported,
 }
 
+/// Which fields a name can have as its root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Roots {
+    /// Those of an output, and its hidden ones if the name is qualified.
+    Output,
+    /// The metadata columns of tables, which have the names that no field of the output has.
+    Metadata,
+}
+
 impl PlanResolver<'_> {
     pub(super) fn resolve_expression_attribute(
         &self,
@@ -39,7 +48,13 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         if is_metadata_column {
-            return Err(PlanError::todo("resolve metadata column"));
+            let field = self.resolve_root_field(&name, plan_id, schema, Roots::Metadata, state)?;
+            let FieldResolution::Resolved(name, expr) = field else {
+                return Err(PlanError::analysis(format!(
+                    "metadata column {name:?} is missing from the schema: cannot resolve attribute"
+                )));
+            };
+            return Ok(NamedExpr::new(vec![name], expr));
         }
         // Lambda parameters shadow columns inside a lambda function body. SQL lambda
         // bodies reference parameters as plain attributes, so the lambda scope stack
@@ -392,7 +407,14 @@ impl PlanResolver<'_> {
             Self::generate_qualified_nested_field_candidates(name.parts()).rev()
         {
             let mut origins = self
-                .matching_root_fields(schema, qualifier.as_ref(), root.as_ref(), None, state)
+                .matching_root_fields(
+                    schema,
+                    qualifier.as_ref(),
+                    root.as_ref(),
+                    None,
+                    Roots::Output,
+                    state,
+                )
                 .map(|(_, _, info)| info.origin());
             let Some(first) = origins.next() else {
                 continue;
@@ -415,6 +437,7 @@ impl PlanResolver<'_> {
         qualifier: Option<&'a Vec<String>>,
         root: &'a str,
         plan_id: Option<i64>,
+        roots: Roots,
         state: &'a PlanResolverState,
     ) -> impl Iterator<Item = (Option<&'a TableReference>, &'a FieldRef, &'a FieldInfo)> {
         // Only the fields of the root's name can match, if the state has them by name.
@@ -437,7 +460,13 @@ impl PlanResolver<'_> {
                     return None;
                 }
                 let info = state.get_field_info(field.name()).ok()?;
-                ((!info.is_hidden() || qualifier.is_some())
+                let is_root = match roots {
+                    Roots::Output => {
+                        !info.is_metadata() && (!info.is_hidden() || qualifier.is_some())
+                    }
+                    Roots::Metadata => info.is_metadata(),
+                };
+                (is_root
                     && info.matches(root, plan_id)
                     && (!self.config.case_sensitive || info.name() == root))
                     .then_some((field_qualifier, field, info))
@@ -451,6 +480,17 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<FieldResolution> {
+        self.resolve_root_field(name, plan_id, schema, Roots::Output, state)
+    }
+
+    fn resolve_root_field(
+        &self,
+        name: &spec::ObjectName,
+        plan_id: Option<i64>,
+        schema: &DFSchemaRef,
+        roots: Roots,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<FieldResolution> {
         state.index_root_names(schema);
         let candidates = Self::generate_qualified_nested_field_candidates(name.parts());
         // Spark chooses the most-qualified matching root before extracting nested
@@ -461,7 +501,7 @@ impl PlanResolver<'_> {
             // schema again after choosing a qualifier. Stop even if extraction is
             // unsupported: a matching root still shadows less-qualified roots.
             let mut fields =
-                self.matching_root_fields(schema, q.as_ref(), root.as_ref(), plan_id, state);
+                self.matching_root_fields(schema, q.as_ref(), root.as_ref(), plan_id, roots, state);
             let Some((qualifier, field, info)) = fields.next() else {
                 continue;
             };
@@ -552,8 +592,14 @@ impl PlanResolver<'_> {
         name: &spec::ObjectName,
         plan_id: Option<i64>,
         schema: &DFSchemaRef,
-        state: &PlanResolverState,
+        state: &mut PlanResolverState,
     ) -> PlanResult<Option<(String, expr::Expr)>> {
+        if !state.metadata_columns().is_empty()
+            && let FieldResolution::Resolved(name, expr) =
+                self.resolve_root_field(name, plan_id, schema, Roots::Metadata, state)?
+        {
+            return Ok(Some((name, expr)));
+        }
         let [name] = name.parts() else {
             return Ok(None);
         };
@@ -595,10 +641,15 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<(String, expr::Expr)>> {
-        for (q, root, inner) in Self::generate_qualified_nested_field_candidates(name.parts()).rev()
+        let candidates = |roots| {
+            (Self::generate_qualified_nested_field_candidates(name.parts()).rev())
+                .map(move |candidate| (roots, candidate))
+        };
+        for (roots, (q, root, inner)) in
+            candidates(Roots::Output).chain(candidates(Roots::Metadata))
         {
             let mut fields =
-                self.matching_root_fields(schema, q.as_ref(), root.as_ref(), None, state);
+                self.matching_root_fields(schema, q.as_ref(), root.as_ref(), None, roots, state);
             let Some((qualifier, field, info)) = fields.next() else {
                 continue;
             };

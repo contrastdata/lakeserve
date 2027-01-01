@@ -115,7 +115,9 @@ impl<'a> PositionDeletesProjection<'a> {
                     "file_path" => return Ok(Arc::new(file_paths.clone()) as ArrayRef),
                     "pos" => return Ok(Arc::new(positions.clone()) as ArrayRef),
                     "row" => return Ok(new_null_array(field.data_type(), rows)),
-                    "partition" => partition_value(self.metadata, file, &self.partition_type)?,
+                    "partition" => {
+                        partition_value(&self.metadata.partition_specs, file, &self.partition_type)?
+                    }
                     "spec_id" => ScalarValue::Int32(Some(file.partition_spec_id)),
                     "delete_file_path" => ScalarValue::from(file.file_path.as_str()),
                     "content_offset" => ScalarValue::Int64(file.content_offset),

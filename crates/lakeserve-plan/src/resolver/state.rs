@@ -15,6 +15,21 @@ use crate::resolver::query::{
     CteInfo, CteKind, CteName, MissingInputBoundaries, MissingInputResolution,
 };
 
+/// Which names stand for a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Visibility {
+    /// Its own, and `*`.
+    Visible,
+    /// Its own, if it is qualified or no visible field has it. The field is left out of the
+    /// final logical plan: it is helpful for filtering or sorting plans using columns
+    /// of its child plans (e.g. a key column of the left/right plans in an outer join).
+    Hidden,
+    /// Its own, if no visible field has it. Unlike a hidden field, it is one of a table that is
+    /// not in the table's data, such as the file of a row, and an alias of the table names it
+    /// as the table's others.
+    Metadata,
+}
+
 /// The field information for fields in the logical plan.
 #[derive(Debug, Clone)]
 pub(super) struct FieldInfo {
@@ -24,11 +39,7 @@ pub(super) struct FieldInfo {
     origin: usize,
     /// The user-facing name of the field.
     name: String,
-    /// Whether this is a hidden field that should be excluded from the
-    /// final logical plan.
-    /// A hidden field is helpful for filtering or sorting plans using columns
-    /// of its child plans (e.g. a key column of the left/right plans in an outer join).
-    hidden: bool,
+    visibility: Visibility,
 }
 
 impl FieldInfo {
@@ -45,8 +56,17 @@ impl FieldInfo {
         self.plan_ids.iter().copied()
     }
 
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    /// Whether the field is not one of the output that `*` stands for.
     pub fn is_hidden(&self) -> bool {
-        self.hidden
+        self.visibility != Visibility::Visible
+    }
+
+    pub fn is_metadata(&self) -> bool {
+        self.visibility == Visibility::Metadata
     }
 
     pub fn matches(&self, name: &str, plan_id: Option<i64>) -> bool {
@@ -105,6 +125,8 @@ pub(super) struct PlanResolverState {
     pub(super) catalog_entries:
         HashMap<Vec<String>, lakeserve_catalog::error::CatalogResult<TableStatus>>,
     pub(super) read_only_query: bool,
+    /// The names in the statement, in lower case, that may be those of metadata columns.
+    metadata_columns: std::collections::HashSet<String>,
     /// What the query reads, if its plan may be kept.
     pub(super) inputs: Option<PlanInputs>,
     next_id: usize,
@@ -209,6 +231,7 @@ impl PlanResolverState {
             table_statuses: HashMap::new(),
             table_names: HashMap::new(),
             read_only_query: false,
+            metadata_columns: Default::default(),
             inputs: None,
             next_id: 0,
             next_lateral_id: 0,
@@ -297,7 +320,7 @@ impl PlanResolverState {
                 origin,
                 name: String::new(),
                 // Temporary bindings must not participate in wildcard expansion.
-                hidden: true,
+                visibility: Visibility::Hidden,
             },
         );
         Ok(field_id)
@@ -310,16 +333,16 @@ impl PlanResolverState {
         origin
     }
 
-    fn register_field_info(&mut self, name: impl Into<String>, hidden: bool) -> String {
+    fn register_field_info(&mut self, name: impl Into<String>, visibility: Visibility) -> String {
         let origin = self.next_origin();
-        self.register_field_with_origin(name.into(), hidden, origin, HashSet::new())
+        self.register_field_with_origin(name.into(), visibility, origin, HashSet::new())
     }
 
     /// Registers a field of the attribute identity and returns its generated field ID.
     pub fn register_field_with_origin(
         &mut self,
         name: String,
-        hidden: bool,
+        visibility: Visibility,
         origin: usize,
         plan_ids: HashSet<i64>,
     ) -> String {
@@ -328,7 +351,7 @@ impl PlanResolverState {
             plan_ids,
             origin,
             name,
-            hidden,
+            visibility,
         };
         self.fields.insert(field_id.clone(), info);
         field_id
@@ -338,13 +361,28 @@ impl PlanResolverState {
     /// The field ID is unique within the plan resolver state.
     /// No assumption should be made about the format of the field ID.
     pub fn register_field_name(&mut self, name: impl Into<String>) -> String {
-        self.register_field_info(name, false)
+        self.register_field_info(name, Visibility::Visible)
     }
 
     /// Registers a hidden field and returns a generated opaque string ID for the field.
     /// This is similar to [`Self::register_field_name`] but the field is marked as hidden.
     pub fn register_hidden_field_name(&mut self, name: impl Into<String>) -> String {
-        self.register_field_info(name, true)
+        self.register_field_info(name, Visibility::Hidden)
+    }
+
+    /// Registers a metadata column of a table and returns a generated opaque string ID for it.
+    pub fn register_metadata_field_name(&mut self, name: impl Into<String>) -> String {
+        self.register_field_info(name, Visibility::Metadata)
+    }
+
+    /// Notes the names that `names` may stand for metadata columns of the tables read from now on.
+    pub fn mention_metadata_columns(&mut self, names: impl IntoIterator<Item = String>) {
+        self.metadata_columns.extend(names);
+    }
+
+    /// The names in the statement that may be those of metadata columns, in lower case.
+    pub fn metadata_columns(&self) -> &std::collections::HashSet<String> {
+        &self.metadata_columns
     }
 
     /// Sets the display name of a materialized field, registering an internal field
@@ -359,14 +397,14 @@ impl PlanResolverState {
                 plan_ids: HashSet::new(),
                 origin: self.next_origin(),
                 name,
-                hidden: false,
+                visibility: Visibility::Visible,
             };
             self.fields.insert(field_id.to_string(), info);
         }
     }
 
     pub fn register_field(&mut self, field: impl AsRef<Field>) -> String {
-        self.register_field_info(field.as_ref().name(), false)
+        self.register_field_info(field.as_ref().name(), Visibility::Visible)
     }
 
     /// Registers each field and returns unique internal names to avoid column name collisions.
@@ -671,7 +709,7 @@ impl PlanResolverState {
     pub fn register_identity_field(&mut self, name: String, source: &str) -> PlanResult<String> {
         let source = self.get_field_info(source)?;
         let (origin, plan_ids) = (source.origin, source.plan_ids.clone());
-        Ok(self.register_field_with_origin(name, false, origin, plan_ids))
+        Ok(self.register_field_with_origin(name, Visibility::Visible, origin, plan_ids))
     }
 
     /// Returns a subquery reference plan from state by plan_id.

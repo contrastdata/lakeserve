@@ -1,7 +1,7 @@
 //! Iceberg metadata relations.
 
 mod entries;
-mod files;
+pub(crate) mod files;
 mod history;
 mod kind;
 mod manifests;

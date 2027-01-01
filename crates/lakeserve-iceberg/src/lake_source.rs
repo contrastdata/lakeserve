@@ -11,6 +11,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -134,6 +135,17 @@ impl DataSource for IcebergLakeSource {
     ) -> Option<Arc<dyn TableSource>> {
         let source = source.downcast_ref::<IcebergTableSource>()?;
         Some(Arc::new(source.with_file_sample(sample)))
+    }
+
+    fn with_metadata_columns(
+        &self,
+        source: &Arc<dyn TableSource>,
+        names: &HashSet<String>,
+    ) -> Result<Arc<dyn TableSource>> {
+        Ok(match source.downcast_ref::<IcebergTableSource>() {
+            Some(source) => Arc::new(source.with_metadata_columns(names)?),
+            None => Arc::clone(source),
+        })
     }
 
     fn plans_alike(&self, a: &Arc<dyn TableSource>, b: &Arc<dyn TableSource>) -> bool {

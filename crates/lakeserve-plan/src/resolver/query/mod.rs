@@ -12,7 +12,7 @@ use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{FieldInfo, PlanResolverState};
 
 mod aggregate;
 mod alias;
@@ -45,6 +45,7 @@ mod window;
 mod with_relations;
 
 pub(super) use cte::{CteInfo, CteKind, CteName};
+pub(in crate::resolver) use lookahead::Mentions;
 pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
 
 impl PlanResolver<'_> {
@@ -413,22 +414,45 @@ impl PlanResolver<'_> {
         Ok(plan)
     }
 
+    /// Resolves the plan without hidden fields but for the metadata columns of its tables, which
+    /// the operator above it may name.
+    async fn resolve_query_plan_with_metadata(
+        &self,
+        plan: spec::QueryPlan,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let plan = self
+            .resolve_query_plan_with_hidden_fields(plan, state)
+            .await?;
+        self.remove_fields(plan, state, |info| info.is_hidden() && !info.is_metadata())
+    }
+
     fn remove_hidden_fields(
         &self,
         plan: LogicalPlan,
         state: &PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        self.remove_fields(plan, state, FieldInfo::is_hidden)
+    }
+
+    /// The plan without the fields that `removed` names.
+    fn remove_fields(
+        &self,
+        plan: LogicalPlan,
+        state: &PlanResolverState,
+        removed: impl Fn(&FieldInfo) -> bool,
+    ) -> PlanResult<LogicalPlan> {
         let mut columns = vec![];
-        let mut has_hidden_columns = false;
+        let mut has_removed_columns = false;
         for column in plan.schema().columns() {
             let info = state.get_field_info(column.name())?;
-            if info.is_hidden() {
-                has_hidden_columns = true;
+            if removed(info) {
+                has_removed_columns = true;
             } else {
                 columns.push(column);
             }
         }
-        if has_hidden_columns {
+        if has_removed_columns {
             let plan = LogicalPlanBuilder::new(plan)
                 .project(columns.into_iter().map(Expr::Column))?
                 .build()?;

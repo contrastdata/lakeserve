@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, RwLock};
 
@@ -451,6 +451,18 @@ pub trait DataSource: Send + Sync {
         _sample: FileSample,
     ) -> Option<Arc<dyn TableSource>> {
         None
+    }
+
+    /// The `source` that this data source created with those of its metadata columns that `names`
+    /// has, in lower case, after the columns of its schema. Such a column says something of a
+    /// row that is not in its data, such as where it is stored; a query reads it by its name,
+    /// which begins with an underscore, and `*` leaves it out.
+    fn with_metadata_columns(
+        &self,
+        source: &Arc<dyn TableSource>,
+        _names: &HashSet<String>,
+    ) -> Result<Arc<dyn TableSource>> {
+        Ok(Arc::clone(source))
     }
 
     /// Whether a logical plan over the source `a` that this data source created is the plan over

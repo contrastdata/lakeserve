@@ -97,6 +97,7 @@ mod frequencies;
 pub(crate) mod list_files;
 mod listed;
 mod listing;
+mod metadata_columns;
 mod planned_files;
 mod planning;
 pub(crate) mod read_files;
@@ -110,6 +111,7 @@ use equality::{FirstFile, LateScan};
 pub(crate) use frequencies::FrequentItems;
 use frequencies::{FrequencyStatistics, FrequentColumns};
 use lakeserve_common_datafusion::statistics::{decoded_size_estimate, estimates_unread};
+use metadata_columns::MetadataColumn;
 pub use planned_files::PlannedFiles;
 use planned_files::{Answer, FileDeletes, FilesReuse, ScannedFiles};
 pub use planning::IcebergFileScanTask;
@@ -167,6 +169,8 @@ pub struct IcebergScan {
     file_column_name: Option<String>,
     /// Optional file-local row-index metadata column for row-level write planning.
     row_index_column_name: Option<String>,
+    /// The columns of Iceberg's metadata that a query reads after the table's own.
+    metadata_columns: Vec<MetadataColumn>,
     /// Candidate-file selection only; never a row filter on the rewrite input.
     copy_on_write_predicate: Option<Expr>,
     /// Preserve physical file reads when expressions require input-file provenance.
@@ -293,9 +297,7 @@ impl IcebergScan {
     }
 
     pub(crate) fn metadata_aggregate_enabled(&self) -> bool {
-        self.file_column_name.is_none()
-            && self.row_index_column_name.is_none()
-            && self.copy_on_write_predicate.is_none()
+        !self.names_rows() && self.copy_on_write_predicate.is_none()
     }
 
     fn statistic_scalar(
@@ -388,6 +390,7 @@ impl IcebergScan {
             arrow_schema,
             file_column_name: None,
             row_index_column_name: None,
+            metadata_columns: vec![],
             copy_on_write_predicate: None,
         })
     }
@@ -448,6 +451,7 @@ impl IcebergScan {
             arrow_schema,
             file_column_name: None,
             row_index_column_name: None,
+            metadata_columns: vec![],
             copy_on_write_predicate: None,
         })
     }
@@ -519,6 +523,14 @@ impl IcebergScan {
         self.row_index_column_name = Some(name.to_string());
         self.rebuild_output_schema()?;
         Ok(self)
+    }
+
+    /// Whether the scan has columns beside the table's, which say of each row where it is stored
+    /// and come from no column of its files.
+    pub(crate) fn names_rows(&self) -> bool {
+        self.file_column_name.is_some()
+            || self.row_index_column_name.is_some()
+            || !self.metadata_columns.is_empty()
     }
 
     pub(crate) fn has_row_lineage(&self) -> bool {
@@ -607,8 +619,7 @@ impl IcebergScan {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Option<Arc<PlannedFiles>>> {
-        if self.file_column_name.is_some()
-            || self.row_index_column_name.is_some()
+        if self.names_rows()
             || self.unanswered.is_some()
             // Planning notes the lookups of a table that chooses its Bloom filters by them.
             || (self.bloom_workload_table.is_some() && !filters.is_empty())
@@ -1641,6 +1652,11 @@ impl IcebergScan {
             )));
         };
 
+        if !self.metadata_columns.is_empty() {
+            return self
+                .scan_with_metadata_columns(session, projection, filters, limit)
+                .await;
+        }
         if self.file_column_name.is_some() || self.row_index_column_name.is_some() {
             return self
                 .scan_with_merge_metadata(session, projection, filters, limit)
@@ -2611,6 +2627,12 @@ impl IcebergScan {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         if self.file_column_name.is_some() || self.row_index_column_name.is_some() {
             return Ok(vec![TableProviderFilterPushDown::Unsupported; filter.len()]);
+        }
+        if !self.metadata_columns.is_empty() {
+            return Ok(filter
+                .iter()
+                .map(|filter| self.classify_with_metadata_columns(filter))
+                .collect());
         }
         Ok(filter
             .iter()

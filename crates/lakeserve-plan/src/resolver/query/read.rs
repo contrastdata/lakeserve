@@ -22,7 +22,9 @@ use lakeserve_common_datafusion::rename::logical_plan::{
 };
 use lakeserve_common_datafusion::rename::table_provider::RenameTableProvider;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_source::datasource::{DataSourceRegistry, FileSample, OptionLayer, SourceInfo};
+use lakeserve_source::datasource::{
+    DataSource, DataSourceRegistry, FileSample, OptionLayer, SourceInfo,
+};
 use lakeserve_source::lakerelation::{
     LakeRelationAccess, LakeRelationResolution, LakeRelationTimeTravel,
 };
@@ -30,6 +32,7 @@ use lakeserve_sql_analyzer::data_type::from_ast_data_type;
 use lakeserve_sql_analyzer::parser::parse_data_type;
 use rand::{RngExt, rng};
 
+use super::lookahead::Mentions;
 use super::recursion::invalid_recursive_cte;
 use super::sample::SAMPLE_ROUNDING_EPSILON;
 use crate::error::{PlanError, PlanResult};
@@ -47,6 +50,19 @@ const FILE_READ_FUNCTIONS: [(&str, Option<&str>); 5] = [
     ("read_json", Some("json")),
     ("read_iceberg", Some("iceberg")),
 ];
+
+/// A table to read, whose schema has `own` columns of its own and then its metadata columns.
+pub(super) struct TableColumns {
+    source: Arc<dyn TableSource>,
+    own: usize,
+}
+
+impl From<Arc<dyn TableSource>> for TableColumns {
+    fn from(source: Arc<dyn TableSource>) -> Self {
+        let own = source.schema().fields().len();
+        Self { source, own }
+    }
+}
 
 /// Whether `name` is that of a table function that reads files.
 pub(crate) fn is_file_read_function(name: &spec::ObjectName) -> bool {
@@ -440,6 +456,13 @@ impl PlanResolver<'_> {
                     Some(_) => return Err(table_sample_system_no_scan()),
                     None => table_source,
                 };
+                let table_source = match reads_lake_relation {
+                    true => TableColumns::from(table_source),
+                    false => {
+                        let data_source = data_source_registry.get_data_source(format)?;
+                        self.with_metadata_columns(data_source.as_ref(), table_source, state)?
+                    }
+                };
                 self.resolve_table_source_with_rename(
                     table_source,
                     table_reference,
@@ -531,7 +554,9 @@ impl PlanResolver<'_> {
         let spec_plan = lakeserve_sql_analyzer::statement::from_ast_statement(ast)?;
         let plan = match spec_plan {
             spec::Plan::Query(query_plan) => {
-                self.look_up_tables_ahead(&query_plan, state).await;
+                let mentions = Mentions::of(&query_plan);
+                state.mention_metadata_columns(mentions.metadata_columns());
+                self.look_up_tables_ahead(mentions, state).await;
                 self.resolve_query_plan(query_plan, state).await?
             }
             _ => {
@@ -919,6 +944,7 @@ impl PlanResolver<'_> {
                 .ok_or_else(table_sample_system_no_scan)?,
             None => table_source,
         };
+        let table_source = self.with_metadata_columns(data_source.as_ref(), table_source, state)?;
         self.resolve_table_source_with_rename(
             table_source,
             UNNAMED_TABLE,
@@ -948,15 +974,41 @@ impl PlanResolver<'_> {
         )
     }
 
+    /// The table of `data_source` with those of its metadata columns that the statement names.
+    fn with_metadata_columns(
+        &self,
+        data_source: &dyn DataSource,
+        table_source: Arc<dyn TableSource>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<TableColumns> {
+        let names = state.metadata_columns();
+        if names.is_empty() {
+            return Ok(table_source.into());
+        }
+        let own = table_source.schema().fields().len();
+        let source = data_source.with_metadata_columns(&table_source, names)?;
+        // A kept plan is compared with the table as a read of its name gives it, without them.
+        if source.schema().fields().len() > own
+            && let Some(inputs) = &mut state.inputs
+        {
+            inputs.others = true;
+        }
+        Ok(TableColumns { source, own })
+    }
+
     pub(super) fn resolve_table_source_with_rename(
         &self,
-        table_source: Arc<dyn TableSource>,
+        table_source: impl Into<TableColumns>,
         table_reference: impl Into<TableReference>,
         projection: Option<Vec<usize>>,
         filters: Vec<datafusion_expr::expr::Expr>,
         fetch: Option<usize>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        let TableColumns {
+            source: table_source,
+            own,
+        } = table_source.into();
         let schema = table_source.schema();
 
         let has_duplicates = {
@@ -988,7 +1040,12 @@ impl PlanResolver<'_> {
         );
 
         if !has_duplicates {
-            let names = state.register_fields(table_scan.schema().fields());
+            let names = (table_scan.schema().fields().iter().enumerate())
+                .map(|(index, field)| match index < own {
+                    true => state.register_field(field),
+                    false => state.register_metadata_field_name(field.name()),
+                })
+                .collect::<Vec<_>>();
             let plan = rename_logical_plan(table_scan, &names)?;
             // Physical column names (including names such as "#0") are not
             // resolver field IDs. Only the renamed output is a resolution input.

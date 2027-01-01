@@ -129,7 +129,7 @@ impl CteInfo {
         let mut names = Vec::with_capacity(self.origins.len());
         for (field, &original) in self.plan.schema().fields().iter().zip(&self.origins) {
             let info = state.get_field_info(field.name())?;
-            let (name, hidden) = (info.name().to_string(), info.is_hidden());
+            let (name, visibility) = (info.name().to_string(), info.visibility());
             // Spark's CTERelationRef.newInstance preserves duplicate attributes
             // within one output while giving the reference fresh identities.
             let origin = *renewed
@@ -139,7 +139,7 @@ impl CteInfo {
                 CteKind::Definition | CteKind::Undefined => datafusion_common::HashSet::new(),
                 CteKind::ParameterView => self.bindings.get(&original).cloned().unwrap_or_default(),
             };
-            names.push(state.register_field_with_origin(name, hidden, origin, plan_ids));
+            names.push(state.register_field_with_origin(name, visibility, origin, plan_ids));
             if self.kind == CteKind::ParameterView {
                 state.parameter_view_origins_mut().insert(origin);
             }

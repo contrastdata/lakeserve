@@ -126,7 +126,7 @@ pub(super) async fn batch(
     while let Some(entries) = entries.try_next().await? {
         for entry in entries.iter().filter(|entry| selection.matches(entry)) {
             let file = &entry.data_file;
-            let key = unified_partition(metadata, file, &partition_type)?;
+            let key = unified_partition(&metadata.partition_specs, file, &partition_type)?;
             let index = match indexes.entry(key) {
                 Entry::Occupied(index) => *index.get(),
                 Entry::Vacant(index) => {

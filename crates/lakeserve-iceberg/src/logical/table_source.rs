@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
@@ -80,6 +81,14 @@ impl IcebergTableSource {
             self.scan.as_ref().clone().with_file_sample(sample),
         ))
     }
+
+    /// The source with those of the table's metadata columns that `names`, in lower case, has.
+    pub(crate) fn with_metadata_columns(&self, names: &HashSet<String>) -> Result<Self> {
+        Ok(Self::new(Arc::new(
+            self.scan.as_ref().clone().with_metadata_columns(names)?,
+        )))
+    }
+
     pub(crate) fn prepare(&self, planned: Arc<IcebergScanPlan>) -> Self {
         Self {
             scan: Arc::clone(&self.scan),
