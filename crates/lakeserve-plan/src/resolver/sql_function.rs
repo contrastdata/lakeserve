@@ -34,7 +34,7 @@ use crate::function::{
 };
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::state::{PlanResolverState, SessionVariableUse};
+use crate::resolver::state::PlanResolverState;
 
 /// What a function gives, with its parameters as columns.
 enum Body {
@@ -224,12 +224,7 @@ impl PlanResolver<'_> {
                 function.name
             )));
         }
-        if state.session_variables == SessionVariableUse::Refused {
-            return Err(PlanError::analysis(format!(
-                "[INVALID_TEMP_OBJ_REFERENCE] Cannot create the persistent object of the type VIEW because it references to the temporary object `{0}` of the type FUNCTION. Please make the temporary object `{0}` persistent, or make the persistent object temporary.",
-                function.name
-            )));
-        }
+        state.check_persistent("FUNCTION", &function.name)?;
         // Another function of the name can take its place without a change of any table.
         if let Some(inputs) = &mut state.inputs {
             inputs.others = true;

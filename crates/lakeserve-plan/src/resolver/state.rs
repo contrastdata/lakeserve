@@ -5,6 +5,7 @@ use std::sync::Arc;
 use datafusion_common::arrow::datatypes::{Field, FieldRef};
 use datafusion_common::{DFSchema, DFSchemaRef, HashMap, HashSet, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{TableStatus, ViewRead};
 use lakeserve_source::datasource::OptionLayer;
@@ -99,8 +100,6 @@ pub(super) enum SessionVariableUse {
     Values,
     /// The values that they have as the plan is run, for a plan that is kept: a temporary view.
     References,
-    /// Nothing: other sessions, which do not have the variables, can read the persistent view.
-    Refused,
 }
 
 #[derive(Debug, Default)]
@@ -179,6 +178,8 @@ pub(super) struct PlanResolverState {
     config: PlanResolverStateConfig,
     /// What a name of a session variable stands for.
     pub(super) session_variables: SessionVariableUse,
+    /// The persistent view that the statement creates, as error messages name it.
+    pub(super) created_view: Option<String>,
     /// The SQL functions whose bodies are being resolved, in lower case.
     pub(super) sql_functions: Vec<String>,
     /// The parameters of the statement, which stand for their values wherever it has their markers.
@@ -190,6 +191,8 @@ pub(super) struct PlanResolverState {
     lambda_param_scopes: Vec<Vec<(String, Option<FieldRef>)>>,
     /// The named windows defined in the current query, keyed by window name.
     windows: std::collections::HashMap<String, spec::Window>,
+    /// See [`Self::view_namespace`].
+    view_namespace: Vec<String>,
     /// The expressions of each grouping with grouping sets in the order they were written, by the
     /// grouping of its aggregate, which has them in another order.
     written_groupings: HashMap<Vec<Expr>, Vec<Expr>>,
@@ -267,10 +270,12 @@ impl PlanResolverState {
             subquery_references: HashMap::new(),
             config: PlanResolverStateConfig::default(),
             session_variables: SessionVariableUse::default(),
+            created_view: None,
             sql_functions: vec![],
             parameters: Parameters::default(),
             lambda_param_scopes: Vec::new(),
             windows: std::collections::HashMap::new(),
+            view_namespace: vec![],
             written_groupings: HashMap::new(),
             table_sources: TableSources::default(),
         }
@@ -659,6 +664,33 @@ impl PlanResolverState {
         }
     }
 
+    /// Refuses that a persistent view, which other sessions can read, reads something that only
+    /// this one has: the `kind` called `name`.
+    pub(super) fn check_persistent(&self, kind: &str, name: &str) -> PlanResult<()> {
+        let Some(view) = &self.created_view else {
+            return Ok(());
+        };
+        Err(PlanError::condition(
+            "INVALID_TEMP_OBJ_REFERENCE",
+            &[
+                ("objName", view),
+                ("obj", "VIEW"),
+                ("tempObjName", &quoted_name(&[name])),
+                ("tempObj", kind),
+            ],
+        ))
+    }
+
+    /// The catalog and the namespace that the names of tables are of in the query of a view that
+    /// tells them; elsewhere they are of the session's, and none is given.
+    pub(super) fn view_namespace(&self) -> &[String] {
+        &self.view_namespace
+    }
+
+    pub(super) fn set_view_namespace(&mut self, namespace: Vec<String>) {
+        self.view_namespace = namespace;
+    }
+
     /// Forgets, until the scope ends, the names that the statement gives to what is in reach at
     /// this place: a view or a function sees none of them.
     pub fn enter_own_scope(&mut self) -> OwnScope<'_> {
@@ -957,6 +989,7 @@ struct Names {
     parameters: Parameters,
     lambda_param_scopes: Vec<Vec<(String, Option<FieldRef>)>>,
     windows: std::collections::HashMap<String, spec::Window>,
+    view_namespace: Vec<String>,
 }
 
 impl Names {
@@ -988,6 +1021,7 @@ impl Names {
             &mut state.lambda_param_scopes,
         );
         swap(&mut self.windows, &mut state.windows);
+        swap(&mut self.view_namespace, &mut state.view_namespace);
     }
 }
 

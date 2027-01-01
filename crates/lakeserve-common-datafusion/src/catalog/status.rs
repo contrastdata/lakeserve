@@ -5,7 +5,8 @@ use datafusion_common::{Result, plan_err};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
-    CatalogPartitionField, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort, ViewPlan,
+    CatalogPartitionField, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
+    ViewOrigin, ViewPlan,
 };
 use crate::column_features::ColumnFeaturesBuilder;
 use crate::type_name::schema_tree;
@@ -142,6 +143,7 @@ pub enum TableKind {
         columns: Vec<TableColumnStatus>,
         comment: Option<String>,
         properties: Vec<(String, String)>,
+        origin: ViewOrigin,
     },
     TemporaryView {
         plan: ViewPlan,

@@ -16,6 +16,7 @@ use crate::resolver::state::{FieldInfo, PlanResolverState};
 
 mod aggregate;
 mod alias;
+mod catalog_view;
 mod column_op;
 mod cte;
 mod dedup;

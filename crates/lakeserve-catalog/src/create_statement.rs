@@ -105,6 +105,7 @@ pub fn create_statement<'a>(
             definition,
             columns,
             comment,
+            origin,
             ..
         } => {
             let columns: Vec<_> = columns
@@ -120,6 +121,8 @@ pub fn create_statement<'a>(
             );
             line(&mut output, format_args!("{})", columns.join(",\n")));
             comment_and_properties(&mut output, comment.as_deref(), &properties);
+            let mode = origin.schema_mode.name();
+            line(&mut output, format_args!("WITH SCHEMA {mode}"));
             line(&mut output, format_args!("AS {}", definition.trim_end()));
         }
         TableKind::TemporaryView { .. } | TableKind::GlobalTemporaryView { .. } => {

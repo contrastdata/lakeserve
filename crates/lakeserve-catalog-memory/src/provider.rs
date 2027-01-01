@@ -669,6 +669,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             replace,
             comment,
             properties,
+            origin,
         } = options;
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
@@ -716,7 +717,8 @@ impl CatalogProvider for MemoryCatalogProvider {
                 columns,
                 definition,
                 comment,
-                properties: properties.into_iter().collect(),
+                properties,
+                origin,
             },
         };
         db.views.insert(view.to_string(), status.clone());

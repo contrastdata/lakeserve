@@ -1424,6 +1424,47 @@ pub struct ViewDefinition {
     pub replace: bool,
     pub comment: Option<String>,
     pub properties: Vec<(String, String)>,
+    /// The mode of its `WITH SCHEMA` clause.
+    pub schema_mode: Option<ViewSchemaMode>,
+}
+
+/// What a view does when the columns of its query are no longer those it was created with.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ViewSchemaMode {
+    /// A column may only have become one that its type holds exactly.
+    Binding,
+    /// A column is cast to its type.
+    #[default]
+    Compensation,
+    /// A column takes the type that it has now.
+    TypeEvolution,
+    /// The view has the columns that its query has now.
+    Evolution,
+}
+
+impl ViewSchemaMode {
+    const ALL: [Self; 4] = [
+        Self::Binding,
+        Self::Compensation,
+        Self::TypeEvolution,
+        Self::Evolution,
+    ];
+
+    /// The mode as `WITH SCHEMA` names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Binding => "BINDING",
+            Self::Compensation => "COMPENSATION",
+            Self::TypeEvolution => "TYPE EVOLUTION",
+            Self::Evolution => "EVOLUTION",
+        }
+    }
+
+    /// The mode that [`Self::name`] names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.name() == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1844,6 +1885,9 @@ pub enum AlterViewOperation {
     },
     UnsetProperties {
         keys: Vec<String>,
+    },
+    SetSchemaMode {
+        mode: ViewSchemaMode,
     },
 }
 

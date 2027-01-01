@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::iter::once;
 
 use either::Either;
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec;
 use lakeserve_common::spec::QueryPlan;
 use lakeserve_common::stack::deeper;
@@ -35,7 +36,7 @@ use lakeserve_sql_parser::ast::statement::{
     RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, SetVariablesClause,
     ShowFunctionScope, ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause,
     SortColumnList, Statement, TableColumnIdentityOption, TableColumnIdentityOptions,
-    TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
+    TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList, ViewSchemaMode, ViewUsingClause,
 };
 use lakeserve_sql_parser::common::Sequence;
 use lakeserve_sql_parser::tree::TreeText;
@@ -859,7 +860,14 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                     let CreateViewClauses {
                         comment,
                         properties,
+                        schema_mode,
                     } = clauses.try_into()?;
+                    if temporary.is_some() && schema_mode.is_some() {
+                        return Err(SqlError::unsupported(condition_message(
+                            "UNSUPPORTED_FEATURE.TEMPORARY_VIEW_WITH_SCHEMA_BINDING_MODE",
+                            &[],
+                        )));
+                    }
                     let comment = comment.map(from_ast_string).transpose()?;
                     let properties = properties
                         .map(from_ast_property_list)
@@ -912,6 +920,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                                 replace: or_replace.is_some(),
                                 comment,
                                 properties,
+                                schema_mode: schema_mode.map(from_ast_view_schema_mode),
                             },
                         }
                     }
@@ -2780,6 +2789,7 @@ impl TryFrom<Vec<CreateTableClause>> for CreateTableClauses {
 struct CreateViewClauses {
     comment: Option<StringLiteral>,
     properties: Option<PropertyList>,
+    schema_mode: Option<ViewSchemaMode>,
 }
 
 impl TryFrom<Vec<CreateViewClause>> for CreateViewClauses {
@@ -2788,17 +2798,20 @@ impl TryFrom<Vec<CreateViewClause>> for CreateViewClauses {
     fn try_from(value: Vec<CreateViewClause>) -> Result<Self, Self::Error> {
         let mut output = Self::default();
         for clause in value {
-            match clause {
-                CreateViewClause::Comment(_, x) => {
-                    if output.comment.replace(x).is_some() {
-                        return Err(SqlError::invalid("duplicate COMMENT clause"));
-                    }
+            let (repeated, name) = match clause {
+                CreateViewClause::Comment(_, x) => (output.comment.replace(x).is_some(), "COMMENT"),
+                CreateViewClause::Properties(_, x) => {
+                    (output.properties.replace(x).is_some(), "TBLPROPERTIES")
                 }
-                CreateViewClause::Properties(_, properties) => {
-                    if output.properties.replace(properties).is_some() {
-                        return Err(SqlError::invalid("duplicate TBLPROPERTIES clause"));
-                    }
+                CreateViewClause::Schema(_, _, x) => {
+                    (output.schema_mode.replace(x).is_some(), "WITH SCHEMA")
                 }
+            };
+            if repeated {
+                return Err(SqlError::analysis(condition_message(
+                    "DUPLICATE_CLAUSES",
+                    &[("clauseName", name)],
+                )));
             }
         }
         Ok(output)
@@ -3782,6 +3795,9 @@ fn from_ast_alter_view_operation(
         } => spec::AlterViewOperation::UnsetProperties {
             keys: from_ast_property_key_list(properties)?,
         },
+        AlterViewOperation::SetSchemaMode(_, _, mode) => spec::AlterViewOperation::SetSchemaMode {
+            mode: from_ast_view_schema_mode(mode),
+        },
         AlterViewOperation::Query(
             _,
             SourceQuery {
@@ -3793,6 +3809,15 @@ fn from_ast_alter_view_operation(
             input: Box::new(from_ast_query(query)?),
         },
     })
+}
+
+fn from_ast_view_schema_mode(mode: ViewSchemaMode) -> spec::ViewSchemaMode {
+    match mode {
+        ViewSchemaMode::Binding(_) => spec::ViewSchemaMode::Binding,
+        ViewSchemaMode::Compensation(_) => spec::ViewSchemaMode::Compensation,
+        ViewSchemaMode::TypeEvolution(..) => spec::ViewSchemaMode::TypeEvolution,
+        ViewSchemaMode::Evolution(_) => spec::ViewSchemaMode::Evolution,
+    }
 }
 
 fn temporary_view_name(name: spec::ObjectName) -> SqlResult<spec::Identifier> {

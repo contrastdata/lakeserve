@@ -99,7 +99,101 @@ pub struct PlanConfig {
     pub legacy_allow_parameterless_count: bool,
 }
 
+/// A setting that says what the query of a stored view means, by Spark's name.
+struct ViewSetting {
+    key: &'static str,
+    get: fn(&PlanConfig) -> String,
+    /// Sets it, unless the value is not one of its.
+    set: fn(&mut PlanConfig, &str) -> Option<()>,
+}
+
+macro_rules! view_switch {
+    ($key:literal, $field:ident) => {
+        ViewSetting {
+            key: $key,
+            get: |config| config.$field.to_string(),
+            set: |config, value| {
+                config.$field = value.to_ascii_lowercase().parse().ok()?;
+                Some(())
+            },
+        }
+    };
+}
+
+const VIEW_SETTINGS: [ViewSetting; 12] = [
+    view_switch!("spark.sql.ansi.enabled", ansi_mode),
+    view_switch!("spark.sql.caseSensitive", case_sensitive),
+    view_switch!("spark.sql.crossJoin.enabled", cross_join_enabled),
+    view_switch!("spark.sql.groupByAliases", group_by_aliases),
+    view_switch!("spark.sql.groupByOrdinal", group_by_ordinal),
+    view_switch!("spark.sql.orderByOrdinal", order_by_ordinal),
+    view_switch!("spark.sql.legacy.sizeOfNull", legacy_size_of_null),
+    view_switch!(
+        "spark.sql.legacy.typeCoercion.datetimeToString.enabled",
+        legacy_type_coercion_datetime_to_string
+    ),
+    view_switch!(
+        "spark.sql.legacy.allowParameterlessCount",
+        legacy_allow_parameterless_count
+    ),
+    ViewSetting {
+        key: "spark.sql.session.timeZone",
+        get: |config| config.session_timezone.to_string(),
+        set: |config, value| {
+            config.session_timezone = Arc::from(value);
+            Some(())
+        },
+    },
+    ViewSetting {
+        key: "spark.sql.timestampType",
+        get: |config| match config.default_timestamp_type {
+            DefaultTimestampType::TimestampLtz => "TIMESTAMP_LTZ".to_string(),
+            DefaultTimestampType::TimestampNtz => "TIMESTAMP_NTZ".to_string(),
+        },
+        set: |config, value| {
+            config.default_timestamp_type = match value {
+                "TIMESTAMP_LTZ" => DefaultTimestampType::TimestampLtz,
+                "TIMESTAMP_NTZ" => DefaultTimestampType::TimestampNtz,
+                _ => return None,
+            };
+            Some(())
+        },
+    },
+    ViewSetting {
+        key: "spark.sql.mapKeyDedupPolicy",
+        get: |config| match config.map_key_dedup_policy {
+            MapKeyDedupPolicy::Exception => "EXCEPTION".to_string(),
+            MapKeyDedupPolicy::LastWin => "LAST_WIN".to_string(),
+        },
+        set: |config, value| {
+            config.map_key_dedup_policy = match value {
+                "EXCEPTION" => MapKeyDedupPolicy::Exception,
+                "LAST_WIN" => MapKeyDedupPolicy::LastWin,
+                _ => return None,
+            };
+            Some(())
+        },
+    },
+];
+
 impl PlanConfig {
+    /// The settings that a view created now keeps.
+    pub(crate) fn view_settings(&self) -> Vec<(String, String)> {
+        let setting = |setting: &ViewSetting| (setting.key.to_string(), (setting.get)(self));
+        VIEW_SETTINGS.iter().map(setting).collect()
+    }
+
+    /// The settings of the session with those that a view keeps in their place.
+    pub(crate) fn with_view_settings(&self, settings: &[(String, String)]) -> Self {
+        let mut config = self.clone();
+        for (key, value) in settings {
+            if let Some(setting) = VIEW_SETTINGS.iter().find(|setting| setting.key == key) {
+                let _ = (setting.set)(&mut config, value);
+            }
+        }
+        config
+    }
+
     pub fn new() -> PlanResult<Self> {
         Ok(Self::default())
     }
@@ -170,5 +264,44 @@ impl Default for PlanConfig {
             legacy_allow_parameterless_count: false,
             exact_spark_compatibility: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_keeps_the_settings_it_was_created_with() {
+        let created = PlanConfig {
+            session_timezone: Arc::from("Asia/Tokyo"),
+            default_timestamp_type: DefaultTimestampType::TimestampNtz,
+            ansi_mode: false,
+            legacy_type_coercion_datetime_to_string: true,
+            legacy_size_of_null: false,
+            map_key_dedup_policy: MapKeyDedupPolicy::LastWin,
+            cross_join_enabled: false,
+            case_sensitive: true,
+            group_by_aliases: false,
+            group_by_ordinal: false,
+            order_by_ordinal: false,
+            legacy_allow_parameterless_count: true,
+            ..PlanConfig::default()
+        };
+        let session = PlanConfig {
+            session_user_id: "me".to_string(),
+            ..PlanConfig::default()
+        };
+        let read = session.with_view_settings(&created.view_settings());
+        let expected = PlanConfig {
+            session_user_id: "me".to_string(),
+            ..created
+        };
+        assert_eq!(read, expected);
+        let settings = [
+            ("spark.sql.ansi.enabled".to_string(), "maybe".to_string()),
+            ("spark.sql.other".to_string(), "1".to_string()),
+        ];
+        assert_eq!(session.with_view_settings(&settings), session);
     }
 }

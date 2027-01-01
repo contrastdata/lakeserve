@@ -461,6 +461,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
   them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
 
+- A stored view gives the same answer in every session. It keeps the namespace, the settings (such as
+  the time zone and ANSI mode) and the column names it was created with, as in Spark. Read from
+  another namespace, `SELECT * FROM d1.v` silently read the table of the same name there. Columns
+  that a table gets later no longer break the views that select `*` from it, reordered ones no
+  longer change places, and a column whose type has changed is cast to that of the view.
+  `WITH SCHEMA BINDING`, `COMPENSATION`, `TYPE EVOLUTION` and `EVOLUTION` say what else to do in
+  `CREATE VIEW` and `ALTER VIEW`. A view that reads a temporary view is refused.
+
 - `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
   `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
   these casts returned an unrelated value.
