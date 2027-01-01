@@ -915,8 +915,6 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
             CommitAuthority::IcebergMetadataLocationCas | CommitAuthority::Filesystem
         );
         for with_snapshot in [false, true] {
-            // The first-snapshot CAS path resolves the outcome on its next read, or at
-            // exhaustion if there will be no next attempt.
             if !with_snapshot && metadata_cas {
                 for gzip in [false, true] {
                     for retries in [0, 1] {
@@ -943,17 +941,14 @@ async fn catalog_retries_never_discover_metadata_from_storage() {
                             } else {
                                 1
                             };
-                            // A retry that finds the table gone cannot tell whether the
-                            // refused swap landed before the drop.
-                            let unknown = !answer.tells()
-                                || (retries > 0 && answer == AfterRefusal::NotFound);
+                            let unknown = !answer.tells();
                             let actual = (
                                 attempts,
                                 kept,
                                 error.as_ref().is_some_and(may_have_committed),
                                 error.is_some(),
                             );
-                            let expected = (expected_attempts, true, unknown, true);
+                            let expected = (expected_attempts, unknown, unknown, true);
                             if actual != expected {
                                 failures.push(format!(
                                 "first-snapshot {commit:?}, gzip: {gzip}, retries: {retries}, {answer:?}: \

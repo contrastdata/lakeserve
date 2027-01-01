@@ -28,7 +28,8 @@ use crate::spec::manifest::ManifestEntry;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
     DataFile, FormatVersion, ManifestContentType, ManifestFile, ManifestStatus, Operation,
-    PartitionSpec, Schema, SnapshotBuilder, SnapshotReference, SnapshotRetention, TableUpdate,
+    PartitionSpec, Schema, Snapshot, SnapshotBuilder, SnapshotReference, SnapshotRetention,
+    TableUpdate,
 };
 use crate::utils::join_table_uri;
 
@@ -285,8 +286,6 @@ pub struct SnapshotProducer<'a> {
     pub manifest_metadata: Option<crate::spec::manifest::ManifestMetadata>,
     pub partition_specs: Vec<PartitionSpec>,
     pub write_path_mode: crate::utils::WritePathMode,
-    /// If true, create a snapshot with no parent (for bootstrap scenarios)
-    pub is_bootstrap: bool,
     pub row_lineage_start_row_id: Option<i64>,
     pub dynamic_partition_overwrite: bool,
     /// The data sequence number of the added data files, if not the new snapshot's: that of
@@ -428,7 +427,6 @@ impl<'a> SnapshotProducer<'a> {
             manifest_metadata,
             partition_specs: Vec::new(),
             write_path_mode: crate::utils::WritePathMode::Absolute,
-            is_bootstrap: false,
             row_lineage_start_row_id: None,
             dynamic_partition_overwrite: false,
             added_data_sequence_number: None,
@@ -482,13 +480,6 @@ impl<'a> SnapshotProducer<'a> {
 
     pub fn with_write_path_mode(mut self, mode: crate::utils::WritePathMode) -> Self {
         self.write_path_mode = mode;
-        self
-    }
-
-    /// Enable bootstrap mode: create a snapshot with no parent.
-    /// This is used when creating the first snapshot for a table.
-    pub fn with_bootstrap(mut self, is_bootstrap: bool) -> Self {
-        self.is_bootstrap = is_bootstrap;
         self
     }
 
@@ -659,7 +650,11 @@ impl<'a> SnapshotProducer<'a> {
         let metadata = match self.manifest_metadata.clone() {
             Some(meta) => meta,
             _ => {
-                let schema_id = self.tx.snapshot().schema_id().unwrap_or_default();
+                let schema_id = self
+                    .tx
+                    .parent()
+                    .and_then(Snapshot::schema_id)
+                    .unwrap_or_default();
                 let schema = Schema::builder()
                     .with_schema_id(schema_id)
                     .with_fields(vec![])
@@ -680,9 +675,11 @@ impl<'a> SnapshotProducer<'a> {
 
         let snapshot_id = statement.snapshot_id();
         let sequence_number = self.tx.next_sequence_number(format_version)?;
-        let parent_snapshot = self.tx.snapshot();
+        let parent_snapshot = self.tx.parent();
         let mut parent_manifests = Vec::new();
-        if !self.is_bootstrap && !parent_snapshot.manifest_list().is_empty() {
+        if let Some(parent_snapshot) =
+            parent_snapshot.filter(|parent| !parent.manifest_list().is_empty())
+        {
             let cached = match (statement.metadata_cache(), Url::parse(self.tx.table_uri())) {
                 (Some(cache), Ok(table_url)) => {
                     cached_manifest_list(cache, &table_url, parent_snapshot.manifest_list()).await
@@ -815,7 +812,7 @@ impl<'a> SnapshotProducer<'a> {
             }
         }
 
-        let previous_summary = (!self.is_bootstrap).then(|| parent_snapshot.summary());
+        let previous_summary = parent_snapshot.map(Snapshot::summary);
         let mut summary = metrics.summary(operation, previous_summary);
         if self.dynamic_partition_overwrite {
             summary = summary.with_property("replace-partitions", "true");
@@ -825,7 +822,7 @@ impl<'a> SnapshotProducer<'a> {
         for manifest in &manifests {
             list_writer.append(manifest.clone());
         }
-        let parent_snapshot_id = (!self.is_bootstrap).then_some(parent_snapshot.snapshot_id());
+        let parent_snapshot_id = parent_snapshot.map(Snapshot::snapshot_id);
         let list_bytes = list_writer.to_bytes_with_context(ManifestListWriteContext {
             version: format_version,
             snapshot_id,
@@ -896,7 +893,9 @@ impl<'a> SnapshotProducer<'a> {
         let schema_id = if let Some(meta) = &self.manifest_metadata {
             meta.schema_id
         } else {
-            parent_snapshot.schema_id().unwrap_or_default()
+            parent_snapshot
+                .and_then(Snapshot::schema_id)
+                .unwrap_or_default()
         };
         for (key, value) in self.action_summary_properties.iter() {
             summary = summary.with_property(key, value);

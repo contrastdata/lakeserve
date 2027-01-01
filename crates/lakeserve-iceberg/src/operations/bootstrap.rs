@@ -32,22 +32,13 @@ use crate::physical_plan::commit::IcebergCommitInfo;
 use crate::spec::metadata::table_metadata::SnapshotLog;
 use crate::spec::partition::PartitionSpec;
 use crate::spec::schema::Schema as IcebergSchema;
-use crate::spec::snapshots::{MAIN_BRANCH, SnapshotBuilder, SnapshotReference, SnapshotRetention};
+use crate::spec::snapshots::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use crate::spec::{FormatVersion, SortOrder, TableMetadata};
 use crate::table::metadata_loader::{
     encode_metadata_file, metadata_file_extension_from_properties, metadata_file_version_from_path,
     write_version_hint,
 };
 use crate::utils::{WritePathMode, external_error};
-
-/// Strategy for persisting metadata during bootstrap
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PersistStrategy {
-    /// Generate and write a new version of the metadata file (standard Iceberg approach)
-    NewVersion,
-    /// Generate and write a new UUID-style metadata file for catalog-backed tables.
-    NewUuidVersion,
-}
 
 /// Metadata file naming style for bootstrapping a table with no metadata files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,20 +199,9 @@ pub(crate) async fn prepare_bootstrap_snapshot(
     let mut row_lineage_metadata = table_metadata.clone();
     let row_lineage_start_row_id = row_lineage_metadata.row_lineage_start_row_id();
 
-    let empty_snapshot = SnapshotBuilder::new()
-        .with_snapshot_id(0)
-        .with_sequence_number(0)
-        .with_manifest_list(String::new())
-        .with_summary(crate::spec::snapshots::Summary::new(
-            crate::spec::Operation::Append,
-        ))
-        .with_schema_id(iceberg_schema.schema_id())
-        .build()
-        .map_err(DataFusionError::Execution)?;
-
     let transaction = Transaction::new(
         table_url.to_string(),
-        empty_snapshot,
+        None,
         table_metadata.last_sequence_number,
     );
     let manifest_metadata = crate::spec::manifest::ManifestMetadata::new(
@@ -238,7 +218,6 @@ pub(crate) async fn prepare_bootstrap_snapshot(
         Some(store_ctx.clone()),
         Some(manifest_metadata),
     )
-    .with_bootstrap(true)
     .with_action_summary_properties(
         commit_info
             .action_summary
@@ -282,19 +261,7 @@ pub async fn bootstrap_new_table_with_style(
         )?;
     check_schema_format_version(&iceberg_schema, format_version, SchemaFor::NewTable)?;
 
-    // Create a minimal transaction context (no parent snapshot)
-    let empty_snapshot = SnapshotBuilder::new()
-        .with_snapshot_id(0)
-        .with_sequence_number(0)
-        .with_manifest_list(String::new())
-        .with_summary(crate::spec::snapshots::Summary::new(
-            crate::spec::Operation::Append,
-        ))
-        .with_schema_id(iceberg_schema.schema_id())
-        .build()
-        .map_err(DataFusionError::Execution)?;
-
-    let transaction = Transaction::new(table_url.to_string(), empty_snapshot, 0);
+    let transaction = Transaction::new(table_url.to_string(), None, 0);
     let manifest_metadata = crate::spec::manifest::ManifestMetadata::new(
         Arc::new(iceberg_schema.clone()),
         iceberg_schema.schema_id(),
@@ -304,14 +271,12 @@ pub async fn bootstrap_new_table_with_style(
     );
     let row_lineage_start_row_id = (format_version >= FormatVersion::V3).then_some(0);
 
-    // Use SnapshotProducer in bootstrap mode
     let snapshot_producer = SnapshotProducer::new(
         &transaction,
         commit_info.data_files.clone(),
         Some(store_ctx.clone()),
         Some(manifest_metadata),
     )
-    .with_bootstrap(true)
     .with_action_summary_properties(
         commit_info
             .action_summary
@@ -599,101 +564,6 @@ pub(crate) fn prepare_empty_table_replacement(
     prepare_metadata_version(replacement_metadata, version, metadata_style)
 }
 
-/// Bootstrap the first snapshot for an existing table that has no current snapshot
-///
-/// This is used when a table was created via CREATE TABLE but has no data yet.
-/// The persist_strategy determines how the metadata is written:
-/// - NewVersion: Creates a new metadata version (standard Iceberg)
-/// - NewUuidVersion: Creates a new UUID-style metadata version for catalog-backed tables
-pub async fn bootstrap_first_snapshot(
-    table_url: &Url,
-    store_ctx: &StoreContext,
-    commit_info: &IcebergCommitInfo,
-    mut table_metadata: TableMetadata,
-    latest_meta_path: &str,
-    previous_metadata_file: Option<&str>,
-    persist_strategy: PersistStrategy,
-    statement: &mut CommitStatement,
-) -> Result<BootstrapResult> {
-    let previous_entry = previous_metadata_log_entry(
-        table_url,
-        previous_metadata_file.map_or(
-            PreviousMetadataFile::ObjectPath(latest_meta_path),
-            PreviousMetadataFile::CatalogLocation,
-        ),
-        table_metadata.last_updated_ms,
-    )?;
-    let prepared_snapshot = prepare_bootstrap_snapshot(
-        table_url,
-        store_ctx,
-        commit_info,
-        &table_metadata,
-        statement,
-    )
-    .await?;
-
-    let snapshot = match prepared_snapshot
-        .action_commit()
-        .updates()
-        .iter()
-        .find_map(|update| match update {
-            crate::spec::catalog::TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
-            _ => None,
-        }) {
-        Some(snapshot) => snapshot,
-        None => {
-            prepared_snapshot.cleanup(statement).await;
-            return Err(DataFusionError::Plan(
-                "No snapshot in bootstrap commit".to_string(),
-            ));
-        }
-    };
-
-    let commit_timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
-    table_metadata.current_snapshot_id = Some(snapshot.snapshot_id());
-    table_metadata.snapshots.push(snapshot.clone());
-    add_statistics(&mut table_metadata, &prepared_snapshot);
-    table_metadata.snapshot_log.push(SnapshotLog {
-        timestamp_ms: snapshot.timestamp_ms(),
-        snapshot_id: snapshot.snapshot_id(),
-    });
-    table_metadata.metadata_log.push(previous_entry);
-    table_metadata.last_sequence_number = snapshot.sequence_number();
-    table_metadata.last_updated_ms = commit_timestamp_ms;
-    if let Some(added_rows) = snapshot.added_rows {
-        table_metadata.advance_next_row_id(added_rows);
-    }
-
-    table_metadata
-        .refs
-        .entry(MAIN_BRANCH.to_string())
-        .or_insert_with(|| SnapshotReference {
-            snapshot_id: snapshot.snapshot_id(),
-            retention: SnapshotRetention::Branch {
-                min_snapshots_to_keep: None,
-                max_snapshot_age_ms: None,
-                max_ref_age_ms: None,
-            },
-        });
-
-    let version = metadata_file_version_from_path(latest_meta_path)
-        .map(|version| version + 1)
-        .unwrap_or_else(|| table_metadata.metadata_log.len() as i32 + 1);
-    let metadata_style = match persist_strategy {
-        PersistStrategy::NewVersion => NewTableMetadataStyle::Hadoop,
-        PersistStrategy::NewUuidVersion => NewTableMetadataStyle::Uuid,
-    };
-    finish_bootstrap(
-        store_ctx,
-        table_metadata,
-        version,
-        prepared_snapshot,
-        metadata_style,
-        statement,
-    )
-    .await
-}
-
 async fn finish_bootstrap(
     store: &StoreContext,
     metadata: TableMetadata,
@@ -827,6 +697,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::spec::snapshots::SnapshotBuilder;
     use crate::spec::{
         BlobMetadata, NestedField, NullOrder, Operation, PartitionStatisticsFile, PrimitiveType,
         SortDirection, SortField, SortOrder, StatisticsFile, Transform, Type,

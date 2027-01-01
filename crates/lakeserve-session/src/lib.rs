@@ -64,6 +64,7 @@ mod tests {
     mod file_ordering;
     mod files_relation;
     mod fingerprint;
+    mod first_snapshot;
     mod formatted_values;
     mod function_rows;
     mod functions;

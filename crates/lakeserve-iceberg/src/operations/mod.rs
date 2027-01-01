@@ -36,17 +36,19 @@ pub use statement::CommitStatement;
 
 use crate::spec::{FormatVersion, Snapshot};
 
+/// The state of a table that a commit adds a snapshot to.
 pub struct Transaction {
     table_uri: String,
-    snapshot: Snapshot,
+    parent: Option<Snapshot>,
     last_sequence_number: i64,
 }
 
 impl Transaction {
-    pub fn new(table_uri: String, snapshot: Snapshot, last_sequence_number: i64) -> Self {
+    /// Adds a snapshot after `parent`, or the first one.
+    pub fn new(table_uri: String, parent: Option<Snapshot>, last_sequence_number: i64) -> Self {
         Self {
             table_uri,
-            snapshot,
+            parent,
             last_sequence_number,
         }
     }
@@ -55,8 +57,8 @@ impl Transaction {
         &self.table_uri
     }
 
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
+    pub fn parent(&self) -> Option<&Snapshot> {
+        self.parent.as_ref()
     }
 
     pub fn next_sequence_number(&self, format_version: FormatVersion) -> Result<i64, String> {

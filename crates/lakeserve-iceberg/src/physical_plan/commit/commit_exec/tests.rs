@@ -910,14 +910,15 @@ fn replayed_commit_keeps_files_published_by_the_previous_attempt() {
                 &Url::parse("file:///").expect("file store URL"),
                 publication_store,
             );
-            let result = commit
+            // A commit whose acknowledgement was lost finds its snapshot in the table.
+            let batches = commit
                 .execute(0, context.task_ctx())
                 .expect("first attempt")
                 .try_collect::<Vec<_>>()
-                .await;
+                .await
+                .expect("published first attempt");
+            assert_eq!(batches[0].num_rows(), 1);
             if lose_acknowledgement {
-                result.expect_err("publication succeeded but its acknowledgement was lost");
-                // The outcome is unknown: the manifests and the list stay.
                 let objects = memory
                     .list(Some(&Path::from("tmp/replayed-commit/metadata")))
                     .map_ok(|object| object.location.to_string())
@@ -932,9 +933,6 @@ fn replayed_commit_keeps_files_published_by_the_previous_attempt() {
                     objects.iter().any(|path| path.contains("/manifest-")),
                     "{objects:?}"
                 );
-            } else {
-                let batches = result.expect("published first attempt");
-                assert_eq!(batches[0].num_rows(), 1);
             }
             store_ctx
                 .prefixed
