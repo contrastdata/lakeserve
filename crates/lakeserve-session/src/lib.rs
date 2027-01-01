@@ -114,6 +114,7 @@ mod tests {
 
     mod overlay;
     mod partition_types;
+    mod partitions;
 
     mod modes;
 

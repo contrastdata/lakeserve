@@ -17,7 +17,7 @@ use crate::resolver::state::PlanResolverState;
 
 pub(super) mod attribute;
 mod cast;
-mod coercion;
+pub(super) mod coercion;
 mod function;
 mod grouping;
 mod lambda;

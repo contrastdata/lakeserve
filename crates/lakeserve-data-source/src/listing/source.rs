@@ -4,6 +4,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
@@ -28,6 +29,7 @@ use object_store::{ObjectMeta, ObjectStore};
 use url::Url;
 
 use crate::listing::partition_types::PartitionTypes;
+use crate::listing::partitions::{partitions, with_partition_texts};
 use crate::listing::planner::kept_files_for_scan;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig};
 use crate::listing::utils::{
@@ -207,6 +209,17 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         ) {
             (Some(a), Some(b)) => a.plans_as(b),
             _ => false,
+        }
+    }
+
+    async fn partitions(
+        &self,
+        source: &Arc<dyn TableSource>,
+        ctx: &dyn Session,
+    ) -> Result<Option<RecordBatch>> {
+        match source.downcast_ref::<ListingTableSource>() {
+            Some(source) => partitions(source, ctx).await.map(Some),
+            None => Ok(None),
         }
     }
 
@@ -406,6 +419,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             SinkMode::Overwrite | SinkMode::Replace => true,
             mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
         };
+        let input = with_partition_texts(ctx, input, &partition_by)?;
         let write_format = T::write(ctx, options)?;
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(FileWriteNode::new(

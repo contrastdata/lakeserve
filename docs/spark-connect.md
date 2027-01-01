@@ -197,7 +197,7 @@ only in the DataFrame API and have no tests.
 | `getTableProperties`, `getCreateTableString` | Stable | The latter without `asSerde`. |
 | `refreshTable` | Stable | Drops what the server holds of the table's metadata. |
 | `refreshByPath` | Stable | Queries of files at the path see new ones at once. |
-| `listPartitions`, `recoverPartitions` | Not implemented | Always rejected. |
+| `listPartitions`, `recoverPartitions` | Stable | As `SHOW PARTITIONS` and `MSCK REPAIR TABLE`. |
 | `cacheTable`, `uncacheTable`, `isCached`, `clearCache` | Stable | Without an effect on reads: the server decides what it holds in memory. `isCached` tells what the session asked for. |
 
 ## AnalyzePlan requests

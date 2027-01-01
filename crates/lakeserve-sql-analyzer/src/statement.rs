@@ -515,6 +515,36 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             alter: _,
             table: _,
             name,
+            operation: AlterTableOperation::RecoverPartitions { .. },
+        } => {
+            let node = spec::CommandNode::RecoverPartitions {
+                table: from_ast_object_name(name)?,
+                statement: "ALTER TABLE RECOVER PARTITIONS".to_string(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        // Partitions are found in the directories of a table: there are none to add or drop.
+        Statement::RepairTable { name, .. } => {
+            let node = spec::CommandNode::RecoverPartitions {
+                table: from_ast_object_name(name)?,
+                statement: "MSCK REPAIR TABLE".to_string(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::ShowPartitions {
+            name, partition, ..
+        } => {
+            let partition = partition.map(from_ast_partition).transpose()?;
+            let node = spec::CommandNode::ShowPartitions {
+                table: from_ast_object_name(name)?,
+                partition: partition.unwrap_or_default(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::AlterTable {
+            alter: _,
+            table: _,
+            name,
             operation,
         } => {
             let node = spec::CommandNode::AlterTable {

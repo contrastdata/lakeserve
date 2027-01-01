@@ -1242,6 +1242,7 @@ impl Shape {
             | C::ListCatalogs { .. }
             | C::ShowTableProperties { .. }
             | C::ShowTables { .. }
+            | C::ShowPartitions { .. }
             | C::ShowTableExtended { .. }
             | C::ShowFunctions { .. }
             | C::ListTables { .. }

@@ -114,7 +114,7 @@ impl PlanResolver<'_> {
     }
 
     /// Rows of strings, given by column.
-    fn strings_plan<const N: usize>(
+    pub(super) fn strings_plan<const N: usize>(
         &self,
         columns: [(&str, Vec<Option<String>>); N],
     ) -> PlanResult<LogicalPlan> {

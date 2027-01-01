@@ -145,6 +145,7 @@ impl CommandPlan {
                 | CommandNode::DescribeTable { .. }
                 | CommandNode::ShowCreateTable { .. }
                 | CommandNode::ShowTables { .. }
+                | CommandNode::ShowPartitions { .. }
         )
     }
 
@@ -551,8 +552,15 @@ pub enum CommandNode {
         /// The query for `CREATE TABLE ... AS SELECT ...` (CTAS) statements.
         query: Box<QueryPlan>,
     },
+    /// The statement is named in errors.
     RecoverPartitions {
         table: ObjectName,
+        statement: String,
+    },
+    ShowPartitions {
+        table: ObjectName,
+        /// The values of some partition columns, to show only partitions that have them.
+        partition: Vec<(Identifier, Option<Expr>)>,
     },
     IsCached {
         table: ObjectName,

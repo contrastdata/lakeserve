@@ -13,6 +13,7 @@ use crate::ast::expression::{
     BooleanLiteral, Expr, FunctionArgumentList, IntervalExpr, OrderDirection,
 };
 use crate::ast::identifier::{Ident, ObjectName, table_ident};
+use crate::ast::keywords;
 use crate::ast::keywords::{
     Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collation, Collection, Column,
@@ -22,12 +23,13 @@ use crate::ast::keywords::{
     Fileformat, First, For, Format, Formatted, From, Function, Functions, Generated, Global,
     Identity, If, Immediate, In, Increment, Index, Indexes, Inpath, Inputformat, Insert, Interval,
     Into, Is, Items, Keys, Lazy, Like, Limit, Lines, Load, Local, Location, Map, Matched,
-    Materialize, Merge, Name, Namespace, Namespaces, Noscan, Not, Null, On, Options, Or,
+    Materialize, Merge, Msck, Name, Namespace, Namespaces, Noscan, Not, Null, On, Options, Or,
     Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
-    Refresh, Rename, Replace, Reset, Restrict, Row, Schema, Schemas, Serde, Serdeproperties, Set,
-    Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target, Tblproperties,
-    Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User,
-    Using, Values, Var, Variable, Verbose, Verify, View, Views, When, With, Zone,
+    Refresh, Rename, Repair, Replace, Reset, Restrict, Row, Schema, Schemas, Serde,
+    Serdeproperties, Set, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables,
+    Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache,
+    Unset, Update, Use, User, Using, Values, Var, Variable, Verbose, Verify, View, Views, When,
+    With, Zone,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -183,6 +185,13 @@ pub enum Statement {
         table: Table,
         name: ObjectName,
     },
+    RepairTable {
+        msck: Option<Msck>,
+        repair: Repair,
+        table: Table,
+        name: ObjectName,
+        action: Option<(RepairTableAction, Partitions)>,
+    },
     RefreshByPath {
         refresh: Refresh,
         path: StringLiteral,
@@ -259,6 +268,13 @@ pub enum Statement {
         tables: Tables,
         from: Option<(Either<From, In>, ObjectName)>,
         like: Option<(Option<Like>, StringLiteral)>,
+    },
+    ShowPartitions {
+        show: Show,
+        partitions: Partitions,
+        name: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        partition: Option<PartitionClause>,
     },
     ShowTableExtended {
         show: Show,
@@ -1452,6 +1468,13 @@ pub struct DeleteTableAlias {
     #[parser(function = |(), o| table_ident(o))]
     pub table: Ident,
     pub columns: Option<IdentList>,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum RepairTableAction {
+    Add(Add),
+    Drop(Drop),
+    Sync(keywords::Sync),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

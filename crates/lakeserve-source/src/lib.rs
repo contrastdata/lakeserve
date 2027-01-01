@@ -9,3 +9,4 @@ pub mod lakeprocedure;
 pub mod lakerelation;
 pub mod lakesource;
 pub mod otlp;
+pub mod partition;

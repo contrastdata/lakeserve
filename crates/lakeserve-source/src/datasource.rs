@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
@@ -493,6 +494,18 @@ pub trait DataSource: Send + Sync {
     /// cannot tell says no, and no plan of its reads is kept for later queries.
     fn plans_alike(&self, _a: &Arc<dyn TableSource>, _b: &Arc<dyn TableSource>) -> bool {
         false
+    }
+
+    /// The partitions of `source` that this data source created: the distinct values of its
+    /// partition columns, as it has them in directories, one row for each. A table without
+    /// partition columns gives no column. `None` if the data source does not manage its tables'
+    /// partitions in this way.
+    async fn partitions(
+        &self,
+        _source: &Arc<dyn TableSource>,
+        _ctx: &dyn Session,
+    ) -> Result<Option<RecordBatch>> {
+        Ok(None)
     }
 
     /// What tells whether `scan`, of a source that this data source created, would be planned as

@@ -26,6 +26,7 @@ mod explain;
 mod function;
 mod insert;
 mod merge;
+mod partitions;
 mod procedure;
 mod row_level;
 mod session_variable;
@@ -234,8 +235,13 @@ impl PlanResolver<'_> {
                 table: table.into(),
                 options: DropTableOptions { if_exists, purge },
             }),
-            CommandNode::RecoverPartitions { .. } => {
-                Err(PlanError::todo("PlanNode::RecoverPartitions"))
+            CommandNode::RecoverPartitions { table, statement } => {
+                self.resolve_command_recover_partitions(table, &statement, state)
+                    .await
+            }
+            CommandNode::ShowPartitions { table, partition } => {
+                self.resolve_command_show_partitions(table, partition, state)
+                    .await
             }
             CommandNode::IsCached { table } => {
                 self.resolve_catalog_command(CatalogCommand::IsCached {

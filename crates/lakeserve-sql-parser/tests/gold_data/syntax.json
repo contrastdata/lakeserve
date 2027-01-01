@@ -6252,6 +6252,14 @@
               }
             },
             {
+              "name": "Keyword(Msck)",
+              "node": {
+                "terminal": {
+                  "keyword": "MSCK"
+                }
+              }
+            },
+            {
               "name": "Keyword(Name)",
               "node": {
                 "terminal": {
@@ -6596,6 +6604,14 @@
               }
             },
             {
+              "name": "Keyword(Repair)",
+              "node": {
+                "terminal": {
+                  "keyword": "REPAIR"
+                }
+              }
+            },
+            {
               "name": "Keyword(Repeatable)",
               "node": {
                 "terminal": {
@@ -6912,6 +6928,14 @@
               "node": {
                 "terminal": {
                   "keyword": "SUBSTRING"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Sync)",
+              "node": {
+                "terminal": {
+                  "keyword": "SYNC"
                 }
               }
             },
@@ -8592,6 +8616,14 @@
               }
             },
             {
+              "name": "Option(Keyword(Msck))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Keyword(Msck)"
+                }
+              }
+            },
+            {
               "name": "Option(Keyword(Natural))",
               "node": {
                 "optional": {
@@ -9332,6 +9364,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Option(Operator(Equals)), PropertyValue)"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(RepairTableAction, Keyword(Partitions)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(RepairTableAction, Keyword(Partitions))"
                 }
               }
             },
@@ -10254,6 +10294,34 @@
                     "sequence": [
                       {
                         "nonTerminal": "Keyword(Minutes)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "RepairTableAction",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Add)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Drop)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Sync)"
                       }
                     ]
                   }
@@ -11628,6 +11696,25 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Option(Keyword(Msck))"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Repair)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(RepairTableAction, Keyword(Partitions)))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Refresh)"
                       },
                       {
@@ -11824,6 +11911,22 @@
                       },
                       {
                         "nonTerminal": "Option(Tuple(Option(Keyword(Like)), StringLiteral))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Show)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Partitions)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(PartitionClause)"
                       }
                     ]
                   },
@@ -14436,6 +14539,19 @@
                   },
                   {
                     "nonTerminal": "PropertyValue"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(RepairTableAction, Keyword(Partitions))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "RepairTableAction"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Partitions)"
                   }
                 ]
               }

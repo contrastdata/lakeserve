@@ -554,21 +554,18 @@ impl CatalogCommand {
             CatalogCommand::RefreshTable { table } => {
                 // Spark drops what it holds of the table and fails if the table does not exist.
                 manager.refresh_table(&table).await?;
-                manager.get_table_or_view(&table).await?;
+                let status = manager.get_table_or_view(&table).await?;
+                if let TableKind::Table {
+                    location: Some(location),
+                    ..
+                } = &status.kind
+                {
+                    forget_listings(ctx, location)?;
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::RefreshByPath { path } => {
-                if let Some(listings) = ctx.runtime_env().cache_manager.get_list_files_cache() {
-                    let url = ListingTableUrl::parse(&path)
-                        .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
-                    for listing in listings.list_entries().into_keys() {
-                        if listing.path.prefix_matches(url.prefix())
-                            || url.prefix().prefix_matches(&listing.path)
-                        {
-                            listings.remove(&listing);
-                        }
-                    }
-                }
+                forget_listings(ctx, &path)?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CacheTable { table, view } => {
@@ -1683,6 +1680,21 @@ struct ShowCurrentNamespaceRow {
 struct DescribeDatabaseRow {
     info_name: String,
     info_value: String,
+}
+
+/// Forgets which files were found in and above `path`, so that the next read lists them.
+fn forget_listings(ctx: &TaskContext, path: &str) -> CatalogResult<()> {
+    let Some(listings) = ctx.runtime_env().cache_manager.get_list_files_cache() else {
+        return Ok(());
+    };
+    let url =
+        ListingTableUrl::parse(path).map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
+    for listing in listings.list_entries().into_keys() {
+        if listing.path.prefix_matches(url.prefix()) || url.prefix().prefix_matches(&listing.path) {
+            listings.remove(&listing);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]

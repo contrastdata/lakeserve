@@ -29,7 +29,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `ALTER TABLE ... WRITE ORDERED BY`, `WRITE DISTRIBUTED BY`, `WRITE UNORDERED` | Stable | Iceberg tables. |
 | `ALTER TABLE ... SET IDENTIFIER FIELDS`, `DROP IDENTIFIER FIELDS` | Stable | Iceberg tables. |
 | `ALTER TABLE ... CREATE`, `REPLACE`, `DROP BRANCH` or `TAG` | Stable | Iceberg tables with a location, with Iceberg's retention clauses. |
-| `ALTER TABLE ... ADD`, `DROP`, `RENAME PARTITION`, `RECOVER PARTITIONS`, `SET FILEFORMAT`, `PARTITION ... SET LOCATION` | Not implemented | Hive partition management. |
+| `ALTER TABLE ... ADD`, `DROP`, `RENAME PARTITION`, `SET FILEFORMAT`, `PARTITION ... SET LOCATION` | Not implemented | Hive partition management. |
 | `ALTER TABLE ... ADD CONSTRAINT`, `DROP CONSTRAINT` | Not implemented | CHECK constraints. |
 | `DROP TABLE` | Stable | `IF EXISTS` works. `PURGE` (Experimental) also deletes the files the metadata reaches, and fails with `gc.enabled=false`. In `iceberg_local` (the default of `lakeserve start`), `DROP TABLE` deletes the table's directory and data even without `PURGE`. See [file deletion](iceberg.md#maintenance-and-file-deletion). |
 | `TRUNCATE TABLE` | Stable | Iceberg tables: removes every row in one commit. Other tables must be managed (not external) and on a local file system. Not on views. |
@@ -40,7 +40,9 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `CREATE FUNCTION`, `CREATE TEMPORARY FUNCTION` | Work in progress | Not yet parsed. See [user-defined functions](sql-functions.md#user-defined-functions). |
 | `DROP FUNCTION`, `DROP TEMPORARY FUNCTION` | Work in progress | Runs, but there are no user-defined functions to drop. |
 | `REFRESH FUNCTION` | Not implemented | |
-| `REFRESH TABLE` | Stable | Drops what the server holds of the table. Fails if the table does not exist. |
+| `REFRESH TABLE` | Stable | Drops what the server holds of the table, also which files it found. Fails if the table does not exist. |
+| `SHOW PARTITIONS` | Stable | Tables of files, with an optional `PARTITION (p = 1, ...)`. A table has the partitions that have directories with files. |
+| `MSCK REPAIR TABLE`, `ALTER TABLE ... RECOVER PARTITIONS` | Stable | Tables of files. Makes the table look for files again. New directories need no other registration, and `ADD`, `DROP` and `SYNC PARTITIONS` do the same. |
 | `ANALYZE TABLE ... COMPUTE STATISTICS FOR COLUMNS`, `FOR ALL COLUMNS` | Experimental | Iceberg tables: runs the `compute_table_stats` procedure. A `PARTITION` clause is rejected. |
 | `ANALYZE TABLE ... COMPUTE STATISTICS [NOSCAN]`, `ANALYZE TABLES` | Not implemented | Accepted and does nothing, since Iceberg metadata holds row counts and sizes. `ANALYZE TABLES` checks that the database exists. |
 | `COMMENT ON TABLE`, `COMMENT ON COLUMN` | Experimental | |
@@ -149,7 +151,6 @@ These Spark statements fail with a syntax error:
 - `CREATE`, `ALTER` and `DROP CATALOG`. Catalogs come from the server configuration.
 - `CREATE FUNCTION` (see above).
 - `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
-- `MSCK REPAIR TABLE`, and `SHOW PARTITIONS`.
 - `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
 - Change queries (`CHANGES FROM VERSION ...`).
 

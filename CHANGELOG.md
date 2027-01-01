@@ -315,6 +315,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   that it reads is gone or has another type, its queries fail with Spark's
   `INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION`.
 
+- Parquet, CSV and JSON tables partitioned by a DOUBLE, DECIMAL or TIMESTAMP column have Spark's
+  names for the directories, such as `x=1.0`.
+
 - `INSERT INTO t VALUES ...` into an Iceberg table works on a server without a configured catalog. It
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.
@@ -855,6 +858,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+
+
+- `SHOW PARTITIONS t`, also with `PARTITION (p = 1)`, and `catalog.listPartitions` list the partitions
+  of a table of files. `MSCK REPAIR TABLE t`, `ALTER TABLE t RECOVER PARTITIONS` and
+  `catalog.recoverPartitions` work too. A table has the partitions of its directories, so these
+  only make it look for files again, which `REFRESH TABLE` now does as well.
 - Iceberg writes take `snapshot-property.<key>` as an option or, for a whole session, as
   `spark.sql.iceberg.snapshot-property.<key>`, and add it to the snapshot's summary. The session
   settings `spark.sql.iceberg.distribution-mode`, `compression-codec`, `compression-level`,
