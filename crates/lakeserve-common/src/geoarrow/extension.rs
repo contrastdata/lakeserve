@@ -8,11 +8,11 @@ use crate::geoarrow::projjson;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeoArrowMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edges: Option<GeoArrowEdges>,
     /// CRS can be a string ("OGC:CRS84", "EPSG:3857") or a PROJJSON object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<GeoArrowCrs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edges: Option<GeoArrowEdges>,
 }
 
 /// Valid edge interpolation values per the GeoArrow spec.

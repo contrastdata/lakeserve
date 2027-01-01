@@ -390,6 +390,8 @@ scalar sqrt
 scalar st_asbinary
 scalar st_geogfromwkb
 scalar st_geomfromwkb
+scalar st_setsrid
+scalar st_srid
 scalar starts_with
 scalar str_to_map
 scalar string_to_array

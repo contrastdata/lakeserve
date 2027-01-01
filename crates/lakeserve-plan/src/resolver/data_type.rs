@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::extension::{
-    EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
-};
+use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType};
 use datafusion::arrow::datatypes as adt;
-use lakeserve_common::geoarrow::extension::GeoArrowWkbType;
+use lakeserve_common::error_condition::condition_message;
+use lakeserve_common::geoarrow::spatial::{SpatialKind, SpatialType};
 use lakeserve_common::spec;
 use lakeserve_common::spec::{
     ARROW_LIST_FIELD_NAME, ARROW_MAP_FIELD_NAME, ARROW_MAP_KEY_FIELD_NAME,
@@ -15,56 +14,24 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
 use lakeserve_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 use parquet_variant_compute::VariantType;
-use serde_json::json;
 
 use crate::config::DefaultTimestampType;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
-/// Map SRID to CRS string for Arrow metadata.
-///
-/// Returns `None` for SRID -1 (mixed) since there is no single CRS for the column.
-/// Only SRIDs supported by Spark 4.1 are accepted.
-///
-/// References:
-///
-/// - `org.apache.spark.sql.types.GeometryType#crs`
-/// - `org.apache.spark.sql.types.GeographyType#crs`
-/// - `org.apache.spark.sql.catalyst.util.CartesianSpatialReferenceSystemMapper`
-/// - `org.apache.spark.sql.catalyst.util.GeographicSpatialReferenceSystemMapper`
-fn srid_to_crs(srid: i32) -> PlanResult<Option<String>> {
-    match srid {
-        4326 => Ok(Some("OGC:CRS84".to_string())),
-        3857 => Ok(Some("EPSG:3857".to_string())),
-        0 => Ok(Some("SRID:0".to_string())),
-        -1 => Ok(None),
-        _ => Err(PlanError::invalid(format!(
-            "unsupported SRID: {srid}. Supported values: 0, 3857, 4326, or ANY (-1)"
-        ))),
+/// The type of `kind` with the `srid` that a schema or a cast names.
+fn spatial_type(kind: SpatialKind, srid: i32) -> PlanResult<SpatialType> {
+    if srid == SpatialType::ANY {
+        return Ok(SpatialType { kind, srid });
     }
-}
-
-/// Validate SRID for Geometry type against Spark 4.1's CartesianSpatialReferenceSystemMapper.
-/// Valid SRIDs: 0 (unspecified), 3857 (Web Mercator), 4326 (WGS84), -1 (mixed).
-fn validate_geometry_srid(srid: i32) -> PlanResult<()> {
-    if !matches!(srid, 0 | 3857 | 4326 | -1) {
-        return Err(PlanError::invalid(format!(
-            "SRID {srid} is not valid for GEOMETRY. Valid values: 0, 3857, 4326, or ANY"
-        )));
-    }
-    Ok(())
-}
-
-/// Validate SRID for Geography type against Spark 4.1's GeographicSpatialReferenceSystemMapper.
-/// Valid SRIDs: 4326 (WGS84), -1 (mixed).
-fn validate_geography_srid(srid: i32) -> PlanResult<()> {
-    if !matches!(srid, 4326 | -1) {
-        return Err(PlanError::invalid(format!(
-            "SRID {srid} is not valid for GEOGRAPHY. Valid values: 4326 or ANY"
-        )));
-    }
-    Ok(())
+    SpatialType::try_new(kind, srid).ok_or_else(|| {
+        let srid = srid.to_string();
+        PlanError::analysis(condition_message(
+            "ST_INVALID_SRID_VALUE",
+            &[("srid", &srid)],
+        ))
+    })
 }
 
 impl PlanResolver<'_> {
@@ -345,37 +312,13 @@ impl PlanResolver<'_> {
                 metadata.insert(spec::SPARK_UDT_METADATA_KEY.to_string(), udt);
                 sql_type
             }
+            // The values are stored as WKB, and the field says which type they have.
             spec::DataType::Geometry { srid } => {
-                validate_geometry_srid(*srid)?;
-                // Add geoarrow extension type metadata for WKB-encoded geometries.
-                // ARROW:extension:* keys follow the Apache Arrow extension type standard
-                // and are automatically filtered from Spark client responses.
-                // Edges default to planar in GeoArrow, so we omit them for Geometry.
-                metadata.insert(
-                    EXTENSION_TYPE_NAME_KEY.to_string(),
-                    GeoArrowWkbType::NAME.to_string(),
-                );
-                let mut ext = json!({});
-                if let Some(crs) = srid_to_crs(*srid)? {
-                    ext["crs"] = serde_json::Value::String(crs);
-                }
-                metadata.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), ext.to_string());
+                metadata.extend(spatial_type(SpatialKind::Geometry, *srid)?.field_metadata()?);
                 data_type
             }
             spec::DataType::Geography { srid, algorithm: _ } => {
-                validate_geography_srid(*srid)?;
-                // Add geoarrow extension type metadata for WKB-encoded geographies.
-                // ARROW:extension:* keys follow the Apache Arrow extension type standard
-                // and are automatically filtered from Spark client responses.
-                metadata.insert(
-                    EXTENSION_TYPE_NAME_KEY.to_string(),
-                    GeoArrowWkbType::NAME.to_string(),
-                );
-                let mut ext = json!({"edges": "spherical"});
-                if let Some(crs) = srid_to_crs(*srid)? {
-                    ext["crs"] = serde_json::Value::String(crs);
-                }
-                metadata.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), ext.to_string());
+                metadata.extend(spatial_type(SpatialKind::Geography, *srid)?.field_metadata()?);
                 data_type
             }
             spec::DataType::Variant => {

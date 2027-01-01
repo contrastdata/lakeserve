@@ -749,7 +749,7 @@ async fn unsupported_spark_functions_are_not_listed_and_their_calls_fail() -> Re
     let listed = rows_of(&tables.sql("SHOW FUNCTIONS").await?)?;
     // `CAST(expr AS type)` is syntax that Spark lists as a function.
     assert!(listed.iter().any(|name| name == "cast"));
-    for name in ["measure", "reflect", "st_srid", "to_avro"] {
+    for name in ["measure", "reflect", "schema_of_avro", "to_avro"] {
         assert!(!listed.iter().any(|listed| listed == name), "{name}");
         let described = format!("DESCRIBE FUNCTION {name}");
         assert!(tables.sql(&described).await.is_err(), "{described}");
@@ -761,7 +761,7 @@ async fn unsupported_spark_functions_are_not_listed_and_their_calls_fail() -> Re
             "SELECT measure(v) OVER () FROM VALUES (1) AS t(v)",
             "measure",
         ),
-        ("SELECT st_srid(NULL)", "st_srid"),
+        ("SELECT schema_of_avro(NULL)", "schema_of_avro"),
         ("SELECT TO_AVRO(1)", "to_avro"),
     ] {
         let error = tables

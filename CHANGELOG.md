@@ -1003,6 +1003,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   as does a DataFrame write with the option `branch`. `table.tag_<name>`, `table.snapshot_id_<id>` and
   `table.at_timestamp_<milliseconds>` are read.
 
+- `st_srid` and `st_setsrid`, the identifier in `st_geomfromwkb(wkb, srid)` and the byte order in
+  `st_asbinary(shape, 'XDR')`. `typeof` names the types of shapes, such as `geometry(4326)`, and WKB
+  that is not valid fails with Spark's conditions.
 - `df.sameSemantics` and `df.semanticHash` work. `df.storageLevel` and `df.is_cached` tell what
   `df.cache()`, `df.persist()` and `CACHE TABLE` asked for; they always said memory and off-heap.
 

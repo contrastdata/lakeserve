@@ -1,3 +1,5 @@
+use lakeserve_common::error_condition::condition_message;
+
 const BYTE_SIZE: usize = 1;
 const INT_SIZE: usize = 4;
 const DOUBLE_SIZE: usize = 8;
@@ -79,6 +81,58 @@ pub enum WkbError {
     GeographyBoundsViolation { message: String, position: usize },
 }
 
+impl WkbError {
+    /// The error in the words of Spark.
+    pub(super) fn condition(&self) -> String {
+        let text = self.to_string();
+        let (error, position) = match self {
+            WkbError::EmptyInput | WkbError::InputTooShort => ("Unexpected end of WKB buffer", 0),
+            WkbError::UnexpectedEndOfBuffer { position, .. } => {
+                ("Unexpected end of WKB buffer", *position)
+            }
+            WkbError::GeographyBoundsViolation { position, .. } => {
+                ("Invalid coordinate value found", *position)
+            }
+            WkbError::InvalidByteOrder(_)
+            | WkbError::InvalidType(_)
+            | WkbError::UnsupportedDimension(_) => (text.as_str(), 0),
+            WkbError::NonFiniteCoordinate { position, .. }
+            | WkbError::InvalidCoordinateValue { position, .. }
+            | WkbError::TooFewPointsInLineString { position, .. }
+            | WkbError::RingNotClosed { position }
+            | WkbError::TooFewPointsInRing { position, .. }
+            | WkbError::ExpectedPointInMultiPoint { position }
+            | WkbError::ExpectedLineStringInMultiLineString { position }
+            | WkbError::ExpectedPolygonInMultiPolygon { position }
+            | WkbError::DimensionMismatch { position, .. }
+            | WkbError::InvalidGeometryType { position, .. } => {
+                let end = text.find(" at position ").unwrap_or(text.len());
+                (&text[..end], *position)
+            }
+        };
+        let position = position.to_string();
+        condition_message(
+            "WKB_PARSE_ERROR",
+            &[("parseError", error), ("pos", &position)],
+        )
+    }
+}
+
+/// The order of the bytes of numbers in WKB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ByteOrder {
+    Big,
+    Little,
+}
+
+/// The shape of `wkb` with all its numbers in `order`.
+pub(super) fn in_byte_order(wkb: &[u8], order: ByteOrder) -> Result<Vec<u8>, WkbError> {
+    let mut reader = WkbReader::new(false);
+    reader.output = Some((order, Vec::with_capacity(wkb.len())));
+    reader.validate(wkb)?;
+    Ok(reader.output.map(|(_, wkb)| wkb).unwrap_or_default())
+}
+
 pub struct WkbReader {
     is_geography: bool,
     buffer: Vec<u8>,
@@ -86,6 +140,8 @@ pub struct WkbReader {
     byte_order: u8,
     expected_has_z: bool,
     expected_has_m: bool,
+    /// What was read, with the numbers in another order.
+    output: Option<(ByteOrder, Vec<u8>)>,
 }
 
 impl WkbReader {
@@ -97,6 +153,17 @@ impl WkbReader {
             byte_order: BIG_ENDIAN,
             expected_has_z: false,
             expected_has_m: false,
+            output: None,
+        }
+    }
+
+    /// Adds the next number to the output, from its bytes in the order of the input.
+    fn write<const N: usize>(&mut self, mut bytes: [u8; N]) {
+        if let Some((order, output)) = &mut self.output {
+            if (self.byte_order == LITTLE_ENDIAN) != (*order == ByteOrder::Little) {
+                bytes.reverse();
+            }
+            output.extend(bytes);
         }
     }
 
@@ -135,6 +202,13 @@ impl WkbReader {
         }
         let b = self.buffer[self.position];
         self.position += 1;
+        // The bytes that are read alone say the order of those after them.
+        if let Some((order, output)) = &mut self.output {
+            output.push(match order {
+                ByteOrder::Big => BIG_ENDIAN,
+                ByteOrder::Little => LITTLE_ENDIAN,
+            });
+        }
         Ok(b)
     }
 
@@ -148,11 +222,13 @@ impl WkbReader {
             });
         }
         let bytes = &self.buffer[self.position..self.position + INT_SIZE];
+        let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
         self.position += INT_SIZE;
+        self.write(bytes);
         let val = if self.byte_order == LITTLE_ENDIAN {
-            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            i32::from_le_bytes(bytes)
         } else {
-            i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            i32::from_be_bytes(bytes)
         };
         Ok(val)
     }
@@ -167,15 +243,15 @@ impl WkbReader {
             });
         }
         let bytes = &self.buffer[self.position..self.position + DOUBLE_SIZE];
+        let bytes = [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ];
         self.position += DOUBLE_SIZE;
+        self.write(bytes);
         let val = if self.byte_order == LITTLE_ENDIAN {
-            f64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ])
+            f64::from_le_bytes(bytes)
         } else {
-            f64::from_be_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ])
+            f64::from_be_bytes(bytes)
         };
         Ok(val)
     }
@@ -660,6 +736,31 @@ pub fn validate_geography(wkb: &[u8]) -> Result<(), WkbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_in_the_other_byte_order() -> Result<(), WkbError> {
+        // MULTIPOINT (1 2), whose point is big-endian in a little-endian collection.
+        let mixed = [
+            &[1, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x3f, 0xf0][..],
+            &[0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0],
+        ]
+        .concat();
+        let big = [
+            &[0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0x3f, 0xf0][..],
+            &[0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0],
+        ]
+        .concat();
+        let little = [
+            &[1, 4, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0][..],
+            &[0, 0, 0, 0, 0xf0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0x40],
+        ]
+        .concat();
+        for wkb in [&mixed, &big, &little] {
+            assert_eq!(in_byte_order(wkb, ByteOrder::Big)?, big);
+            assert_eq!(in_byte_order(wkb, ByteOrder::Little)?, little);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_valid_point() {

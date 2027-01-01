@@ -383,8 +383,14 @@ impl RemoteExecutionCodec {
                 SparkRegexKind::Instr,
             )))),
             "st_asbinary" => Ok(Arc::new(ScalarUDF::from(StAsBinary::new()))),
-            "st_geomfromwkb" => Ok(Arc::new(ScalarUDF::from(StGeomFromWKB::new()))),
-            "st_geogfromwkb" => Ok(Arc::new(ScalarUDF::from(StGeogFromWKB::new()))),
+            "st_geomfromwkb" => Ok(Arc::new(ScalarUDF::from(StFromWkb::new(
+                SpatialKind::Geometry,
+            )))),
+            "st_geogfromwkb" => Ok(Arc::new(ScalarUDF::from(StFromWkb::new(
+                SpatialKind::Geography,
+            )))),
+            "st_setsrid" => Ok(Arc::new(ScalarUDF::from(StSetSrid::new()))),
+            "st_srid" => Ok(Arc::new(ScalarUDF::from(StSrid::new()))),
             "spark_array" | "spark_make_array" | "array" => {
                 Ok(Arc::new(ScalarUDF::from(SparkArray::new())))
             }
@@ -652,8 +658,9 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkChr>()
             || node_inner.is::<SparkRegex>()
             || node_inner.is::<StAsBinary>()
-            || node_inner.is::<StGeomFromWKB>()
-            || node_inner.is::<StGeogFromWKB>()
+            || node_inner.is::<StFromWkb>()
+            || node_inner.is::<StSetSrid>()
+            || node_inner.is::<StSrid>()
             || node_inner.is::<MakeValidUtf8>()
             || node_inner.is::<SparkLengthFunc>()
             || node_inner.is::<SparkBitLength>()

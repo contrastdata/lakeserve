@@ -1,80 +1,16 @@
 use datafusion::arrow::datatypes as adt;
-use lakeserve_common::geoarrow::extension::{GeoArrowMetadata, GeoArrowWkbType};
+use lakeserve_common::geoarrow::spatial::{SpatialKind, SpatialType};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::variant::is_variant_storage_field;
 
 use crate::error::{SparkError, SparkResult};
 use crate::spark::connect::{DataType, data_type as sdt};
 
-/// Spark geometry and geography type metadata.
-#[derive(Debug, Clone)]
-struct SparkGeoMetadata {
-    kind: SparkGeoKind,
-    /// Spatial Reference System Identifier (SRID). -1 for mixed SRID.
-    srid: i32,
-}
-
-#[derive(Debug, Clone)]
-enum SparkGeoKind {
-    Geometry,
-    Geography,
-}
-
-/// Parse a CRS authority:code string to SRID integer.
-///
-/// Only the CRS values supported by Spark 4.1 are accepted:
-/// - "OGC:CRS84" -> SRID 4326 (WGS84)
-/// - "EPSG:3857" -> SRID 3857 (Web Mercator)
-/// - "SRID:0"    -> SRID 0 (unspecified)
-///
-/// Mixed SRID (-1) is represented by omitting the CRS field entirely.
-fn crs_to_srid(crs: &str) -> SparkResult<i32> {
-    match crs {
-        "OGC:CRS84" => Ok(4326),
-        "EPSG:3857" => Ok(3857),
-        "SRID:0" => Ok(0),
-        _ => Err(SparkError::invalid(format!(
-            "unsupported CRS: {crs}. Supported values: OGC:CRS84, EPSG:3857, SRID:0"
-        ))),
-    }
-}
-
-impl TryFrom<GeoArrowMetadata> for SparkGeoMetadata {
-    type Error = SparkError;
-
-    fn try_from(metadata: GeoArrowMetadata) -> SparkResult<Self> {
-        let srid = match metadata.crs {
-            Some(crs) => crs_to_srid(&crs.authority_code())?,
-            // Absent CRS means mixed/unknown SRID.
-            None => -1,
-        };
-        // `Some` edge (non-planar edges) indicates Geography.
-        // `None` edge (planar/linear edges) indicates Geometry.
-        let kind = match metadata.edges {
-            Some(_) => SparkGeoKind::Geography,
-            None => SparkGeoKind::Geometry,
-        };
-
-        Ok(Self { kind, srid })
-    }
-}
-
-impl SparkGeoMetadata {
-    /// Parse Spark geo metadata from JSON string.
-    #[cfg(test)]
-    fn from_json(metadata: &str) -> SparkResult<Self> {
-        let metadata: GeoArrowMetadata = serde_json::from_str(metadata)
-            .map_err(|e| SparkError::invalid(format!("invalid geoarrow metadata JSON: {e}")))?;
-        metadata.try_into()
-    }
-}
-
 impl TryFrom<adt::Field> for sdt::StructField {
     type Error = SparkError;
 
     fn try_from(field: adt::Field) -> SparkResult<sdt::StructField> {
         let udt_metadata = field.metadata().get(spec::SPARK_UDT_METADATA_KEY);
-        let extension_type_name = field.extension_type_name();
 
         let data_type = if let Some(udt_metadata) = udt_metadata {
             let udt_metadata: spec::SparkUdtMetadata = serde_json::from_str(udt_metadata)?;
@@ -87,24 +23,18 @@ impl TryFrom<adt::Field> for sdt::StructField {
                     sql_type: Some(Box::new(field.data_type().clone().try_into()?)),
                 }))),
             }
-        } else if extension_type_name == Some(GeoArrowWkbType::NAME) {
-            let ext = field.try_extension_type::<GeoArrowWkbType>()?;
-            let meta: SparkGeoMetadata = ext.metadata.try_into()?;
-
-            match meta.kind {
-                SparkGeoKind::Geography => DataType {
-                    kind: Some(sdt::Kind::Geography(sdt::Geography {
-                        srid: meta.srid,
-                        type_variation_reference: 0,
-                    })),
-                },
-                SparkGeoKind::Geometry => DataType {
-                    kind: Some(sdt::Kind::Geometry(sdt::Geometry {
-                        srid: meta.srid,
-                        type_variation_reference: 0,
-                    })),
-                },
-            }
+        } else if let Some(SpatialType { kind, srid }) = SpatialType::of(&field)? {
+            let kind = match kind {
+                SpatialKind::Geography => sdt::Kind::Geography(sdt::Geography {
+                    srid,
+                    type_variation_reference: 0,
+                }),
+                SpatialKind::Geometry => sdt::Kind::Geometry(sdt::Geometry {
+                    srid,
+                    type_variation_reference: 0,
+                }),
+            };
+            DataType { kind: Some(kind) }
         } else if is_variant_storage_field(&field) {
             DataType {
                 kind: Some(sdt::Kind::Variant(sdt::Variant {
@@ -304,89 +234,10 @@ impl TryFrom<adt::DataType> for DataType {
 mod tests {
     use std::collections::HashMap;
 
+    use lakeserve_common::geoarrow::extension::GeoArrowWkbType;
+
     use super::*;
     use crate::error::SparkResult;
-
-    #[test]
-    fn test_geoarrow_metadata_parsing() -> SparkResult<()> {
-        // Test Geometry (no edges) with Spark 4.1 CRS format
-        let metadata = r#"{"crs":"OGC:CRS84"}"#;
-        let parsed = SparkGeoMetadata::from_json(metadata)?;
-        assert!(matches!(parsed.kind, SparkGeoKind::Geometry));
-        assert_eq!(parsed.srid, 4326);
-
-        // Test Geography (spherical edges) with Spark 4.1 CRS format
-        let metadata = r#"{"crs":"OGC:CRS84","edges":"spherical"}"#;
-        let parsed = SparkGeoMetadata::from_json(metadata)?;
-        assert!(matches!(parsed.kind, SparkGeoKind::Geography));
-        assert_eq!(parsed.srid, 4326);
-
-        // Test other valid GeoArrow edge types are accepted as Geography
-        for edge_type in &["vincenty", "thomas", "andoyer", "karney"] {
-            let metadata = format!(r#"{{"crs":"OGC:CRS84","edges":"{edge_type}"}}"#);
-            let parsed = SparkGeoMetadata::from_json(&metadata)?;
-            assert!(matches!(parsed.kind, SparkGeoKind::Geography));
-        }
-
-        // Test Web Mercator projection (Geometry, no edges)
-        let metadata = r#"{"crs":"EPSG:3857"}"#;
-        let parsed = SparkGeoMetadata::from_json(metadata)?;
-        assert_eq!(parsed.srid, 3857);
-        assert!(matches!(parsed.kind, SparkGeoKind::Geometry));
-
-        // Test absent CRS means mixed/unknown SRID
-        let metadata = r#"{"edges":"spherical"}"#;
-        let parsed = SparkGeoMetadata::from_json(metadata)?;
-        assert_eq!(parsed.srid, -1);
-
-        // Test empty metadata (no CRS, no edges) = Geometry with mixed SRID
-        let metadata = r#"{}"#;
-        let parsed = SparkGeoMetadata::from_json(metadata)?;
-        assert!(matches!(parsed.kind, SparkGeoKind::Geometry));
-        assert_eq!(parsed.srid, -1);
-
-        // Test PROJJSON CRS (used by GeoPandas, DuckDB, SedonaDB)
-        let metadata = r#"{"crs":{"$schema":"https://proj.org/schemas/v0.7/projjson.schema.json","type":"GeographicCRS","name":"WGS 84 (CRS84)","id":{"authority":"OGC","code":"CRS84"}},"edges":"spherical"}"#;
-        let parsed = SparkGeoMetadata::from_json(metadata)?;
-        assert!(matches!(parsed.kind, SparkGeoKind::Geography));
-        assert_eq!(parsed.srid, 4326);
-
-        // Test PROJJSON with numeric EPSG code (Geometry)
-        let metadata = r#"{"crs":{"type":"GeographicCRS","name":"NAD83","id":{"authority":"EPSG","code":3857}}}"#;
-        let parsed = SparkGeoMetadata::from_json(metadata)?;
-        assert!(matches!(parsed.kind, SparkGeoKind::Geometry));
-        assert_eq!(parsed.srid, 3857);
-
-        // Test SRID:0 (unspecified)
-        let metadata = r#"{"crs":"SRID:0"}"#;
-        let parsed = SparkGeoMetadata::from_json(metadata)?;
-        assert_eq!(parsed.srid, 0);
-
-        // Test error on invalid JSON
-        assert!(SparkGeoMetadata::from_json("invalid").is_err());
-
-        // Test error on unsupported CRS (Spark 4.1 only supports OGC:CRS84, EPSG:3857, SRID:0)
-        assert!(SparkGeoMetadata::from_json(r#"{"crs":"EPSG:32632"}"#).is_err());
-        assert!(SparkGeoMetadata::from_json(r#"{"crs":"EPSG:4326"}"#).is_err());
-        assert!(SparkGeoMetadata::from_json(r#"{"crs":"UNKNOWN:FOO"}"#).is_err());
-
-        // Test error on invalid edges value
-        assert!(SparkGeoMetadata::from_json(r#"{"edges":"planar"}"#).is_err());
-        assert!(SparkGeoMetadata::from_json(r#"{"edges":"invalid"}"#).is_err());
-
-        // Test error on PROJJSON without id member
-        assert!(SparkGeoMetadata::from_json(r#"{"crs":{"type":"GeographicCRS"}}"#).is_err());
-
-        // Test error on PROJJSON with unsupported authority:code
-        assert!(
-            SparkGeoMetadata::from_json(
-                r#"{"crs":{"type":"GeographicCRS","id":{"authority":"EPSG","code":32632}}}"#
-            )
-            .is_err()
-        );
-
-        Ok(())
-    }
 
     #[test]
     fn test_geoarrow_field_to_proto_geometry() -> SparkResult<()> {

@@ -92,6 +92,7 @@ use datafusion_spark::function::url::try_url_decode::TryUrlDecode;
 use datafusion_spark::function::url::url_decode::UrlDecode;
 use datafusion_spark::function::url::url_encode::UrlEncode;
 use lakeserve_catalog_system::physical_plan::SystemTableExec;
+use lakeserve_common::geoarrow::spatial::SpatialKind;
 use lakeserve_common_datafusion::array::record_batch::{read_record_batches, write_record_batches};
 use lakeserve_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, PartitionTransform,
@@ -196,8 +197,8 @@ use lakeserve_function::scalar::datetime::timestamp_now::TimestampNow;
 use lakeserve_function::scalar::drop_struct_field::DropStructField;
 use lakeserve_function::scalar::explode::{Explode, explode_name_to_kind};
 use lakeserve_function::scalar::geo::st_asbinary::StAsBinary;
-use lakeserve_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
-use lakeserve_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
+use lakeserve_function::scalar::geo::st_from_wkb::StFromWkb;
+use lakeserve_function::scalar::geo::st_srid::{StSetSrid, StSrid};
 use lakeserve_function::scalar::json::{
     JsonObjectKeys, SparkFromJson, SparkSchemaOfJson, SparkToJson,
 };

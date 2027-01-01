@@ -83,6 +83,7 @@ mod tests {
     mod functions;
     mod functions_below_joins;
     mod generators_over_aggregates;
+    mod geometries;
     mod grouping_sets;
     mod hexadecimal_numbers;
     mod iceberg_changes;

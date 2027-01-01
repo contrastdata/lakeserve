@@ -386,6 +386,12 @@ impl PlanFormatter for SparkPlanFormatter {
             "overlay" => Ok(format_function_with_default_argument(
                 name, arguments, 3, "-1",
             )),
+            "st_asbinary" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "NDR",
+            )),
+            "st_geomfromwkb" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "0",
+            )),
             "split" => Ok(format_function_with_default_argument(
                 name, arguments, 2, "-1",
             )),
