@@ -45,6 +45,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   for inputs of `UNION` with different numbers of columns have Spark's messages and conditions. That
   of a missing column proposes similar ones.
 
+- A name without a table in a MERGE that both tables have is ambiguous, as in Spark, where it was the
+  target's column: write `t.v = s.v` and `SET v = t.v + 1`. The parameters of lambda functions in a
+  MERGE hide columns of the same name.
 - Syntax errors have Spark's condition `PARSE_SYNTAX_ERROR` and say at which line and position they
   are. They gave offsets in the text.
 

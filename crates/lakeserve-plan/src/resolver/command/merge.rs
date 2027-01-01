@@ -36,9 +36,6 @@ use crate::resolver::state::PlanResolverState;
 // ExpressionString / col("..."), which a shared resolver utility could handle.
 // The plan IDs below are fixed values that no other plan ID may take.
 
-const MERGE_TARGET_DEFAULT_PLAN_ID: i64 = i64::MIN + 4242;
-const MERGE_SOURCE_DEFAULT_PLAN_ID: i64 = i64::MIN + 4243;
-
 impl PlanResolver<'_> {
     pub(super) async fn resolve_command_merge_into(
         &self,
@@ -93,11 +90,6 @@ impl PlanResolver<'_> {
         let resolved_target_field_names = Self::get_field_names(target_schema, state)?;
         let resolved_source_field_names = Self::get_field_names(source_schema, state)?;
 
-        // Register synthetic plan ids for both sides. These are only used to disambiguate
-        // unqualified attributes when the Connect proto omits `plan_id`.
-        state.register_plan_schema(target_schema, MERGE_TARGET_DEFAULT_PLAN_ID)?;
-        state.register_plan_schema(source_schema, MERGE_SOURCE_DEFAULT_PLAN_ID)?;
-
         let merge_schema = Arc::new(build_join_schema(
             target_schema,
             source_schema,
@@ -105,15 +97,8 @@ impl PlanResolver<'_> {
         )?);
 
         let on_condition_source = on_condition.source;
-        let on_condition_expr = merge_disambiguate_unqualified_plan_ids(
-            on_condition.expr,
-            state,
-            target_schema,
-            source_schema,
-            self.config.case_sensitive,
-        );
         let on_condition = self
-            .resolve_expression(on_condition_expr, &merge_schema, state)
+            .resolve_expression(on_condition.expr, &merge_schema, state)
             .await?;
         if Self::expr_contains_default_column_value(&on_condition)? {
             return Err(PlanError::invalid(
@@ -122,24 +107,13 @@ impl PlanResolver<'_> {
         }
         validate_merge_condition(&on_condition)?;
         let (join_key_pairs, residual_predicates, target_only_predicates) =
-            analyze_merge_join(&on_condition, &merge_schema, target_schema.clone());
+            analyze_merge_join(&on_condition, &merge_schema, target_schema);
 
         let (mut matched_clauses, mut not_matched_by_source, mut not_matched_by_target) = self
-            .resolve_merge_clauses(
-                clauses,
-                &merge_schema,
-                target_schema.clone(),
-                source_schema.clone(),
-                state,
-            )
+            .resolve_merge_clauses(clauses, &merge_schema, target_schema, source_schema, state)
             .await?;
         let generated_column_exprs = self
-            .resolve_merge_generated_column_exprs(
-                target_schema,
-                source_schema,
-                &merge_schema,
-                state,
-            )
+            .resolve_merge_generated_column_exprs(target_schema, state)
             .await?;
         let default_column_exprs = self
             .resolve_merge_default_column_exprs(target_schema, &resolved_target_field_names, state)
@@ -239,8 +213,8 @@ impl PlanResolver<'_> {
         &self,
         clauses: Vec<spec::MergeClause>,
         merge_schema: &datafusion_common::DFSchemaRef,
-        target_schema: datafusion_common::DFSchemaRef,
-        source_schema: datafusion_common::DFSchemaRef,
+        target_schema: &datafusion_common::DFSchemaRef,
+        source_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<(
         Vec<MergeMatchedClause>,
@@ -258,8 +232,7 @@ impl PlanResolver<'_> {
                         self.resolve_merge_matched_clause(
                             inner,
                             merge_schema,
-                            target_schema.clone(),
-                            source_schema.clone(),
+                            target_schema,
                             state,
                         )
                         .await?,
@@ -269,9 +242,7 @@ impl PlanResolver<'_> {
                     not_matched_by_source.push(
                         self.resolve_merge_not_matched_by_source_clause(
                             inner,
-                            merge_schema,
-                            target_schema.clone(),
-                            source_schema.clone(),
+                            target_schema,
                             state,
                         )
                         .await?,
@@ -281,9 +252,8 @@ impl PlanResolver<'_> {
                     not_matched_by_target.push(
                         self.resolve_merge_not_matched_by_target_clause(
                             inner,
-                            merge_schema,
-                            target_schema.clone(),
-                            source_schema.clone(),
+                            target_schema,
+                            source_schema,
                             state,
                         )
                         .await?,
@@ -299,31 +269,18 @@ impl PlanResolver<'_> {
         &self,
         clause: spec::MergeMatchedClause,
         merge_schema: &datafusion_common::DFSchemaRef,
-        target_schema: datafusion_common::DFSchemaRef,
-        source_schema: datafusion_common::DFSchemaRef,
+        target_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<MergeMatchedClause> {
         let condition = self
-            .resolve_merge_optional_condition(
-                clause.condition,
-                merge_schema,
-                &target_schema,
-                &source_schema,
-                state,
-            )
+            .resolve_merge_optional_condition(clause.condition, merge_schema, state)
             .await?;
         let action = match clause.action {
             spec::MergeMatchedAction::Delete => MergeMatchedAction::Delete,
             spec::MergeMatchedAction::UpdateAll => MergeMatchedAction::UpdateAll,
             spec::MergeMatchedAction::UpdateSet(assignments) => {
                 let assignments = self
-                    .resolve_merge_assignments(
-                        assignments,
-                        merge_schema,
-                        target_schema,
-                        &source_schema,
-                        state,
-                    )
+                    .resolve_merge_assignments(assignments, merge_schema, target_schema, state)
                     .await?;
                 MergeMatchedAction::UpdateSet(assignments)
             }
@@ -334,32 +291,17 @@ impl PlanResolver<'_> {
     async fn resolve_merge_not_matched_by_source_clause(
         &self,
         clause: spec::MergeNotMatchedBySourceClause,
-        _merge_schema: &datafusion_common::DFSchemaRef,
-        target_schema: datafusion_common::DFSchemaRef,
-        _source_schema: datafusion_common::DFSchemaRef,
+        target_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<MergeNotMatchedBySourceClause> {
-        let empty_source_schema = Arc::new(DFSchema::empty());
         let condition = self
-            .resolve_merge_optional_condition(
-                clause.condition,
-                &target_schema,
-                &target_schema,
-                &empty_source_schema,
-                state,
-            )
+            .resolve_merge_optional_condition(clause.condition, target_schema, state)
             .await?;
         let action = match clause.action {
             spec::MergeNotMatchedBySourceAction::Delete => MergeNotMatchedBySourceAction::Delete,
             spec::MergeNotMatchedBySourceAction::UpdateSet(assignments) => {
                 let assignments = self
-                    .resolve_merge_assignments(
-                        assignments,
-                        &target_schema,
-                        target_schema.clone(),
-                        &empty_source_schema,
-                        state,
-                    )
+                    .resolve_merge_assignments(assignments, target_schema, target_schema, state)
                     .await?;
                 MergeNotMatchedBySourceAction::UpdateSet(assignments)
             }
@@ -370,20 +312,12 @@ impl PlanResolver<'_> {
     async fn resolve_merge_not_matched_by_target_clause(
         &self,
         clause: spec::MergeNotMatchedByTargetClause,
-        _merge_schema: &datafusion_common::DFSchemaRef,
-        target_schema: datafusion_common::DFSchemaRef,
-        source_schema: datafusion_common::DFSchemaRef,
+        target_schema: &datafusion_common::DFSchemaRef,
+        source_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<MergeNotMatchedByTargetClause> {
-        let empty_target_schema = Arc::new(DFSchema::empty());
         let condition = self
-            .resolve_merge_optional_condition(
-                clause.condition,
-                &source_schema,
-                &empty_target_schema,
-                &source_schema,
-                state,
-            )
+            .resolve_merge_optional_condition(clause.condition, source_schema, state)
             .await?;
         let action = match clause.action {
             spec::MergeNotMatchedByTargetAction::InsertAll => {
@@ -391,16 +325,10 @@ impl PlanResolver<'_> {
             }
             spec::MergeNotMatchedByTargetAction::InsertColumns { columns, values } => {
                 let columns = self
-                    .resolve_merge_columns(columns, target_schema.clone(), state)
+                    .resolve_merge_columns(columns, target_schema, state)
                     .await?;
                 let values = self
-                    .resolve_merge_values(
-                        values,
-                        &source_schema,
-                        &empty_target_schema,
-                        &source_schema,
-                        state,
-                    )
+                    .resolve_merge_values(values, source_schema, state)
                     .await?;
                 if columns.len() != values.len() {
                     return Err(PlanError::invalid(
@@ -416,16 +344,15 @@ impl PlanResolver<'_> {
     async fn resolve_merge_assignments(
         &self,
         assignments: Vec<(spec::ObjectName, spec::Expr)>,
-        merge_schema: &datafusion_common::DFSchemaRef,
-        target_schema: datafusion_common::DFSchemaRef,
-        source_schema: &datafusion_common::DFSchemaRef,
+        schema: &datafusion_common::DFSchemaRef,
+        target_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<MergeAssignment>> {
         let mut out = Vec::with_capacity(assignments.len());
         let mut assigned_columns = HashSet::with_capacity(assignments.len());
         for (column, value) in assignments {
             let resolved_column = self
-                .resolve_merge_column(column, target_schema.clone(), state)
+                .resolve_merge_column(column, target_schema, state)
                 .await?;
             let assignment_key = self.merge_name_key(&resolved_column);
             if !assigned_columns.insert(assignment_key) {
@@ -433,14 +360,7 @@ impl PlanResolver<'_> {
                     "Multiple assignments for MERGE target column `{resolved_column}`"
                 )));
             }
-            let value = merge_disambiguate_unqualified_plan_ids(
-                value,
-                state,
-                &target_schema,
-                source_schema,
-                self.config.case_sensitive,
-            );
-            let resolved_value = self.resolve_expression(value, merge_schema, state).await?;
+            let resolved_value = self.resolve_expression(value, schema, state).await?;
             out.push(MergeAssignment {
                 column: resolved_column,
                 value: resolved_value,
@@ -452,14 +372,14 @@ impl PlanResolver<'_> {
     async fn resolve_merge_columns(
         &self,
         columns: Vec<spec::ObjectName>,
-        target_schema: datafusion_common::DFSchemaRef,
+        target_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<String>> {
         let mut out = Vec::with_capacity(columns.len());
         let mut assigned_columns = HashSet::with_capacity(columns.len());
         for column in columns {
             let resolved_column = self
-                .resolve_merge_column(column, target_schema.clone(), state)
+                .resolve_merge_column(column, target_schema, state)
                 .await?;
             let assignment_key = self.merge_name_key(&resolved_column);
             if !assigned_columns.insert(assignment_key) {
@@ -475,21 +395,12 @@ impl PlanResolver<'_> {
     async fn resolve_merge_values(
         &self,
         values: Vec<spec::Expr>,
-        merge_schema: &datafusion_common::DFSchemaRef,
-        target_schema: &datafusion_common::DFSchemaRef,
-        source_schema: &datafusion_common::DFSchemaRef,
+        schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<Expr>> {
         let mut out = Vec::with_capacity(values.len());
         for value in values {
-            let value = merge_disambiguate_unqualified_plan_ids(
-                value,
-                state,
-                target_schema,
-                source_schema,
-                self.config.case_sensitive,
-            );
-            out.push(self.resolve_expression(value, merge_schema, state).await?);
+            out.push(self.resolve_expression(value, schema, state).await?);
         }
         Ok(out)
     }
@@ -497,7 +408,7 @@ impl PlanResolver<'_> {
     async fn resolve_merge_column(
         &self,
         column: spec::ObjectName,
-        target_schema: datafusion_common::DFSchemaRef,
+        target_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<String> {
         let expr = spec::Expr::UnresolvedAttribute {
@@ -505,7 +416,7 @@ impl PlanResolver<'_> {
             plan_id: None,
             is_metadata_column: false,
         };
-        let resolved = self.resolve_expression(expr, &target_schema, state).await?;
+        let resolved = self.resolve_expression(expr, target_schema, state).await?;
         match resolved {
             Expr::Column(column) => Ok(column.name),
             _ => Err(PlanError::invalid(
@@ -518,25 +429,11 @@ impl PlanResolver<'_> {
         &self,
         expression: Option<spec::ExprWithSource>,
         schema: &datafusion_common::DFSchemaRef,
-        target_schema: &datafusion_common::DFSchemaRef,
-        source_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<ExprWithSource>> {
         match expression {
             Some(expr) => {
-                let condition = self
-                    .resolve_expression(
-                        merge_disambiguate_unqualified_plan_ids(
-                            expr.expr,
-                            state,
-                            target_schema,
-                            source_schema,
-                            self.config.case_sensitive,
-                        ),
-                        schema,
-                        state,
-                    )
-                    .await?;
+                let condition = self.resolve_expression(expr.expr, schema, state).await?;
                 if Self::expr_contains_default_column_value(&condition)? {
                     return Err(PlanError::invalid(
                         "DEFAULT is not allowed in a MERGE clause condition",
@@ -625,8 +522,6 @@ impl PlanResolver<'_> {
     async fn resolve_merge_generated_column_exprs(
         &self,
         target_schema: &datafusion_common::DFSchemaRef,
-        source_schema: &datafusion_common::DFSchemaRef,
-        merge_schema: &datafusion_common::DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<Vec<(String, Expr)>> {
         let mut out = Vec::new();
@@ -639,15 +534,8 @@ impl PlanResolver<'_> {
                 .map(|info| info.name().to_string())
                 .unwrap_or_else(|_| field.name().clone());
             let spec_expr = parse_generation_expr(&expr_str)?;
-            let disambiguated = merge_disambiguate_unqualified_plan_ids(
-                spec_expr,
-                state,
-                target_schema,
-                source_schema,
-                self.config.case_sensitive,
-            );
             let resolved = self
-                .resolve_expression(disambiguated, merge_schema, state)
+                .resolve_expression(spec_expr, target_schema, state)
                 .await?;
             out.push((actual_name, resolved));
         }
@@ -987,520 +875,6 @@ fn validate_merge_condition(condition: &Expr) -> PlanResult<()> {
     Ok(())
 }
 
-fn merge_schema_has_column_name(
-    schema: &datafusion_common::DFSchemaRef,
-    state: &PlanResolverState,
-    name: &str,
-    case_sensitive: bool,
-) -> bool {
-    schema.iter().any(|(_qualifier, field)| {
-        state.get_field_info(field.name()).is_ok_and(|info| {
-            !info.is_hidden()
-                && if case_sensitive {
-                    info.name() == name
-                } else {
-                    info.name().eq_ignore_ascii_case(name)
-                }
-        })
-    })
-}
-
-/// Disambiguate unqualified MERGE references against the target and source schemas.
-fn merge_disambiguate_unqualified_plan_ids(
-    expr: spec::Expr,
-    state: &PlanResolverState,
-    target_schema: &datafusion_common::DFSchemaRef,
-    source_schema: &datafusion_common::DFSchemaRef,
-    case_sensitive: bool,
-) -> spec::Expr {
-    use spec::Expr;
-
-    match expr {
-        Expr::UnresolvedAttribute {
-            name,
-            plan_id: None,
-            is_metadata_column,
-        } => {
-            // Only disambiguate a bare identifier like `id`. Qualified identifiers
-            // like `t.id` should be resolved using the qualifier.
-            if let [part] = name.parts() {
-                let col = part.as_ref();
-                let in_target =
-                    merge_schema_has_column_name(target_schema, state, col, case_sensitive);
-                let in_source =
-                    merge_schema_has_column_name(source_schema, state, col, case_sensitive);
-                let plan_id = match (in_target, in_source) {
-                    (true, false) => Some(MERGE_TARGET_DEFAULT_PLAN_ID),
-                    (false, true) => Some(MERGE_SOURCE_DEFAULT_PLAN_ID),
-                    (true, true) => Some(MERGE_TARGET_DEFAULT_PLAN_ID),
-                    (false, false) => None,
-                };
-                Expr::UnresolvedAttribute {
-                    name,
-                    plan_id,
-                    is_metadata_column,
-                }
-            } else {
-                Expr::UnresolvedAttribute {
-                    name,
-                    plan_id: None,
-                    is_metadata_column,
-                }
-            }
-        }
-        Expr::UnresolvedAttribute { .. } => expr,
-        Expr::Literal(_) => expr,
-        Expr::UnresolvedTime { .. } => expr,
-        Expr::UnresolvedFunction(mut f) => {
-            f.arguments = f
-                .arguments
-                .into_iter()
-                .map(|e| {
-                    merge_disambiguate_unqualified_plan_ids(
-                        e,
-                        state,
-                        target_schema,
-                        source_schema,
-                        case_sensitive,
-                    )
-                })
-                .collect();
-            Expr::UnresolvedFunction(f)
-        }
-        Expr::UnresolvedStar {
-            target,
-            plan_id: None,
-            wildcard_options,
-        } => Expr::UnresolvedStar {
-            target,
-            plan_id: Some(MERGE_TARGET_DEFAULT_PLAN_ID),
-            wildcard_options,
-        },
-        Expr::UnresolvedStar { .. } => expr,
-        Expr::Alias {
-            expr,
-            name,
-            metadata,
-        } => Expr::Alias {
-            expr: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *expr,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            name,
-            metadata,
-        },
-        Expr::Cast {
-            expr,
-            cast_to_type,
-            rename,
-            is_try,
-        } => Expr::Cast {
-            expr: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *expr,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            cast_to_type,
-            rename,
-            is_try,
-        },
-        Expr::UnresolvedRegex {
-            col_name,
-            plan_id: None,
-        } => Expr::UnresolvedRegex {
-            col_name,
-            plan_id: Some(MERGE_TARGET_DEFAULT_PLAN_ID),
-        },
-        Expr::UnresolvedRegex { .. } => expr,
-        Expr::SortOrder(sort) => Expr::SortOrder(spec::SortOrder {
-            child: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *sort.child,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            ..sort
-        }),
-        Expr::LambdaFunction {
-            function,
-            arguments,
-        } => Expr::LambdaFunction {
-            function: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *function,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            arguments,
-        },
-        Expr::Window {
-            window_function,
-            window,
-        } => Expr::Window {
-            window_function: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *window_function,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            window,
-        },
-        Expr::UnresolvedExtractValue { child, extraction } => Expr::UnresolvedExtractValue {
-            child: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *child,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            extraction: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *extraction,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-        },
-        Expr::UpdateFields {
-            struct_expression,
-            field_name,
-            value_expression,
-        } => Expr::UpdateFields {
-            struct_expression: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *struct_expression,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            field_name,
-            value_expression: value_expression.map(|v| {
-                Box::new(merge_disambiguate_unqualified_plan_ids(
-                    *v,
-                    state,
-                    target_schema,
-                    source_schema,
-                    case_sensitive,
-                ))
-            }),
-        },
-        Expr::UnresolvedNamedLambdaVariable(_) => expr,
-        Expr::CommonInlineUserDefinedFunction(_) => expr,
-        Expr::CallFunction {
-            function_name,
-            arguments,
-        } => Expr::CallFunction {
-            function_name,
-            arguments: arguments
-                .into_iter()
-                .map(|e| {
-                    merge_disambiguate_unqualified_plan_ids(
-                        e,
-                        state,
-                        target_schema,
-                        source_schema,
-                        case_sensitive,
-                    )
-                })
-                .collect(),
-        },
-        Expr::DefaultColumnValue | Expr::Placeholder(_) => expr,
-        Expr::Rollup(exprs) => Expr::Rollup(
-            exprs
-                .into_iter()
-                .map(|e| {
-                    merge_disambiguate_unqualified_plan_ids(
-                        e,
-                        state,
-                        target_schema,
-                        source_schema,
-                        case_sensitive,
-                    )
-                })
-                .collect(),
-        ),
-        Expr::Cube(exprs) => Expr::Cube(
-            exprs
-                .into_iter()
-                .map(|e| {
-                    merge_disambiguate_unqualified_plan_ids(
-                        e,
-                        state,
-                        target_schema,
-                        source_schema,
-                        case_sensitive,
-                    )
-                })
-                .collect(),
-        ),
-        Expr::GroupingSets(sets) => Expr::GroupingSets(
-            sets.into_iter()
-                .map(|set| {
-                    set.into_iter()
-                        .map(|e| {
-                            merge_disambiguate_unqualified_plan_ids(
-                                e,
-                                state,
-                                target_schema,
-                                source_schema,
-                                case_sensitive,
-                            )
-                        })
-                        .collect()
-                })
-                .collect(),
-        ),
-        Expr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => Expr::InSubquery {
-            expr: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *expr,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            subquery,
-            negated,
-        },
-        Expr::ScalarSubquery { .. } => expr,
-        Expr::Exists { .. } => expr,
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => Expr::InList {
-            expr: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *expr,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            list: list
-                .into_iter()
-                .map(|e| {
-                    merge_disambiguate_unqualified_plan_ids(
-                        e,
-                        state,
-                        target_schema,
-                        source_schema,
-                        case_sensitive,
-                    )
-                })
-                .collect(),
-            negated,
-        },
-        Expr::IsFalse(e) => Expr::IsFalse(Box::new(merge_disambiguate_unqualified_plan_ids(
-            *e,
-            state,
-            target_schema,
-            source_schema,
-            case_sensitive,
-        ))),
-        Expr::IsNotFalse(e) => Expr::IsNotFalse(Box::new(merge_disambiguate_unqualified_plan_ids(
-            *e,
-            state,
-            target_schema,
-            source_schema,
-            case_sensitive,
-        ))),
-        Expr::IsTrue(e) => Expr::IsTrue(Box::new(merge_disambiguate_unqualified_plan_ids(
-            *e,
-            state,
-            target_schema,
-            source_schema,
-            case_sensitive,
-        ))),
-        Expr::IsNotTrue(e) => Expr::IsNotTrue(Box::new(merge_disambiguate_unqualified_plan_ids(
-            *e,
-            state,
-            target_schema,
-            source_schema,
-            case_sensitive,
-        ))),
-        Expr::IsNull(e) => Expr::IsNull(Box::new(merge_disambiguate_unqualified_plan_ids(
-            *e,
-            state,
-            target_schema,
-            source_schema,
-            case_sensitive,
-        ))),
-        Expr::IsNotNull(e) => Expr::IsNotNull(Box::new(merge_disambiguate_unqualified_plan_ids(
-            *e,
-            state,
-            target_schema,
-            source_schema,
-            case_sensitive,
-        ))),
-        Expr::IsUnknown(e) => Expr::IsUnknown(Box::new(merge_disambiguate_unqualified_plan_ids(
-            *e,
-            state,
-            target_schema,
-            source_schema,
-            case_sensitive,
-        ))),
-        Expr::IsNotUnknown(e) => {
-            Expr::IsNotUnknown(Box::new(merge_disambiguate_unqualified_plan_ids(
-                *e,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )))
-        }
-        Expr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => Expr::Between {
-            expr: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *expr,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            negated,
-            low: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *low,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            high: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *high,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-        },
-        Expr::IsDistinctFrom { left, right } => Expr::IsDistinctFrom {
-            left: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *left,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            right: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *right,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-        },
-        Expr::IsNotDistinctFrom { left, right } => Expr::IsNotDistinctFrom {
-            left: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *left,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            right: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *right,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-        },
-        Expr::SimilarTo {
-            expr,
-            pattern,
-            negated,
-            escape_char,
-            case_insensitive,
-        } => Expr::SimilarTo {
-            expr: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *expr,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            pattern: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *pattern,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-            negated,
-            escape_char,
-            case_insensitive,
-        },
-        Expr::Table { expr } => Expr::Table {
-            expr: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *expr,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-        },
-        Expr::UnresolvedDate { .. } => expr,
-        Expr::UnresolvedTimestamp { .. } => expr,
-        Expr::IdentifierClause { expr: inner } => Expr::IdentifierClause {
-            expr: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *inner,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-        },
-        Expr::Subquery {
-            plan_id,
-            subquery_type,
-            in_subquery_values,
-            negated,
-        } => Expr::Subquery {
-            plan_id,
-            subquery_type,
-            in_subquery_values: in_subquery_values
-                .into_iter()
-                .map(|value_expr| {
-                    merge_disambiguate_unqualified_plan_ids(
-                        value_expr,
-                        state,
-                        target_schema,
-                        source_schema,
-                        case_sensitive,
-                    )
-                })
-                .collect(),
-            negated,
-        },
-        // NamedArgument is not expected in MERGE statements; pass through unchanged
-        Expr::NamedArgument { key, value } => Expr::NamedArgument {
-            key,
-            value: Box::new(merge_disambiguate_unqualified_plan_ids(
-                *value,
-                state,
-                target_schema,
-                source_schema,
-                case_sensitive,
-            )),
-        },
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExprColumnDomain {
     None,
@@ -1549,7 +923,7 @@ fn classify_expr_domain(
 fn analyze_merge_join(
     on_condition: &Expr,
     merge_schema: &datafusion_common::DFSchemaRef,
-    target_schema: datafusion_common::DFSchemaRef,
+    target_schema: &datafusion_common::DFSchemaRef,
 ) -> (Vec<(Expr, Expr)>, Vec<Expr>, Vec<Expr>) {
     let mut join_key_pairs = Vec::new();
     let mut residual_predicates = Vec::new();
