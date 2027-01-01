@@ -195,7 +195,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `st_srid(st_setsrid(st_geogfromwkb(X'0101000000000000000000F03F0000000000000040'), 4326))` INT, got `st_srid(st_setsrid(ST_GeogFromWKB(X'0101000000000000000000F03F0000000000000040'), 4326))` INT"
+        "success": "ok"
       }
     },
     {
@@ -217,7 +217,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `st_srid(st_setsrid(st_geomfromwkb(X'0101000000000000000000F03F0000000000000040', 0), 3857))` INT, got `st_srid(st_setsrid(ST_GeomFromWKB(X'0101000000000000000000F03F0000000000000040', 0), 3857))` INT"
+        "success": "ok"
       }
     }
   ]

@@ -164,7 +164,7 @@ impl PlanResolver<'_> {
                 if is_distinct {
                     let service = self.ctx.extension::<PlanService>()?;
                     let name = service.plan_formatter().function_to_string(
-                        function_name.as_str(),
+                        canonical_function_name.as_str(),
                         argument_display_names.iter().map(|x| x.as_str()).collect(),
                         true,
                     )?;
@@ -246,7 +246,7 @@ impl PlanResolver<'_> {
                     "rank" => "RANK",
                     "dense_rank" => "DENSE_RANK",
                     "percent_rank" => "PERCENT_RANK",
-                    _ => clauses.function(&function_name),
+                    _ => clauses.function(&canonical_function_name),
                 };
                 let service = self.ctx.extension::<PlanService>()?;
                 let call = service.plan_formatter().function_to_string(

@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `character_length(Spark SQL )` INT, got `CHARACTER_LENGTH(Spark SQL )` INT"
+        "success": "ok"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `char_length(Spark SQL )` INT, got `CHAR_LENGTH(Spark SQL )` INT"
+        "success": "ok"
       }
     },
     {

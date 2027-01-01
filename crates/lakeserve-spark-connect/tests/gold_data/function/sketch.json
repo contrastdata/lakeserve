@@ -19,7 +19,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `(length(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col))) > 0)` BOOLEAN"
+        "success": "ok"
       }
     },
     {
@@ -41,7 +41,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `(length(kll_sketch_to_string_bigint(kll_sketch_merge_bigint(kll_sketch_agg_bigint(col), kll_sketch_agg_bigint(col)))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_bigint(kll_sketch_merge_bigint(kll_sketch_agg_bigint(col), kll_sketch_agg_bigint(col)))) > 0)` BOOLEAN"
+        "success": "ok"
       }
     },
     {
@@ -63,7 +63,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `(length(kll_sketch_to_string_double(kll_sketch_agg_double(col))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_double(kll_sketch_agg_double(col))) > 0)` BOOLEAN"
+        "success": "ok"
       }
     },
     {
@@ -85,7 +85,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `(length(kll_sketch_to_string_double(kll_sketch_merge_double(kll_sketch_agg_double(col), kll_sketch_agg_double(col)))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_double(kll_sketch_merge_double(kll_sketch_agg_double(col), kll_sketch_agg_double(col)))) > 0)` BOOLEAN"
+        "success": "ok"
       }
     },
     {
@@ -107,7 +107,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `(length(kll_sketch_to_string_float(kll_sketch_agg_float(col))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_float(kll_sketch_agg_float(col))) > 0)` BOOLEAN"
+        "success": "ok"
       }
     },
     {
@@ -129,7 +129,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `(length(kll_sketch_to_string_float(kll_sketch_merge_float(kll_sketch_agg_float(col), kll_sketch_agg_float(col)))) > 0)` BOOLEAN, got `(LENGTH(kll_sketch_to_string_float(kll_sketch_merge_float(kll_sketch_agg_float(col), kll_sketch_agg_float(col)))) > 0)` BOOLEAN"
+        "success": "ok"
       }
     },
     {
