@@ -2,27 +2,20 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::*;
-use datafusion::error::{DataFusionError, Result};
+use datafusion::error::Result;
 use datafusion_common::{exec_err, internal_err, plan_err};
 use datafusion_expr::function::Hint;
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
-use lakeserve_common::spec::{
-    ARROW_LIST_FIELD_NAME, ARROW_MAP_FIELD_NAME, ARROW_MAP_KEY_FIELD_NAME,
-    ARROW_MAP_VALUE_FIELD_NAME,
-};
-use lakeserve_sql_analyzer::data_type::from_ast_data_type;
-use lakeserve_sql_analyzer::parser as lakeserve_parser;
-use serde_json::Value;
 
 use crate::functions_nested_utils::*;
 use crate::functions_utils::make_scalar_function;
 use crate::scalar::json::json_reader::{Syntax, read_json};
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, nullable, parse_ddl_schema,
-    schema_literal, spec_to_arrow_data_type,
+    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, nullable, parse_schema,
+    schema_literal,
 };
 
 /// Spark's `from_json`: parses a column of JSON strings with a schema into a Struct, Array,
@@ -75,7 +68,7 @@ impl ScalarUDFImpl for SparkFromJson {
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/jsonExpressions.scala#L273>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let schema_str = schema_literal(args.scalar_arguments, SchemaReader::Json)?;
-        let data_type = parse_schema_to_data_type(schema_str, &self.session_timezone)?;
+        let data_type = parse_schema(schema_str, &self.session_timezone, SchemaReader::Json)?;
         Ok(Arc::new(Field::new(
             self.name(),
             nullable(&data_type),
@@ -164,7 +157,7 @@ fn from_json_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef
 
 /// The type of the values that `from_json` returns for a schema.
 fn value_type(schema: &str, session_timezone: &str) -> Result<DataType> {
-    let data_type = parse_schema_to_data_type(schema, session_timezone)?;
+    let data_type = parse_schema(schema, session_timezone, SchemaReader::Json)?;
     if has_variant(&data_type) {
         return plan_err!(
             "`{}` function doesn't support VARIANT fields yet",
@@ -174,217 +167,19 @@ fn value_type(schema: &str, session_timezone: &str) -> Result<DataType> {
     Ok(nullable(&data_type))
 }
 
-/// Parses a schema string into an Arrow DataType. The schema may be a bare field list
-/// like "a INT, b DOUBLE" (interpreted as a STRUCT), or a full type string like
-/// "ARRAY<INT>" or "MAP<STRING, INT>".
-fn parse_schema_to_data_type(schema: &str, session_timezone: &str) -> Result<DataType> {
-    let schema = schema.trim();
-
-    // Try parsing as Spark JSON schema format (e.g., {"type":"struct","fields":[...]}).
-    // PySpark serializes DataType objects to JSON format via schema.json().
-    // For inputs that clearly look like JSON, return the JSON parsing result directly
-    // so callers see the real error instead of a later DDL parsing failure.
-    if schema.starts_with('{') || schema.starts_with('"') {
-        return parse_spark_json_schema(schema, session_timezone);
-    }
-
-    parse_ddl_schema(schema, session_timezone, SchemaReader::Json)
-}
-
-/// Parses a Spark JSON schema string into an Arrow DataType.
-/// Spark serializes DataType objects to JSON format like:
-/// - Simple types: `"integer"`, `"string"`, `"boolean"`
-/// - Struct: `{"type":"struct","fields":[{"name":"a","type":"integer","nullable":true,"metadata":{}}]}`
-/// - Array: `{"type":"array","elementType":"integer","containsNull":true}`
-/// - Map: `{"type":"map","keyType":"string","valueType":"integer","valueContainsNull":true}`
-fn parse_spark_json_schema(schema: &str, session_timezone: &str) -> Result<DataType> {
-    let json: Value = serde_json::from_str(schema)
-        .map_err(|e| DataFusionError::Plan(format!("Failed to parse JSON schema: {e}")))?;
-    json_value_to_data_type(&json, session_timezone)
-}
-
-fn json_value_to_data_type(value: &Value, session_timezone: &str) -> Result<DataType> {
-    match value {
-        Value::String(s) => json_type_name_to_data_type(s, session_timezone),
-        Value::Object(map) => {
-            let type_str = map.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-                DataFusionError::Plan("JSON schema object missing 'type' field".to_string())
-            })?;
-            match type_str {
-                "struct" => {
-                    let fields = map
-                        .get("fields")
-                        .and_then(|v| v.as_array())
-                        .ok_or_else(|| {
-                            DataFusionError::Plan("Struct type missing 'fields' array".to_string())
-                        })?;
-                    let mut arrow_fields = Vec::with_capacity(fields.len());
-                    for field in fields {
-                        let name = field.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
-                            DataFusionError::Plan("Struct field missing 'name'".to_string())
-                        })?;
-                        let nullable = field
-                            .get("nullable")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true);
-                        let field_type = field.get("type").ok_or_else(|| {
-                            DataFusionError::Plan("Struct field missing 'type'".to_string())
-                        })?;
-                        let dt = json_value_to_data_type(field_type, session_timezone)?;
-                        arrow_fields.push(Arc::new(Field::new(name, dt, nullable)));
-                    }
-                    Ok(DataType::Struct(Fields::from(arrow_fields)))
-                }
-                "array" => {
-                    let element_type = map.get("elementType").ok_or_else(|| {
-                        DataFusionError::Plan("Array type missing 'elementType'".to_string())
-                    })?;
-                    let contains_null = map
-                        .get("containsNull")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    let dt = json_value_to_data_type(element_type, session_timezone)?;
-                    Ok(DataType::List(Arc::new(Field::new(
-                        ARROW_LIST_FIELD_NAME,
-                        dt,
-                        contains_null,
-                    ))))
-                }
-                "map" => {
-                    let key_type = map.get("keyType").ok_or_else(|| {
-                        DataFusionError::Plan("Map type missing 'keyType'".to_string())
-                    })?;
-                    let value_type = map.get("valueType").ok_or_else(|| {
-                        DataFusionError::Plan("Map type missing 'valueType'".to_string())
-                    })?;
-                    let value_contains_null = map
-                        .get("valueContainsNull")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    let key_dt = json_value_to_data_type(key_type, session_timezone)?;
-                    let value_dt = json_value_to_data_type(value_type, session_timezone)?;
-                    let fields = Fields::from(vec![
-                        Arc::new(Field::new(ARROW_MAP_KEY_FIELD_NAME, key_dt, false)),
-                        Arc::new(Field::new(
-                            ARROW_MAP_VALUE_FIELD_NAME,
-                            value_dt,
-                            value_contains_null,
-                        )),
-                    ]);
-                    Ok(DataType::Map(
-                        Arc::new(Field::new(
-                            ARROW_MAP_FIELD_NAME,
-                            DataType::Struct(fields),
-                            false,
-                        )),
-                        false,
-                    ))
-                }
-                "udt" => {
-                    let sql_type = map
-                        .get("sqlType")
-                        .or_else(|| map.get("sql_type"))
-                        .ok_or_else(|| {
-                            DataFusionError::Plan("UDT type missing 'sqlType' field".to_string())
-                        })?;
-                    json_value_to_data_type(sql_type, session_timezone)
-                }
-                other => {
-                    // Some types might be expressed as {"type": "simple_name"}
-                    json_type_name_to_data_type(other, session_timezone)
-                }
-            }
-        }
-        _ => Err(DataFusionError::Plan(format!(
-            "Unexpected JSON schema value: {value}"
-        ))),
-    }
-}
-
-fn json_type_name_to_data_type(type_name: &str, session_timezone: &str) -> Result<DataType> {
-    match type_name {
-        "null" | "void" => Ok(DataType::Null),
-        "boolean" => Ok(DataType::Boolean),
-        "byte" | "tinyint" => Ok(DataType::Int8),
-        "short" | "smallint" => Ok(DataType::Int16),
-        "integer" | "int" => Ok(DataType::Int32),
-        "long" | "bigint" => Ok(DataType::Int64),
-        "float" => Ok(DataType::Float32),
-        "double" => Ok(DataType::Float64),
-        "decimal" => Ok(DataType::Decimal128(10, 0)),
-        "string" => Ok(DataType::Utf8),
-        "binary" => Ok(DataType::Binary),
-        "date" => Ok(DataType::Date32),
-        "timestamp" | "timestamp_ltz" => Ok(DataType::Timestamp(
-            TimeUnit::Microsecond,
-            Some(Arc::from(session_timezone)),
-        )),
-        "timestamp_ntz" => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
-        "interval" => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
-        other => {
-            if let Some(args) = other.strip_circumfix("decimal(", ')') {
-                let mut parts = args.split(',').map(str::trim);
-                if let (Some(precision), Some(scale), None) =
-                    (parts.next(), parts.next(), parts.next())
-                    && let (Ok(precision), Ok(scale)) =
-                        (precision.parse::<u8>(), scale.parse::<i8>())
-                {
-                    datafusion::arrow::datatypes::validate_decimal_precision_and_scale::<
-                        Decimal128Type,
-                    >(precision, scale)
-                    .map_err(|e| {
-                        DataFusionError::Plan(format!(
-                            "Invalid decimal precision/scale in '{other}': {e}"
-                        ))
-                    })?;
-                    return Ok(DataType::Decimal128(precision, scale));
-                }
-            }
-            if let Some(args) = other.strip_circumfix("geometry(", ')') {
-                let srid = args.trim();
-                if srid == "ANY" || srid.parse::<i32>().is_ok() {
-                    return Ok(DataType::Binary);
-                }
-                return Err(DataFusionError::Plan(format!(
-                    "Unsupported JSON schema type: '{other}'"
-                )));
-            }
-            if let Some(args) = other.strip_circumfix("geography(", ')') {
-                let mut parts = args.split(',').map(str::trim);
-                if let (Some(srid), algorithm, None) = (parts.next(), parts.next(), parts.next()) {
-                    let valid_srid = srid == "ANY" || srid.parse::<i32>().is_ok();
-                    let valid_algorithm = algorithm.is_none_or(|x| x == "spherical");
-                    if valid_srid && valid_algorithm {
-                        return Ok(DataType::Binary);
-                    }
-                }
-                return Err(DataFusionError::Plan(format!(
-                    "Unsupported JSON schema type: '{other}'"
-                )));
-            }
-            // Parameterized Spark JSON type strings such as "decimal(10,2)",
-            // "time(0)", "char(10)", and "varchar(20)" use the same syntax
-            // as Spark DDL type strings, so reuse the existing DDL analyzer.
-            let ast = lakeserve_parser::parse_data_type(other).map_err(|_| {
-                DataFusionError::Plan(format!("Unsupported JSON schema type: '{other}'"))
-            })?;
-            let spec_dt = from_ast_data_type(ast).map_err(|e| {
-                DataFusionError::Plan(format!("Failed to analyze JSON schema type '{other}': {e}"))
-            })?;
-            spec_to_arrow_data_type(&spec_dt, session_timezone, SchemaReader::Json)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use lakeserve_common_datafusion::variant::variant_metadata_field;
 
     use super::*;
 
+    fn parse(schema: &str) -> Result<DataType> {
+        parse_schema(schema, "UTC", SchemaReader::Json)
+    }
+
     #[test]
     fn test_parse_simple_spark_json_schema_string() -> Result<()> {
-        let data_type = parse_schema_to_data_type(r#""integer""#, "UTC")?;
+        let data_type = parse(r#""integer""#)?;
         assert_eq!(data_type, DataType::Int32);
         Ok(())
     }
@@ -399,7 +194,7 @@ mod tests {
             ]
         }"#;
 
-        let data_type = parse_schema_to_data_type(schema, "UTC")?;
+        let data_type = parse(schema)?;
         assert_eq!(
             data_type,
             DataType::Struct(Fields::from(vec![
@@ -414,7 +209,7 @@ mod tests {
     fn test_parse_array_spark_json_schema_string() -> Result<()> {
         let schema = r#"{"type":"array","elementType":"integer","containsNull":true}"#;
 
-        let data_type = parse_schema_to_data_type(schema, "UTC")?;
+        let data_type = parse(schema)?;
         assert_eq!(
             data_type,
             DataType::List(Arc::new(Field::new("item", DataType::Int32, true)))
@@ -431,7 +226,7 @@ mod tests {
             "valueContainsNull":true
         }"#;
 
-        let data_type = parse_schema_to_data_type(schema, "UTC")?;
+        let data_type = parse(schema)?;
         assert_eq!(
             data_type,
             DataType::Map(
@@ -451,7 +246,7 @@ mod tests {
 
     #[test]
     fn test_parse_decimal_spark_json_schema_string() -> Result<()> {
-        let simple_decimal = parse_schema_to_data_type(r#""decimal(10,2)""#, "UTC")?;
+        let simple_decimal = parse(r#""decimal(10,2)""#)?;
         assert_eq!(simple_decimal, DataType::Decimal128(10, 2));
 
         let struct_schema = r#"{
@@ -460,7 +255,7 @@ mod tests {
                 {"name":"amount","type":"decimal(12,4)","nullable":false,"metadata":{}}
             ]
         }"#;
-        let struct_decimal = parse_schema_to_data_type(struct_schema, "UTC")?;
+        let struct_decimal = parse(struct_schema)?;
         assert_eq!(
             struct_decimal,
             DataType::Struct(Fields::from(vec![Arc::new(Field::new(
@@ -474,7 +269,7 @@ mod tests {
 
     #[test]
     fn test_parse_bare_decimal_json_schema_string() -> Result<()> {
-        let dt = parse_schema_to_data_type(r#""decimal""#, "UTC")?;
+        let dt = parse(r#""decimal""#)?;
         assert_eq!(dt, DataType::Decimal128(10, 0));
         Ok(())
     }
@@ -482,67 +277,52 @@ mod tests {
     #[test]
     fn test_parse_invalid_decimal_precision_json_schema() {
         // precision > 38 should fail validation
-        let result = parse_schema_to_data_type(r#""decimal(50,2)""#, "UTC");
+        let result = parse(r#""decimal(50,2)""#);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_parse_parameterized_spark_json_type_strings() -> Result<()> {
+        assert_eq!(parse(r#""decimal(10, 2)""#)?, DataType::Decimal128(10, 2));
+        assert_eq!(parse(r#""time""#)?, DataType::Time64(TimeUnit::Microsecond));
+        assert_eq!(parse(r#""time(0)""#)?, DataType::Time32(TimeUnit::Second));
         assert_eq!(
-            parse_schema_to_data_type(r#""decimal(10, 2)""#, "UTC")?,
-            DataType::Decimal128(10, 2)
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""time""#, "UTC")?,
-            DataType::Time64(TimeUnit::Microsecond)
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""time(0)""#, "UTC")?,
-            DataType::Time32(TimeUnit::Second)
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""time(3)""#, "UTC")?,
+            parse(r#""time(3)""#)?,
             DataType::Time32(TimeUnit::Millisecond)
         );
         assert_eq!(
-            parse_schema_to_data_type(r#""time(6)""#, "UTC")?,
+            parse(r#""time(6)""#)?,
             DataType::Time64(TimeUnit::Microsecond)
         );
         assert_eq!(
-            parse_schema_to_data_type(r#""time(9)""#, "UTC")?,
+            parse(r#""time(9)""#)?,
             DataType::Time64(TimeUnit::Nanosecond)
         );
-        assert_eq!(
-            parse_schema_to_data_type(r#""char(10)""#, "UTC")?,
-            DataType::Utf8
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""varchar(20)""#, "UTC")?,
-            DataType::Utf8
-        );
+        assert_eq!(parse(r#""char(10)""#)?, DataType::Utf8);
+        assert_eq!(parse(r#""varchar(20)""#)?, DataType::Utf8);
         Ok(())
     }
 
     #[test]
     fn test_parse_interval_spark_json_type_strings() -> Result<()> {
         assert_eq!(
-            parse_schema_to_data_type(r#""interval""#, "UTC")?,
+            parse(r#""interval""#)?,
             DataType::Interval(IntervalUnit::MonthDayNano)
         );
         assert_eq!(
-            parse_schema_to_data_type(r#""interval year""#, "UTC")?,
+            parse(r#""interval year""#)?,
             DataType::Interval(IntervalUnit::YearMonth)
         );
         assert_eq!(
-            parse_schema_to_data_type(r#""interval year to month""#, "UTC")?,
+            parse(r#""interval year to month""#)?,
             DataType::Interval(IntervalUnit::YearMonth)
         );
         assert_eq!(
-            parse_schema_to_data_type(r#""interval day""#, "UTC")?,
+            parse(r#""interval day""#)?,
             DataType::Duration(TimeUnit::Microsecond)
         );
         assert_eq!(
-            parse_schema_to_data_type(r#""interval day to second""#, "UTC")?,
+            parse(r#""interval day to second""#)?,
             DataType::Duration(TimeUnit::Microsecond)
         );
         Ok(())
@@ -551,28 +331,16 @@ mod tests {
     #[test]
     fn test_parse_variant_and_geospatial_spark_json_type_strings() -> Result<()> {
         assert_eq!(
-            parse_schema_to_data_type(r#""variant""#, "UTC")?,
+            parse(r#""variant""#)?,
             DataType::Struct(Fields::from(vec![
                 Arc::new(variant_metadata_field(DataType::Binary, false)),
                 Arc::new(Field::new("value", DataType::Binary, false)),
             ]))
         );
-        assert_eq!(
-            parse_schema_to_data_type(r#""geometry(4326)""#, "UTC")?,
-            DataType::Binary
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""geometry(ANY)""#, "UTC")?,
-            DataType::Binary
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""geography(4326, spherical)""#, "UTC")?,
-            DataType::Binary
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""geography(ANY, spherical)""#, "UTC")?,
-            DataType::Binary
-        );
+        assert_eq!(parse(r#""geometry(4326)""#)?, DataType::Binary);
+        assert_eq!(parse(r#""geometry(ANY)""#)?, DataType::Binary);
+        assert_eq!(parse(r#""geography(4326, spherical)""#)?, DataType::Binary);
+        assert_eq!(parse(r#""geography(ANY, spherical)""#)?, DataType::Binary);
         Ok(())
     }
 
@@ -591,7 +359,7 @@ mod tests {
             }
         }"#;
         assert_eq!(
-            parse_schema_to_data_type(schema, "UTC")?,
+            parse(schema)?,
             DataType::Struct(Fields::from(vec![
                 Arc::new(Field::new("x", DataType::Float64, false)),
                 Arc::new(Field::new("y", DataType::Float64, false)),
@@ -602,64 +370,22 @@ mod tests {
 
     #[test]
     fn test_parse_all_simple_json_types() -> Result<()> {
+        assert_eq!(parse(r#""null""#)?, DataType::Null);
+        assert_eq!(parse(r#""boolean""#)?, DataType::Boolean);
+        assert_eq!(parse(r#""byte""#)?, DataType::Int8);
+        assert_eq!(parse(r#""tinyint""#)?, DataType::Int8);
+        assert_eq!(parse(r#""short""#)?, DataType::Int16);
+        assert_eq!(parse(r#""smallint""#)?, DataType::Int16);
+        assert_eq!(parse(r#""int""#)?, DataType::Int32);
+        assert_eq!(parse(r#""long""#)?, DataType::Int64);
+        assert_eq!(parse(r#""bigint""#)?, DataType::Int64);
+        assert_eq!(parse(r#""float""#)?, DataType::Float32);
+        assert_eq!(parse(r#""double""#)?, DataType::Float64);
+        assert_eq!(parse(r#""string""#)?, DataType::Utf8);
+        assert_eq!(parse(r#""binary""#)?, DataType::Binary);
+        assert_eq!(parse(r#""date""#)?, DataType::Date32);
         assert_eq!(
-            parse_schema_to_data_type(r#""null""#, "UTC")?,
-            DataType::Null
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""boolean""#, "UTC")?,
-            DataType::Boolean
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""byte""#, "UTC")?,
-            DataType::Int8
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""tinyint""#, "UTC")?,
-            DataType::Int8
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""short""#, "UTC")?,
-            DataType::Int16
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""smallint""#, "UTC")?,
-            DataType::Int16
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""int""#, "UTC")?,
-            DataType::Int32
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""long""#, "UTC")?,
-            DataType::Int64
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""bigint""#, "UTC")?,
-            DataType::Int64
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""float""#, "UTC")?,
-            DataType::Float32
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""double""#, "UTC")?,
-            DataType::Float64
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""string""#, "UTC")?,
-            DataType::Utf8
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""binary""#, "UTC")?,
-            DataType::Binary
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""date""#, "UTC")?,
-            DataType::Date32
-        );
-        assert_eq!(
-            parse_schema_to_data_type(r#""timestamp_ntz""#, "UTC")?,
+            parse(r#""timestamp_ntz""#)?,
             DataType::Timestamp(TimeUnit::Microsecond, None)
         );
         Ok(())
@@ -667,13 +393,13 @@ mod tests {
 
     #[test]
     fn test_parse_timestamp_json_respects_timezone() -> Result<()> {
-        let dt = parse_schema_to_data_type(r#""timestamp""#, "America/New_York")?;
+        let dt = parse_schema(r#""timestamp""#, "America/New_York", SchemaReader::Json)?;
         assert_eq!(
             dt,
             DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("America/New_York")))
         );
 
-        let dt2 = parse_schema_to_data_type(r#""timestamp_ltz""#, "Europe/London")?;
+        let dt2 = parse_schema(r#""timestamp_ltz""#, "Europe/London", SchemaReader::Json)?;
         assert_eq!(
             dt2,
             DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("Europe/London")))
@@ -683,7 +409,7 @@ mod tests {
 
     #[test]
     fn test_parse_unsupported_json_type_errors() {
-        let result = parse_schema_to_data_type(r#""unsupported_type""#, "UTC");
+        let result = parse(r#""unsupported_type""#);
         assert!(result.is_err());
         let err_msg = result
             .as_ref()
@@ -691,14 +417,14 @@ mod tests {
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(
-            err_msg.contains("Unsupported JSON schema type"),
+            err_msg.contains("[INVALID_JSON_DATA_TYPE]"),
             "unexpected error message: {err_msg}"
         );
     }
 
     #[test]
     fn test_parse_invalid_json_schema_errors() {
-        let result = parse_schema_to_data_type(r#"{"type":"struct""#, "UTC");
+        let result = parse(r#"{"type":"struct""#);
         assert!(result.is_err());
     }
 
@@ -718,7 +444,7 @@ mod tests {
                 "metadata":{}
             }]
         }"#;
-        let dt = parse_schema_to_data_type(schema, "UTC")?;
+        let dt = parse(schema)?;
         assert_eq!(
             dt,
             DataType::Struct(Fields::from(vec![Arc::new(Field::new(
@@ -735,9 +461,9 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ddl_schema_fallback() -> Result<()> {
+    fn test_parse_schema_fallback() -> Result<()> {
         // DDL-style schemas should still work
-        let dt = parse_schema_to_data_type("a INT, b DOUBLE", "UTC")?;
+        let dt = parse("a INT, b DOUBLE")?;
         assert_eq!(
             dt,
             DataType::Struct(Fields::from(vec![
@@ -750,14 +476,14 @@ mod tests {
 
     #[test]
     fn test_parse_ddl_array_schema() -> Result<()> {
-        let dt = parse_schema_to_data_type("ARRAY<INT>", "UTC")?;
+        let dt = parse("ARRAY<INT>")?;
         assert!(matches!(dt, DataType::List(_)));
         Ok(())
     }
 
     #[test]
     fn test_parse_ddl_map_schema() -> Result<()> {
-        let dt = parse_schema_to_data_type("MAP<STRING, INT>", "UTC")?;
+        let dt = parse("MAP<STRING, INT>")?;
         assert!(matches!(dt, DataType::Map(_, _)));
         Ok(())
     }

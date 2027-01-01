@@ -30,8 +30,7 @@ use lakeserve_source::datasource::{
 use lakeserve_source::lakerelation::{
     LakeRelationAccess, LakeRelationResolution, LakeRelationTimeTravel,
 };
-use lakeserve_sql_analyzer::data_type::from_ast_data_type;
-use lakeserve_sql_analyzer::parser::parse_data_type;
+use lakeserve_sql_analyzer::schema_text::parse_schema;
 use rand::{RngExt, rng};
 
 use super::lookahead::Mentions;
@@ -873,9 +872,7 @@ impl PlanResolver<'_> {
                 format = Some(value.to_ascii_lowercase());
             } else if name.eq_ignore_ascii_case("schema") {
                 // The names and types of columns, or a struct of them.
-                let columns = parse_data_type(&value)
-                    .or_else(|_| parse_data_type(&format!("STRUCT<{value}>")))?;
-                schema = Some(from_ast_data_type(columns)?.into_schema("value", true));
+                schema = Some(parse_schema(&value)?.into_schema("value", true));
             } else {
                 options.push((name, value));
             }

@@ -49,11 +49,8 @@ uuid = { workspace = true }
 async-trait = { workspace = true }
 datafusion = { workspace = true }
 async-stream = { workspace = true }
-lazy_static = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-monostate = { workspace = true }
-regex = { workspace = true }
 phf = { workspace = true }
 log = { workspace = true }
 futures = { workspace = true }

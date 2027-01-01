@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, Fields};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
+use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{
     Expr, ExprSchemable, LogicalPlan, Projection, UNNAMED_TABLE, cast, col, lit,
 };
@@ -19,6 +20,11 @@ use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::explode::ExplodeRewriter;
 use crate::resolver::tree::monotonic_id::MonotonicIdRewriter;
 use crate::resolver::tree::spark_partition_id::SparkPartitionIdRewriter;
+
+/// The metadata that a field of a schema gives its column.
+fn column_metadata(field: &Field) -> Option<FieldMetadata> {
+    (!field.metadata().is_empty()).then(|| FieldMetadata::from(field.metadata().clone()))
+}
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_query_to_df(
@@ -38,30 +44,27 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let input = self.resolve_query_plan(input, state).await?;
-        let target_schema = self.resolve_schema(schema, state)?;
-        let input_names = Self::get_field_names(input.schema(), state)?;
-        let mut projected_exprs = Vec::new();
-        for target_field in target_schema.fields() {
-            let target_name = target_field.name();
-            let input_idx = input_names
-                .iter()
-                .position(|input_name| input_name.eq_ignore_ascii_case(target_name))
-                .ok_or_else(|| {
-                    PlanError::invalid(format!("field not found in input schema: {target_name}"))
-                })?;
-            let (input_qualifier, input_field) = input.schema().qualified_field(input_idx);
-            let expr = Expr::Column(Column::from((input_qualifier, input_field)));
-            let expr = if input_field.data_type() == target_field.data_type() {
-                expr
-            } else {
-                expr.cast_to(target_field.data_type(), &input.schema())?
-                    .alias_qualified(input_qualifier.cloned(), input_field.name())
+        let target = self.resolve_schema(schema, state)?;
+        let input_schema = Arc::clone(input.schema());
+        let names = Self::get_field_names(&input_schema, state)?;
+        let source = input_schema.fields().iter().zip(names);
+        let source = source
+            .map(|(field, name)| field.as_ref().clone().with_name(name))
+            .collect::<Fields>();
+        let columns = self.match_schema(&source, target.fields())?;
+        let expr = target.fields().iter().zip(columns).map(|(field, column)| {
+            let Some(column) = column else {
+                let null = lit(ScalarValue::try_new_null(field.data_type())?);
+                let id = state.register_field_name(field.name());
+                return Ok(null.alias_with_metadata(id, column_metadata(field)));
             };
-            projected_exprs.push(expr);
-        }
-        let projected_plan =
-            LogicalPlan::Projection(Projection::try_new(projected_exprs, Arc::new(input))?);
-        Ok(projected_plan)
+            let column = Column::from(input_schema.qualified_field(column));
+            let id = state.register_identity_field(field.name().clone(), column.name())?;
+            let value = self.assign_to_schema(Expr::Column(column), field, &input_schema)?;
+            Ok(value.alias_with_metadata(id, column_metadata(field)))
+        });
+        let expr = expr.collect::<PlanResult<Vec<_>>>()?;
+        Self::projection_reusing_input_fields(expr, input)
     }
 
     pub(super) async fn resolve_query_with_columns_renamed(

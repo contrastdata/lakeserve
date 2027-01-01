@@ -53,7 +53,6 @@ quick-xml = "0.41.0"
 xmlparser = "0.13.6"
 # TODO: `serde_yaml` is deprecated. No satisfactory alternative exists yet, we may need to build our own in the future.
 serde_yaml = "0.9.34"
-monostate = "1.0.2"
 regex = "1.12.3"
 fancy-regex = "0.19.2"
 csv-core = "0.1.13"

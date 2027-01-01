@@ -59,6 +59,11 @@ impl PlanResolver<'_> {
         self.resolve_data_type(data_type, &mut state)
     }
 
+    /// A field of a type of its own. Its metadata tells apart the types that Arrow stores alike.
+    pub fn resolve_field_for_plan(&self, field: &spec::Field) -> PlanResult<adt::Field> {
+        self.resolve_field(field, &mut PlanResolverState::new())
+    }
+
     /// References:
     ///   org.apache.spark.sql.util.ArrowUtils#toArrowType
     ///   org.apache.spark.sql.connect.common.DataTypeProtoConverter

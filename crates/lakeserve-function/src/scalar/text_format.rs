@@ -14,7 +14,7 @@ use lakeserve_common::spec::{
 };
 use lakeserve_common_datafusion::variant::variant_metadata_field;
 use lakeserve_sql_analyzer::data_type::from_ast_data_type;
-use lakeserve_sql_analyzer::parser as lakeserve_parser;
+use lakeserve_sql_analyzer::{parser as lakeserve_parser, schema_text};
 
 use crate::scalar::datetime::format::DateTimeFormat;
 use crate::scalar::datetime::spark_date::SparkDate;
@@ -63,20 +63,16 @@ pub(crate) fn schema_literal<'a>(
     }
 }
 
-/// Parses a DDL schema that is either a full type (`STRUCT<...>`, `ARRAY<INT>`, `MAP<...>`) or a
-/// bare field list such as `a INT, b DOUBLE`, which becomes a struct.
-pub(crate) fn parse_ddl_schema(
+/// The type that a schema argument names: a type, the columns of a struct such as
+/// `a INT, b DOUBLE`, or Spark's JSON of a type.
+pub(crate) fn parse_schema(
     schema: &str,
     session_timezone: &str,
     reader: SchemaReader,
 ) -> Result<DataType> {
-    let schema = schema.trim();
-    let ast = lakeserve_parser::parse_data_type(schema)
-        .or_else(|_| lakeserve_parser::parse_data_type(&format!("STRUCT<{schema}>")))
+    let parsed = schema_text::parse_schema(schema)
         .map_err(|e| DataFusionError::Plan(format!("Failed to parse schema '{schema}': {e}")))?;
-    let spec_dt = from_ast_data_type(ast)
-        .map_err(|e| DataFusionError::Plan(format!("Failed to analyze schema '{schema}': {e}")))?;
-    spec_to_arrow_data_type(&spec_dt, session_timezone, reader)
+    spec_to_arrow_data_type(&parsed, session_timezone, reader)
 }
 
 /// Parses the name of a type.

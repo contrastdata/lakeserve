@@ -12,7 +12,7 @@ use datafusion_expr_common::signature::Volatility;
 
 use crate::functions_utils::make_scalar_function;
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextOptions, has_variant, nullable, parse_ddl_schema,
+    ReadMode, SchemaReader, TextOptions, has_variant, nullable, parse_schema,
 };
 use crate::scalar::xml::infer::formats;
 use crate::scalar::xml::xml_reader::{XmlFormat, read_xml};
@@ -75,7 +75,7 @@ impl ScalarUDFImpl for SparkFromXml {
                 );
             }
         };
-        let dt = parse_ddl_schema(schema_str, &self.session_timezone, SchemaReader::Xml)?;
+        let dt = parse_schema(schema_str, &self.session_timezone, SchemaReader::Xml)?;
         if has_variant(&dt) {
             return plan_err!("`from_xml` function doesn't support VARIANT fields yet");
         }
@@ -168,11 +168,7 @@ fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
             SparkFromXml::FROM_XML_NAME
         );
     };
-    let data_type = nullable(&parse_ddl_schema(
-        schema,
-        session_timezone,
-        SchemaReader::Xml,
-    )?);
+    let data_type = nullable(&parse_schema(schema, session_timezone, SchemaReader::Xml)?);
     let text_options = TextOptions::from_map(options);
     read_xml(
         as_string_array(documents)?.iter(),

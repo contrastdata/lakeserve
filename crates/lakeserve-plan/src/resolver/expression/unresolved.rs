@@ -145,6 +145,30 @@ pub(in crate::resolver) fn position_out_of_range(
     )
 }
 
+/// The error of a `name` that no column has, or with a `path` no field of the struct there. It
+/// proposes `names`, the most similar ones first.
+pub(in crate::resolver) fn unresolved_field(
+    name: &str,
+    path: &[String],
+    names: Vec<Vec<String>>,
+) -> PlanError {
+    let name = quoted_name(&[name.to_string()]);
+    let column = quoted_name(path);
+    let proposal = proposals(1, &name, names).join(", ");
+    let (condition, named) = match path {
+        [] => ("UNRESOLVED_COLUMN", ("objectName", name.as_str())),
+        _ => ("UNRESOLVED_FIELD", ("fieldName", name.as_str())),
+    };
+    let suggestion = match proposal.is_empty() {
+        true => "WITHOUT_SUGGESTION",
+        false => "WITH_SUGGESTION",
+    };
+    PlanError::condition(
+        &format!("{condition}.{suggestion}"),
+        &[named, ("columnPath", &column), ("proposal", &proposal)],
+    )
+}
+
 /// The `columns` to propose for a name of so many `parts`, the most similar ones first. As Spark
 /// does, it leaves out the qualifiers that all of them have, but not the table for a qualified
 /// name.

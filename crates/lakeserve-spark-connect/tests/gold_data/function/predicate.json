@@ -229,7 +229,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected S STRING, `ilike(lateralAliasReference(S), \\\\abc)` BOOLEAN, `ilike(lateralAliasReference(S), \\\\abc)` BOOLEAN, got S STRING, `ilike(S, \\\\abc)` BOOLEAN, `ilike(S, \\\\abc)` BOOLEAN"
+        "failure": "different schema: expected S STRING,`ilike(lateralAliasReference(S), \\\\abc)` BOOLEAN,`ilike(lateralAliasReference(S), \\\\abc)` BOOLEAN, got S STRING,`ilike(S, \\\\abc)` BOOLEAN,`ilike(S, \\\\abc)` BOOLEAN"
       }
     },
     {
@@ -263,7 +263,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected S STRING, `lateralAliasReference(S) LIKE \\\\abc` BOOLEAN, `lateralAliasReference(S) LIKE \\\\abc` BOOLEAN, got S STRING, `S LIKE \\\\abc` BOOLEAN, `S LIKE \\\\abc` BOOLEAN"
+        "failure": "different schema: expected S STRING,`lateralAliasReference(S) LIKE \\\\abc` BOOLEAN,`lateralAliasReference(S) LIKE \\\\abc` BOOLEAN, got S STRING,`S LIKE \\\\abc` BOOLEAN,`S LIKE \\\\abc` BOOLEAN"
       }
     },
     {

@@ -3,42 +3,16 @@ use std::sync::Arc;
 use lakeserve_common::spec;
 use lakeserve_common::spec::ARROW_DECIMAL128_MAX_PRECISION;
 use lakeserve_common::stack::deeper;
-use lakeserve_sql_analyzer::data_type::from_ast_data_type;
-use lakeserve_sql_analyzer::parser::parse_data_type;
+use lakeserve_plan::resolver::PlanResolver;
+use lakeserve_sql_analyzer::schema_text::parse_schema;
 
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
-use crate::proto::data_type_json::parse_spark_json_data_type;
 use crate::spark::connect::{DataType, data_type as sdt};
 
 pub(crate) const DEFAULT_FIELD_NAME: &str = "value";
 
 pub(crate) const SPARK_DECIMAL_USER_DEFAULT_PRECISION: u8 = 10;
 pub(crate) const SPARK_DECIMAL_USER_DEFAULT_SCALE: i8 = 0;
-
-/// Parse a Spark data type string of various forms.
-/// Reference: org.apache.spark.sql.connect.planner.SparkConnectPlanner#parseDatatypeString
-pub(crate) fn parse_spark_data_type(schema: &str) -> SparkResult<spec::DataType> {
-    // Like Spark, only a string that does not parse as a data type is tried as a schema: one that
-    // parses but names an unsupported type, such as `time(8)`, fails with its own error.
-    if let Ok(dt) = parse_data_type(schema) {
-        Ok(from_ast_data_type(dt)?)
-    } else {
-        match parse_data_type(format!("struct<{schema}>").as_str()).and_then(from_ast_data_type) {
-            Ok(dt) => match dt {
-                spec::DataType::Struct { fields } if fields.is_empty() => {
-                    Err(SparkError::invalid("empty data type"))
-                }
-                // The SQL parser supports both `struct<name: type, ...>` and `struct<name type, ...>` syntax.
-                // Therefore, by wrapping the input with `struct<...>`, we do not need separate logic
-                // to parse table schema input (`name type, ...`).
-                _ => Ok(dt),
-            },
-            Err(ddl_error) => parse_spark_json_data_type(schema)
-                .and_then(|dt| dt.try_into())
-                .map_err(|_| SparkError::ParseError(ddl_error.to_string())),
-        }
-    }
-}
 
 impl TryFrom<sdt::StructField> for spec::FieldRef {
     type Error = SparkError;
@@ -63,6 +37,82 @@ impl TryFrom<sdt::StructField> for spec::FieldRef {
             metadata,
         }))
     }
+}
+
+/// The type for a client that asks what a text names. Unlike the type of a column, it has the
+/// length of a CHAR, and the comments of fields.
+pub(crate) fn client_data_type(
+    data_type: &spec::DataType,
+    resolver: &PlanResolver,
+) -> SparkResult<DataType> {
+    use crate::spark::connect::data_type::Kind;
+
+    let type_variation_reference = 0;
+    let part = |data_type: &spec::DataType| {
+        let part = deeper(|| client_data_type(data_type, resolver))?;
+        Ok::<_, SparkError>(Some(Box::new(part)))
+    };
+    let length = |length: u32| i32::try_from(length).map_err(|_| SparkError::invalid("length"));
+    let kind = match data_type {
+        spec::DataType::ConfiguredUtf8 {
+            utf8_type: spec::Utf8Type::Char { length: n },
+        } => Kind::Char(sdt::Char {
+            length: length(*n)?,
+            type_variation_reference,
+        }),
+        spec::DataType::ConfiguredUtf8 {
+            utf8_type: spec::Utf8Type::VarChar { length: n },
+        } => Kind::VarChar(sdt::VarChar {
+            length: length(*n)?,
+            type_variation_reference,
+        }),
+        spec::DataType::List {
+            data_type,
+            nullable,
+        } => Kind::Array(Box::new(sdt::Array {
+            element_type: part(data_type)?,
+            contains_null: *nullable,
+            type_variation_reference,
+        })),
+        spec::DataType::Map {
+            key_type,
+            value_type,
+            value_type_nullable,
+            keys_sorted: _,
+        } => Kind::Map(Box::new(sdt::Map {
+            key_type: part(key_type)?,
+            value_type: part(value_type)?,
+            value_contains_null: *value_type_nullable,
+            type_variation_reference,
+        })),
+        spec::DataType::Struct { fields } => {
+            let fields = fields.iter().map(|field| {
+                let comment = field.comment();
+                let metadata = comment.map(|comment| serde_json::json!({ "comment": comment }));
+                Ok(sdt::StructField {
+                    name: field.name.clone(),
+                    data_type: part(&field.data_type)?.map(|data_type| *data_type),
+                    nullable: field.nullable,
+                    metadata: metadata.map(|metadata| metadata.to_string()),
+                })
+            });
+            Kind::Struct(sdt::Struct {
+                fields: fields.collect::<SparkResult<_>>()?,
+                type_variation_reference,
+            })
+        }
+        other => {
+            let field = resolver.resolve_field_for_plan(&spec::Field {
+                name: DEFAULT_FIELD_NAME.to_string(),
+                data_type: other.clone(),
+                nullable: true,
+                metadata: vec![],
+            })?;
+            let field = sdt::StructField::try_from(field)?;
+            return field.data_type.required("data type");
+        }
+    };
+    Ok(DataType { kind: Some(kind) })
 }
 
 /// Reference: https://github.com/apache/spark/blob/bb17665955ad536d8c81605da9a59fb94b6e0162/sql/api/src/main/scala/org/apache/spark/sql/util/ArrowUtils.scala
@@ -265,9 +315,7 @@ fn nested_data_type(data_type: DataType) -> SparkResult<spec::DataType> {
                 algorithm: spec::EdgeInterpolationAlgorithm::Spherical,
             })
         }
-        Kind::Unparsed(sdt::Unparsed { data_type_string }) => {
-            Ok(parse_spark_data_type(data_type_string.as_str())?)
-        }
+        Kind::Unparsed(sdt::Unparsed { data_type_string }) => Ok(parse_schema(&data_type_string)?),
         Kind::Time(sdt::Time {
             precision,
             type_variation_reference: _,
@@ -299,15 +347,16 @@ fn nested_data_type(data_type: DataType) -> SparkResult<spec::DataType> {
 mod tests {
     use lakeserve_common::gold_data::test_gold_set;
     use lakeserve_common::spec;
+    use lakeserve_sql_analyzer::schema_text::parse_schema;
 
-    use super::{DEFAULT_FIELD_NAME, parse_spark_data_type};
+    use super::DEFAULT_FIELD_NAME;
     use crate::error::{SparkError, SparkResult};
 
     #[test]
     fn test_parse_spark_data_type_gold_set() -> SparkResult<()> {
         test_gold_set(
             "tests/gold_data/data_type.json",
-            |s: String| parse_spark_data_type(&s),
+            |s: String| Ok(parse_schema(&s)?),
             |e: String| SparkError::internal(e),
         )
     }
@@ -316,7 +365,7 @@ mod tests {
     fn test_parse_spark_table_schema_gold_set() -> SparkResult<()> {
         test_gold_set(
             "tests/gold_data/table_schema.json",
-            |s: String| Ok(parse_spark_data_type(&s)?.into_schema(DEFAULT_FIELD_NAME, true)),
+            |s: String| Ok(parse_schema(&s)?.into_schema(DEFAULT_FIELD_NAME, true)),
             |e: String| SparkError::internal(e),
         )
     }

@@ -411,7 +411,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
 
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
         let Some(path) = find_path_in_options(&info.options) else {
-            return plan_err!("missing path in listing table options");
+            return plan_err!("'path' is not specified.");
         };
         let SinkInfo {
             input,

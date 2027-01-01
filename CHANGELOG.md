@@ -578,6 +578,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `INSERT` or `DROP VIEW`, returns a DataFrame without columns and rows, as in Spark. It had a row
   with `true`, and after a write to a Parquet, CSV or JSON table `collect()` and `show()` failed, as
   PySpark cannot read the unsigned number of rows that it held.
+- Every place that takes the text of a schema takes the same ones, as in Spark: `from_json`,
+  `from_xml`, `from_csv`, file readers and Spark Connect read a type, a list of columns or JSON, with
+  GEOMETRY, VARIANT, comments and metadata. `StructType.toDDL` writes what Spark writes, and
+  `DataFrame.to(schema)` checks types, nullability and names as Spark does.
 - `SHOW TABLES` and `SHOW TABLE EXTENDED` name their first column `namespace`, as Spark does, instead
   of `database`.
 

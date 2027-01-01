@@ -13,6 +13,7 @@ use datafusion_expr_common::signature::Volatility;
 use lakeserve_common::spec;
 use lakeserve_sql_analyzer::data_type::from_ast_data_type;
 use lakeserve_sql_analyzer::parser as lakeserve_parser;
+use lakeserve_sql_analyzer::schema_text::parse_schema;
 
 use crate::functions_nested_utils::*;
 use crate::functions_utils::make_scalar_function;
@@ -162,23 +163,8 @@ fn spark_from_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
 /// Returns an error if the schema string is invalid, such as if it contains
 /// duplicate field names or uses an unsupported field type syntax.
 fn parse_fields(schema: &str, session_timezone: &str) -> Result<Fields> {
-    let schema = schema.trim();
-    let type_str = if schema
-        .get(..6)
-        .is_some_and(|p| p.eq_ignore_ascii_case("struct"))
-        && schema.get(6..).is_some_and(|p| p.starts_with('<'))
-        && schema.ends_with('>')
-    {
-        schema.to_string()
-    } else {
-        // Schema string is a list of fields. Wrap it into `STRUCT<...>`.
-        format!("STRUCT<{schema}>")
-    };
-
-    let ast = lakeserve_parser::parse_data_type(&type_str)
+    let spec_dt = parse_schema(schema)
         .map_err(|e| DataFusionError::Plan(format!("Failed to parse schema '{schema}': {e}")))?;
-    let spec_dt = from_ast_data_type(ast)
-        .map_err(|e| DataFusionError::Plan(format!("Failed to analyze schema '{schema}': {e}")))?;
     let spec::DataType::Struct { fields } = spec_dt else {
         return Err(DataFusionError::Plan(format!(
             "Expected STRUCT schema, got: {spec_dt:?}"

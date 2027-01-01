@@ -14,6 +14,7 @@ mod tests {
     use lakeserve_common::config::AppConfig;
     use lakeserve_common::gold_data::test_gold_set;
     use lakeserve_common::runtime::RuntimeManager;
+    use lakeserve_common::spec;
     use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
     use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
     use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
@@ -22,18 +23,16 @@ mod tests {
     use lakeserve_session::error::SessionResult;
     use lakeserve_session::runtime::ServerResources;
     use lakeserve_session::session_factory::SessionJobRunnerFactory;
+    use lakeserve_sql_analyzer::schema_text::parse_json_data_type;
     use lakeserve_telemetry::telemetry::init_telemetry;
     use serde::{Deserialize, Serialize};
 
     use super::hive_string::hive_rows;
     use crate::error::{SparkError, SparkResult};
-    use crate::proto::data_type_json::{JsonDataType, from_spark_json_data_type};
-    use crate::schema::{to_ddl_string, to_spark_schema};
+    use crate::schema::to_spark_schema;
     use crate::service::handle_config_set;
     use crate::session::SparkSession;
     use crate::session_manager::create_spark_session_manager;
-    use crate::spark::connect as sc;
-    use crate::spark::connect::data_type::Kind;
     use crate::spark::connect::relation::RelType;
     use crate::spark::connect::{KeyValue, Relation, Sql};
 
@@ -42,7 +41,7 @@ mod tests {
     pub(crate) struct FunctionExample {
         query: String,
         result: Vec<String>,
-        schema: JsonDataType,
+        schema: serde_json::Value,
     }
 
     /// The session time zone of Spark's examples.
@@ -127,48 +126,38 @@ mod tests {
             .then_some(message)
     }
 
-    /// `data_type` with the differences from Spark that the examples do not check. Every field
-    /// and element is nullable, since Lakeserve often marks as nullable what Spark knows is not
-    /// null. An interval without fields has the fields that Spark clients read it with: `YEAR TO
-    /// MONTH` or `DAY TO SECOND`.
-    fn comparable(data_type: &mut sc::DataType) {
-        match &mut data_type.kind {
-            Some(Kind::YearMonthInterval(interval)) => {
-                if interval.start_field.is_none() && interval.end_field.is_none() {
-                    interval.start_field = Some(0);
-                    interval.end_field = Some(1);
+    /// `data_type` with the differences from Spark that the examples do not check: every field and
+    /// element is nullable, since Lakeserve often marks as nullable what Spark knows is not null.
+    fn comparable(data_type: &spec::DataType) -> spec::DataType {
+        let part = |data_type: &spec::DataType| Box::new(comparable(data_type));
+        match data_type {
+            spec::DataType::List { data_type, .. } => spec::DataType::List {
+                data_type: part(data_type),
+                nullable: true,
+            },
+            spec::DataType::Map {
+                key_type,
+                value_type,
+                keys_sorted,
+                ..
+            } => spec::DataType::Map {
+                key_type: part(key_type),
+                value_type: part(value_type),
+                value_type_nullable: true,
+                keys_sorted: *keys_sorted,
+            },
+            spec::DataType::Struct { fields } => {
+                let fields = fields.iter().map(|field| spec::Field {
+                    name: field.name.clone(),
+                    data_type: comparable(&field.data_type),
+                    nullable: true,
+                    metadata: vec![],
+                });
+                spec::DataType::Struct {
+                    fields: fields.collect(),
                 }
             }
-            Some(Kind::DayTimeInterval(interval)) => {
-                if interval.start_field.is_none() && interval.end_field.is_none() {
-                    interval.start_field = Some(0);
-                    interval.end_field = Some(3);
-                }
-            }
-            Some(Kind::Array(array)) => {
-                array.contains_null = true;
-                if let Some(element) = array.element_type.as_deref_mut() {
-                    comparable(element);
-                }
-            }
-            Some(Kind::Map(map)) => {
-                map.value_contains_null = true;
-                for x in [map.key_type.as_deref_mut(), map.value_type.as_deref_mut()]
-                    .into_iter()
-                    .flatten()
-                {
-                    comparable(x);
-                }
-            }
-            Some(Kind::Struct(r#struct)) => {
-                for field in &mut r#struct.fields {
-                    field.nullable = true;
-                    if let Some(x) = field.data_type.as_mut() {
-                        comparable(x);
-                    }
-                }
-            }
-            _ => {}
+            other => other.clone(),
         }
     }
 
@@ -300,13 +289,13 @@ mod tests {
                         ));
                     }
                     let types = ClientUserDefinedTypes::default();
-                    let ddl = |mut data_type: sc::DataType| {
-                        comparable(&mut data_type);
-                        to_ddl_string(&data_type).map_err(|e| e.to_string())
-                    };
-                    let expected =
-                        ddl(from_spark_json_data_type(example.schema).map_err(|e| e.to_string())?)?;
-                    let actual = ddl(to_spark_schema(schema, &types).map_err(|e| e.to_string())?)?;
+                    let expected = parse_json_data_type(&example.schema.to_string())
+                        .map_err(|e| e.to_string())?;
+                    let actual = to_spark_schema(schema, &types)
+                        .and_then(spec::DataType::try_from)
+                        .map_err(|e| e.to_string())?;
+                    let (expected, actual) =
+                        (comparable(&expected).to_ddl(), comparable(&actual).to_ddl());
                     if expected != actual {
                         return Err(format!(
                             "different schema: expected {expected}, got {actual}"

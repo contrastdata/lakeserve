@@ -414,7 +414,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `current_time((1 + 1))` TIME(2), got `current_time((1 + 1))` TIME(6)"
+        "failure": "invalid argument: invalid TIME precision"
       }
     },
     {
