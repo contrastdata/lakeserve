@@ -22,6 +22,7 @@ async fn is_cached(tables: &Tables, table: &str) -> Result<bool> {
 fn a_session_knows_the_tables_that_it_cached() -> Result<()> {
     on_server_stack(|| async {
         let tables = Tables::new()?;
+        tables.set_text_indexes(false);
         tables.create("t", "a INT", "iceberg").await?;
         tables.sql("INSERT INTO t VALUES (1), (2)").await?;
         assert!(!is_cached(&tables, "t").await?);
