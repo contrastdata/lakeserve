@@ -1,78 +1,29 @@
 use std::fmt::Write;
-use std::sync::Arc;
 
-/// [Credit]: <https://github.com/datafusion-contrib/datafusion-variant/blob/51e0d4be62d7675e9b7b56ed1c0b0a10ae4a28d7/src/variant_to_json.rs>
-use arrow_schema::DataType;
-use datafusion::common::{exec_datafusion_err, exec_err};
+use arrow::array::timezone::Tz;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use datafusion::common::exec_datafusion_err;
 use datafusion::error::Result;
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
-};
-use datafusion::scalar::ScalarValue;
 use lakeserve_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use parquet_variant::Variant;
-use parquet_variant_compute::VariantArray;
 use parquet_variant_json::VariantToJson;
 
-use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::variant::utils::helper::{strip_trailing_zeros, try_field_as_variant_array};
+use crate::scalar::variant::utils::helper::strip_trailing_zeros;
 
-/// Converts a variant ColumnarValue to a Utf8View JSON string representation.
-/// This is the shared logic used by both `variant_to_json` and `to_json` (for variant inputs).
-pub fn variant_to_json_columnar(arg: &ColumnarValue) -> Result<ColumnarValue> {
-    match arg {
-        ColumnarValue::Scalar(scalar) => match scalar {
-            ScalarValue::Null => Ok(ColumnarValue::Scalar(ScalarValue::Utf8View(None))),
-            ScalarValue::Struct(variant_array) => {
-                let variant_array = VariantArray::try_new(variant_array.as_ref())?;
-                if variant_array.is_empty() {
-                    return exec_err!(
-                        "Cannot convert empty VariantArray to JSON: the array must contain at least one element"
-                    );
-                }
-                if variant_array.is_null(0) {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8View(None)))
-                } else {
-                    let v = variant_array.value(0);
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8View(Some(
-                        spark_variant_json(&v)?,
-                    ))))
-                }
-            }
-            _ => exec_err!("Unsupported data type: {}", scalar.data_type()),
-        },
-        ColumnarValue::Array(arr) => match arr.data_type() {
-            DataType::Struct(_) => {
-                let variant_array = VariantArray::try_new(arr.as_ref())?;
-                let mut builder =
-                    arrow::array::StringViewBuilder::with_capacity(variant_array.len());
-                let mut json = String::new();
-                for variant in variant_array.iter() {
-                    match variant {
-                        Some(variant) => {
-                            json.clear();
-                            write_spark_variant_json(&variant, &mut json)?;
-                            builder.append_value(&json);
-                        }
-                        None => builder.append_null(),
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish())))
-            }
-            unsupported => exec_err!("Invalid data type: {unsupported}"),
-        },
-    }
-}
-
-/// Formats a variant as JSON the way Spark does: floating-point numbers as Java prints them and
-/// decimals without the fraction's trailing zeros.
-pub(super) fn spark_variant_json(variant: &Variant) -> Result<String> {
+/// Formats a variant as JSON the way Spark does: floating-point numbers as Java prints them,
+/// decimals without the fraction's trailing zeros, and a TIMESTAMP in `timezone`.
+pub(super) fn spark_variant_json(variant: &Variant, timezone: &Tz) -> Result<String> {
     let mut json = String::new();
-    write_spark_variant_json(variant, &mut json)?;
+    write_spark_variant_json(variant, timezone, &mut json)?;
     Ok(json)
 }
 
-fn write_spark_variant_json(variant: &Variant, json: &mut String) -> Result<()> {
+/// Writes what [`spark_variant_json`] returns.
+pub(crate) fn write_spark_variant_json(
+    variant: &Variant,
+    timezone: &Tz,
+    json: &mut String,
+) -> Result<()> {
     match variant {
         Variant::Null => json.push_str("null"),
         Variant::BooleanTrue => json.push_str("true"),
@@ -114,7 +65,7 @@ fn write_spark_variant_json(variant: &Variant, json: &mut String) -> Result<()> 
                 }
                 write_json_string(key, json)?;
                 json.push(':');
-                write_spark_variant_json(&value, json)?;
+                write_spark_variant_json(&value, timezone, json)?;
             }
             json.push('}');
         }
@@ -124,13 +75,39 @@ fn write_spark_variant_json(variant: &Variant, json: &mut String) -> Result<()> 
                 if i > 0 {
                     json.push(',');
                 }
-                write_spark_variant_json(&value, json)?;
+                write_spark_variant_json(&value, timezone, json)?;
             }
             json.push(']');
+        }
+        Variant::TimestampMicros(time) | Variant::TimestampNanos(time) => {
+            write_timestamp(time, timezone, json);
+        }
+        Variant::TimestampNtzMicros(time) | Variant::TimestampNtzNanos(time) => {
+            json.push('"');
+            write_local_time(time, json);
+            json.push('"');
         }
         other => json.push_str(&other.to_json_string()?),
     }
     Ok(())
+}
+
+fn write_timestamp(time: &DateTime<Utc>, timezone: &Tz, json: &mut String) {
+    let time = time.with_timezone(timezone);
+    json.push('"');
+    write_local_time(&time.naive_local(), json);
+    let _ = write!(json, "{}\"", time.format("%:z"));
+}
+
+/// Writes a time with as many digits of its second as it needs, and at most those of a microsecond.
+fn write_local_time(time: &NaiveDateTime, json: &mut String) {
+    let _ = write!(json, "{}", time.format("%Y-%m-%d %H:%M:%S"));
+    let micros = time.and_utc().timestamp_subsec_micros();
+    if micros > 0 {
+        let digits = format!("{micros:06}");
+        json.push('.');
+        json.push_str(digits.trim_end_matches('0'));
+    }
 }
 
 fn write_integer(value: i64, json: &mut String) {
@@ -175,79 +152,16 @@ fn write_decimal(integer: i128, scale: u8, json: &mut String) {
     }
 }
 
-/// Returns a JSON string from a VariantArray
-///
-/// ## Arguments
-/// - expr: a DataType::Struct expression that represents a VariantArray
-/// - options: an optional MAP (not implemented; rejected at runtime)
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct SparkVariantToJsonUdf {
-    signature: Signature,
-}
-
-impl SparkVariantToJsonUdf {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::user_defined(Volatility::Immutable),
-        }
-    }
-}
-
-impl Default for SparkVariantToJsonUdf {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ScalarUDFImpl for SparkVariantToJsonUdf {
-    fn name(&self) -> &str {
-        "variant_to_json"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8View)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        // Spark: "If expr is a VARIANT, the options are ignored."
-        // https://docs.databricks.com/en/sql/language-manual/functions/to_json.html
-
-        let field = args
-            .arg_fields
-            .first()
-            .ok_or_else(|| exec_datafusion_err!("missing argument field metadata"))?;
-
-        try_field_as_variant_array(field.as_ref())?;
-
-        variant_to_json_columnar(&args.args[0])
-    }
-
-    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if arg_types.is_empty() || arg_types.len() > 2 {
-            return Err(invalid_arg_count_exec_err(
-                "variant_to_json",
-                (1, 2),
-                arg_types.len(),
-            ));
-        }
-
-        // Accept the variant type as-is (it's a Struct with extension type)
-        // If there's a second argument (options MAP), accept it as-is too
-        Ok(arg_types.to_vec())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use arrow_schema::{Field, Fields};
-    use parquet_variant_compute::{VariantArrayBuilder, VariantType};
+    use parquet_variant_compute::{VariantArray, VariantArrayBuilder};
     use serde_json::Value;
 
     use super::*;
+    fn utc() -> Result<Tz> {
+        Ok("UTC".parse::<Tz>()?)
+    }
+
     fn build_variant_array_from_json(value: &Value) -> Result<VariantArray> {
         use parquet_variant_json::JsonToVariant;
 
@@ -265,147 +179,39 @@ mod tests {
         });
         let variants = build_variant_array_from_json(&expected)?;
         assert_eq!(
-            spark_variant_json(&variants.value(0))?,
+            spark_variant_json(&variants.value(0), &utc()?)?,
             expected.to_string()
         );
         Ok(())
     }
 
     #[test]
-    fn test_scalar_primitive() -> Result<()> {
-        let expected_json = serde_json::json!("norm");
-        let input = build_variant_array_from_json(&expected_json)?;
-
-        let variant_input = ScalarValue::Struct(Arc::new(input.into()));
-
-        let udf = SparkVariantToJsonUdf::default();
-        let return_field = Arc::new(Field::new("result", DataType::Utf8View, true));
-        let arg_field = Arc::new(
-            Field::new("input", DataType::Struct(Fields::empty()), true)
-                .with_extension_type(VariantType),
-        );
-
-        let args = ScalarFunctionArgs {
-            args: vec![ColumnarValue::Scalar(variant_input)],
-            return_field,
-            arg_fields: vec![arg_field],
-            number_rows: Default::default(),
-            config_options: Default::default(),
+    fn times_are_in_the_time_zone() -> Result<()> {
+        let parse = |text: &str| {
+            text.parse::<DateTime<Utc>>()
+                .map_err(|e| exec_datafusion_err!("{text}: {e}"))
         };
-
-        let result = udf.invoke_with_args(args)?;
-
-        let ColumnarValue::Scalar(ScalarValue::Utf8View(Some(j))) = result else {
-            return exec_err!("expected valid json string");
-        };
-
-        assert_eq!(j.as_str(), r#""norm""#);
-        Ok(())
-    }
-
-    #[test]
-    fn test_variant_to_json_udf_scalar_complex() -> Result<()> {
-        let expected_json = serde_json::json!({
-            "name": "norm",
-            "age": 50,
-            "list": [false, true, ()]
-        });
-
-        let input = build_variant_array_from_json(&expected_json)?;
-
-        let variant_input = ScalarValue::Struct(Arc::new(input.into()));
-
-        let udf = SparkVariantToJsonUdf::default();
-
-        let return_field = Arc::new(Field::new("result", DataType::Utf8View, true));
-        let arg_field = Arc::new(
-            Field::new("input", DataType::Struct(Fields::empty()), true)
-                .with_extension_type(VariantType),
-        );
-
-        let args = ScalarFunctionArgs {
-            args: vec![ColumnarValue::Scalar(variant_input)],
-            return_field,
-            arg_fields: vec![arg_field],
-            number_rows: Default::default(),
-            config_options: Default::default(),
-        };
-
-        let result = udf.invoke_with_args(args)?;
-
-        let ColumnarValue::Scalar(ScalarValue::Utf8View(Some(j))) = result else {
-            return exec_err!("expected valid json string");
-        };
-
-        let json: Value = serde_json::from_str(j.as_str())
-            .map_err(|e| exec_datafusion_err!("failed to parse json: {}", e))?;
-        assert_eq!(json, expected_json);
-        Ok(())
-    }
-
-    #[test]
-    fn test_scalar_null_returns_null() -> Result<()> {
-        let udf = SparkVariantToJsonUdf::default();
-        let return_field = Arc::new(Field::new("result", DataType::Utf8View, true));
-        let arg_field = Arc::new(
-            Field::new("input", DataType::Struct(Fields::empty()), true)
-                .with_extension_type(VariantType),
-        );
-
-        let args = ScalarFunctionArgs {
-            args: vec![ColumnarValue::Scalar(ScalarValue::Null)],
-            return_field,
-            arg_fields: vec![arg_field],
-            number_rows: Default::default(),
-            config_options: Default::default(),
-        };
-
-        let result = udf.invoke_with_args(args)?;
-        let ColumnarValue::Scalar(ScalarValue::Utf8View(None)) = result else {
-            return exec_err!("expected NULL Utf8View");
-        };
-        Ok(())
-    }
-
-    #[test]
-    fn test_columnar_with_nulls() -> Result<()> {
-        use arrow::array::{Array, ArrayRef, StringViewArray, StructArray};
-        use parquet_variant_json::JsonToVariant;
-
-        let mut builder = VariantArrayBuilder::new(3);
-        builder.append_json(r#"{"a":1}"#)?;
-        builder.append_null();
-        builder.append_json(r#""hello""#)?;
-        let arr: StructArray = builder.build().into();
-
-        let udf = SparkVariantToJsonUdf::default();
-        let return_field = Arc::new(Field::new("result", DataType::Utf8View, true));
-        let arg_field = Arc::new(
-            Field::new("input", DataType::Struct(Fields::empty()), true)
-                .with_extension_type(VariantType),
-        );
-
-        let args = ScalarFunctionArgs {
-            args: vec![ColumnarValue::Array(Arc::new(arr) as ArrayRef)],
-            return_field,
-            arg_fields: vec![arg_field],
-            number_rows: Default::default(),
-            config_options: Default::default(),
-        };
-
-        let result = udf.invoke_with_args(args)?;
-        let ColumnarValue::Array(arr) = result else {
-            return exec_err!("expected Array");
-        };
-        let str_arr = arr
-            .as_any()
-            .downcast_ref::<StringViewArray>()
-            .ok_or_else(|| exec_datafusion_err!("expected StringViewArray"))?;
-
-        assert_eq!(str_arr.len(), 3);
-        assert_eq!(str_arr.value(0), r#"{"a":1}"#);
-        assert!(str_arr.is_null(1));
-        assert_eq!(str_arr.value(2), r#""hello""#);
+        for (time, zone, expected) in [
+            ("2024-01-01T00:00:00Z", "UTC", "2024-01-01 00:00:00+00:00"),
+            (
+                "2024-01-01T00:00:00.12Z",
+                "America/New_York",
+                "2023-12-31 19:00:00.12-05:00",
+            ),
+            (
+                "2024-07-01T00:00:00.000001Z",
+                "+05:30",
+                "2024-07-01 05:30:00.000001+05:30",
+            ),
+        ] {
+            let time = parse(time)?;
+            let zone = zone.parse::<Tz>()?;
+            let json = spark_variant_json(&Variant::TimestampMicros(time), &zone)?;
+            assert_eq!(json, format!("\"{expected}\""));
+        }
+        let local = Variant::TimestampNtzMicros(parse("2024-01-01T01:02:03.5Z")?.naive_utc());
+        let json = spark_variant_json(&local, &"+05:30".parse::<Tz>()?)?;
+        assert_eq!(json, "\"2024-01-01 01:02:03.5\"");
         Ok(())
     }
 
@@ -417,7 +223,7 @@ mod tests {
             (Variant::from(f64::NAN), "\"NaN\""),
             (Variant::from(f32::INFINITY), "\"Infinity\""),
         ] {
-            assert_eq!(spark_variant_json(&value)?, expected);
+            assert_eq!(spark_variant_json(&value, &utc()?)?, expected);
         }
         Ok(())
     }
@@ -439,7 +245,7 @@ mod tests {
         let (metadata, value) = builder.finish();
         let variant = Variant::try_new(&metadata, &value)?;
         assert_eq!(
-            spark_variant_json(&variant)?,
+            spark_variant_json(&variant, &utc()?)?,
             "[1.5,1.0E10,12345678901234567890,-0.0,0,-0.00012,2.5]"
         );
         Ok(())

@@ -199,3 +199,42 @@ fn paths_after_a_colon() -> Result<()> {
         Ok(())
     })
 }
+
+/// The time zone is that of an option, or else the session's, in all texts of a variant.
+#[tokio::test]
+async fn timestamps_in_the_text_of_a_variant_are_in_the_time_zone() -> Result<()> {
+    let tables = Tables::new()?;
+    let config = PlanConfig {
+        session_timezone: "America/New_York".into(),
+        ..Default::default()
+    };
+    for (value, text) in [
+        (
+            "to_json(CAST(TIMESTAMP'2024-01-01 00:00:00.12' AS VARIANT))",
+            r#""2024-01-01 00:00:00.12-05:00""#,
+        ),
+        (
+            "to_json(CAST(TIMESTAMP_NTZ'2024-07-01 00:00:00.000001' AS VARIANT))",
+            r#""2024-07-01 00:00:00.000001""#,
+        ),
+        (
+            "to_json(named_struct('v', CAST(TIMESTAMP'2024-07-01 00:00:00' AS VARIANT)), \
+             map('timeZone', 'Asia/Tokyo'))",
+            r#"{"v":"2024-07-01 13:00:00+09:00"}"#,
+        ),
+        (
+            "CAST(to_variant_object(named_struct('a', TIMESTAMP'2024-07-01 00:00:00.5')) AS STRING)",
+            r#"{"a":"2024-07-01 00:00:00.5-04:00"}"#,
+        ),
+        (
+            "CAST(CAST(TIMESTAMP'2024-07-01 00:00:00.5' AS VARIANT) AS STRING)",
+            "2024-07-01 00:00:00.5",
+        ),
+    ] {
+        let batches = tables
+            .sql_with_config(&format!("SELECT {value}"), config.clone())
+            .await?;
+        assert_eq!(rows_of(&batches)?, [text], "{value}");
+    }
+    Ok(())
+}

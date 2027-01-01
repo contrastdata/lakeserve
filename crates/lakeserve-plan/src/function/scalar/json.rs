@@ -2,11 +2,11 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::{ScalarUDF, cast, expr};
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_function::scalar::json::{
-    SparkFromJson, SparkGetJsonObject, SparkSchemaOfJson, json_length_udf, json_object_keys_udf,
-    to_json_udf,
+    SparkFromJson, SparkGetJsonObject, SparkSchemaOfJson, SparkToJson, json_length_udf,
+    json_object_keys_udf,
 };
 
-use crate::error::{PlanError, PlanResult};
+use crate::error::PlanResult;
 use crate::function::common::{
     ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput, require_constant,
 };
@@ -25,20 +25,15 @@ fn json_object_keys(json_data: expr::Expr) -> expr::Expr {
     json_object_keys_udf().call(vec![json_data])
 }
 
-fn to_json(args: Vec<expr::Expr>) -> PlanResult<expr::Expr> {
-    // to_json accepts 1 or 2 arguments:
-    // - to_json(expr) - convert expr to JSON string
-    // - to_json(expr, options) - convert expr to JSON string with options
-    // Note: the SparkToJson UDF detects Variant inputs and delegates to variant_to_json,
-    // which ignores any options provided.
-    // See: https://docs.databricks.com/en/sql/language-manual/functions/to_json.html
-    require_constant("to_json", "options", args.get(1))?;
-    match args.len() {
-        1 | 2 => Ok(to_json_udf().call(args)),
-        n => Err(PlanError::invalid(format!(
-            "to_json expects 1 or 2 arguments, got {n}"
-        ))),
-    }
+/// Takes a VARIANT too, for which Spark has no other function that writes JSON.
+pub(super) fn to_json(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    require_constant("to_json", "options", arguments.get(1))?;
+    let timezone = function_context.plan_config.session_timezone.clone();
+    Ok(ScalarUDF::from(SparkToJson::new(timezone)).call(arguments))
 }
 
 fn from_json(
@@ -69,6 +64,6 @@ pub(super) fn list_built_in_json_functions() -> Vec<(&'static str, ScalarFunctio
         ("json_array_length", F::unary(json_array_length)),
         ("json_object_keys", F::unary(json_object_keys)),
         ("schema_of_json", F::udf(SparkSchemaOfJson::new())),
-        ("to_json", F::var_arg(to_json)),
+        ("to_json", F::custom(to_json)),
     ]
 }

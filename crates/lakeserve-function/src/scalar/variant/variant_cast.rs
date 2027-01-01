@@ -5,6 +5,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
     Float64Array, Int64Array, ListArray, MapArray, StringArray, StringBuilder, StructArray,
@@ -191,9 +192,10 @@ impl VariantCast {
             if !to_type.is_string() {
                 return Ok(None);
             }
+            let timezone = self.timezone.parse::<Tz>()?;
             let texts = values.iter().map(|value| match value {
                 Variant::Uuid(uuid) => Ok(uuid.to_string()),
-                value => spark_variant_json(value),
+                value => spark_variant_json(value, &timezone),
             });
             let texts: ArrayRef = Arc::new(StringArray::from(texts.collect::<Result<Vec<_>>>()?));
             return Ok(Some(cast(&texts, to_type)?));
@@ -232,7 +234,7 @@ impl VariantCast {
             None | Some(Variant::Null) => Ok(()),
             Some(_) if !self.strict => Ok(()),
             Some(value) => {
-                let json = spark_variant_json(value)?;
+                let json = spark_variant_json(value, &self.timezone.parse::<Tz>()?)?;
                 exec_err!(
                     "[INVALID_VARIANT_CAST] The variant value `{json}` cannot be cast into \"{}\". \
                      Please use `try_variant_get` instead.",
