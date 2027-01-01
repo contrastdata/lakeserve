@@ -50,7 +50,6 @@ use lakeserve_source::datasource::{
 use lakeserve_source::lakeprocedure::LakeProcedureProvider;
 use lakeserve_source::lakerelation::{
     LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
-    LakeRelationTimeTravel,
 };
 use lakeserve_source::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
@@ -244,17 +243,11 @@ impl LakeRelationProvider for IcebergLakeSource {
         let Some(relation_type) = IcebergMetadataRelationType::parse(name) else {
             return LakeRelationResolution::Unrecognized;
         };
-        if relation_type.is_supported() {
-            LakeRelationResolution::Supported(LakeRelation::new(
-                relation_type.name(),
-                LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
-            ))
-        } else {
-            LakeRelationResolution::Unsupported {
-                reason: relation_type.unsupported_reason(),
-            }
-        }
+        LakeRelationResolution::Supported(LakeRelation::new(
+            relation_type.name(),
+            LakeRelationAccess::MetadataRead,
+            relation_type.time_travel(),
+        ))
     }
 
     async fn create_relation(
@@ -270,9 +263,6 @@ impl LakeRelationProvider for IcebergLakeSource {
                     relation.name()
                 ))
             })?;
-        if !relation_type.is_supported() {
-            return not_impl_err!("{}", relation_type.unsupported_reason());
-        }
         crate::scoped::reject_storage_option_layers(&info.options, "Iceberg metadata tables")?;
         let read = resolve_iceberg_read(
             ctx,
@@ -282,8 +272,14 @@ impl LakeRelationProvider for IcebergLakeSource {
         )
         .await?;
         Ok(datafusion::datasource::provider_as_source(
-            metadata_relation_provider(ctx, read.table_url, read.metadata_location, relation_type)
-                .await?,
+            metadata_relation_provider(
+                ctx,
+                read.table_url,
+                read.metadata_location,
+                relation_type,
+                &read.options,
+            )
+            .await?,
         ))
     }
 }
@@ -2287,6 +2283,7 @@ mod tests {
         LakehouseAuthority, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
         TableLifecycle, VendedStorageCredentials,
     };
+    use lakeserve_source::lakerelation::LakeRelationTimeTravel;
 
     use super::*;
 
@@ -2334,11 +2331,19 @@ mod tests {
         let relation_provider = IcebergLakeSource;
 
         assert_eq!(
+            relation_provider.resolve_relation("all_files"),
+            LakeRelationResolution::Supported(LakeRelation::new(
+                "all_files",
+                LakeRelationAccess::MetadataRead,
+                LakeRelationTimeTravel::Unsupported,
+            ))
+        );
+        assert_eq!(
             relation_provider.resolve_relation("SNAPSHOTS"),
             LakeRelationResolution::Supported(LakeRelation::new(
                 "snapshots",
                 LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(
@@ -2346,7 +2351,7 @@ mod tests {
             LakeRelationResolution::Supported(LakeRelation::new(
                 "manifests",
                 LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(
@@ -2354,7 +2359,7 @@ mod tests {
             LakeRelationResolution::Supported(LakeRelation::new(
                 "files",
                 LakeRelationAccess::MetadataRead,
-                LakeRelationTimeTravel::Unsupported,
+                LakeRelationTimeTravel::Supported,
             ))
         );
         assert_eq!(

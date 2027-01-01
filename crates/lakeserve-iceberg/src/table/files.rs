@@ -12,14 +12,43 @@ use crate::datasource::scan::snapshot_files::SnapshotFiles;
 use crate::io::{StoreContext, load_manifest, load_manifest_list_with_version};
 use crate::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestEntry, ManifestFile,
-    ManifestStatus, TableMetadata,
+    ManifestList, ManifestStatus, Snapshot, TableMetadata,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum SnapshotScope {
     Current,
+    /// The snapshot of this id, for a read of an earlier state.
+    Id(i64),
     All,
 }
+
+impl SnapshotScope {
+    /// The snapshot `snapshot_id` if a read names one, or else the current one.
+    pub(crate) fn of(snapshot_id: Option<i64>) -> Self {
+        snapshot_id.map_or(Self::Current, Self::Id)
+    }
+
+    fn snapshots(self, metadata: &TableMetadata) -> Result<Vec<&Snapshot>> {
+        Ok(match self {
+            Self::Current => metadata.current_snapshot().into_iter().collect(),
+            Self::Id(id) => {
+                let Some(snapshot) = metadata
+                    .snapshots
+                    .iter()
+                    .find(|snapshot| snapshot.snapshot_id() == id)
+                else {
+                    return exec_err!("Cannot find snapshot with ID {id}");
+                };
+                vec![snapshot]
+            }
+            Self::All => metadata.snapshots.iter().collect(),
+        })
+    }
+}
+
+/// The manifest lists that are read at once.
+const MANIFEST_LIST_CONCURRENCY: usize = 16;
 
 /// Selection before manifest I/O. All snapshots scan each immutable manifest only once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +72,25 @@ impl EntrySelection {
         }
     }
 
+    /// Every entry: those of deleted files too.
+    pub(crate) fn all() -> Self {
+        Self {
+            statuses: vec![
+                ManifestStatus::Added,
+                ManifestStatus::Existing,
+                ManifestStatus::Deleted,
+            ],
+            content: None,
+        }
+    }
+
+    pub(crate) fn of_content(self, content: DataContentType) -> Self {
+        Self {
+            content: Some(content),
+            ..self
+        }
+    }
+
     /// Whether this selects every live file of a data manifest: the files that scans cache.
     pub(crate) fn selects_live_data(&self) -> bool {
         self.statuses.len() == 2
@@ -61,40 +109,62 @@ impl EntrySelection {
     }
 }
 
-/// Manifest-list descriptors from one immutable table version. With `cache`, the current
-/// snapshot's list is the one that data planning of the table at the given URL shares.
+/// The manifest lists of the snapshots in `scope`, from one immutable table version, each with its
+/// snapshot's id. With `cache`, the list of a single snapshot is the one that data planning of the
+/// table at the given URL shares.
+pub(crate) async fn scan_manifest_lists(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    scope: SnapshotScope,
+    cache: Option<(&IcebergMetadataCache, &Url)>,
+) -> Result<Vec<(i64, Arc<ManifestList>)>> {
+    let version = metadata.format_version;
+    // The reads are made before the stream of them, which a stream's closure over borrowed
+    // snapshots would keep from being `Send`.
+    let reads = scope
+        .snapshots(metadata)?
+        .into_iter()
+        .map(|snapshot| async move {
+            let path = snapshot.manifest_list();
+            if path.is_empty() {
+                return not_impl_err!("Iceberg metadata scans require a snapshot manifest list");
+            }
+            let list = match (scope, cache) {
+                (SnapshotScope::Current | SnapshotScope::Id(_), Some((cache, table_url))) => {
+                    Arc::clone(
+                        SnapshotFiles::load(cache, table_url, store, path, version)
+                            .await?
+                            .manifest_list(),
+                    )
+                }
+                _ => Arc::new(load_manifest_list_with_version(store, path, version).await?),
+            };
+            Ok((snapshot.snapshot_id(), list))
+        })
+        .collect::<Vec<_>>();
+    stream::iter(reads)
+        .buffered(MANIFEST_LIST_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
+/// The manifests in `scope`, each once, from the lists that [`scan_manifest_lists`] reads.
 pub(crate) async fn scan_manifests(
     store: &StoreContext,
     metadata: &TableMetadata,
     scope: &ManifestScope,
     cache: Option<(&IcebergMetadataCache, &Url)>,
 ) -> Result<Vec<ManifestFile>> {
-    let snapshots = match scope.snapshots {
-        SnapshotScope::Current => metadata.current_snapshot().into_iter().collect::<Vec<_>>(),
-        SnapshotScope::All => metadata.snapshots.iter().collect(),
-    };
+    let lists = scan_manifest_lists(store, metadata, scope.snapshots, cache).await?;
     let mut paths = HashSet::new();
     let mut manifests = vec![];
-    for snapshot in snapshots {
-        let path = snapshot.manifest_list();
-        if path.is_empty() {
-            return not_impl_err!("Iceberg metadata scans require a snapshot manifest list");
-        }
-        let version = metadata.format_version;
-        let list = match (scope.snapshots, cache) {
-            (SnapshotScope::Current, Some((cache, table_url))) => Arc::clone(
-                SnapshotFiles::load(cache, table_url, store, path, version)
-                    .await?
-                    .manifest_list(),
-            ),
-            _ => Arc::new(load_manifest_list_with_version(store, path, version).await?),
-        };
+    for (_, list) in &lists {
         for manifest in list.entries() {
             if scope
                 .content
                 .as_ref()
                 .is_none_or(|content| &manifest.content == content)
-                && paths.insert(manifest.manifest_path.clone())
+                && paths.insert(manifest.manifest_path.as_str())
             {
                 manifests.push(manifest.clone());
             }

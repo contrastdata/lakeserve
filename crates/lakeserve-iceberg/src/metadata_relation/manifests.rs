@@ -6,9 +6,9 @@ use datafusion::arrow::array::builder::{
     ArrayBuilder, BooleanBuilder, ListBuilder, StringBuilder, StructBuilder,
 };
 use datafusion::arrow::array::{
-    ArrayRef, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
+    ArrayRef, BinaryArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
 
 use crate::cache::IcebergMetadataCache;
@@ -17,9 +17,9 @@ use crate::spec::{
     FieldSummary, ManifestContentType, ManifestFile, PartitionSpec, StructType, TableMetadata, Type,
 };
 use crate::table::Table;
-use crate::table::files::{ManifestScope, SnapshotScope, scan_manifests};
+use crate::table::files::{SnapshotScope, scan_manifest_lists};
 
-pub(super) fn schema() -> Arc<ArrowSchema> {
+pub(super) fn schema() -> SchemaRef {
     Arc::new(ArrowSchema::new(vec![
         Field::new("content", DataType::Int32, false),
         Field::new("path", DataType::Utf8, false),
@@ -44,34 +44,67 @@ pub(super) fn schema() -> Arc<ArrowSchema> {
     ]))
 }
 
+/// The schema of `all_manifests`, which lists a manifest once for each snapshot that refers to it.
+pub(super) fn all_schema() -> SchemaRef {
+    let fields = schema()
+        .fields()
+        .iter()
+        .cloned()
+        .chain([
+            Arc::new(Field::new("reference_snapshot_id", DataType::Int64, false)),
+            Arc::new(Field::new("key_metadata", DataType::Binary, true)),
+        ])
+        .collect::<Fields>();
+    Arc::new(ArrowSchema::new(fields))
+}
+
+/// The manifests of the snapshots in `scope`: the columns `projection` of [`all_schema`], which
+/// starts with those of [`schema`].
 pub(super) async fn batch(
     table: &Table,
     cache: &IcebergMetadataCache,
+    scope: SnapshotScope,
     projection: &[usize],
 ) -> Result<RecordBatch> {
     let metadata = table.metadata();
-    let manifests = scan_manifests(
+    let lists = scan_manifest_lists(
         table.store_context(),
         metadata,
-        &ManifestScope {
-            snapshots: SnapshotScope::Current,
-            content: None,
-        },
+        scope,
         Some((cache, table.table_url())),
     )
     .await?;
-    batch_from_manifest_files(
+    let manifests = lists
+        .iter()
+        .flat_map(|(snapshot_id, list)| {
+            list.entries().iter().map(|manifest| ListedManifest {
+                snapshot_id: *snapshot_id,
+                manifest,
+            })
+        })
+        .collect::<Vec<_>>();
+    batch_from_manifests(
         metadata,
         &manifests,
-        Arc::new(schema().project(projection)?),
+        Arc::new(all_schema().project(projection)?),
     )
 }
 
-pub(super) fn batch_from_manifest_files(
+/// A manifest in the list of a snapshot.
+pub(super) struct ListedManifest<'a> {
+    pub(super) snapshot_id: i64,
+    pub(super) manifest: &'a ManifestFile,
+}
+
+pub(super) fn batch_from_manifests(
     metadata: &TableMetadata,
-    manifests: &[ManifestFile],
-    schema: Arc<ArrowSchema>,
+    listed: &[ListedManifest<'_>],
+    schema: SchemaRef,
 ) -> Result<RecordBatch> {
+    let manifests = &listed
+        .iter()
+        .map(|listed| listed.manifest)
+        .collect::<Vec<_>>();
     let counts = |kind, get_count: fn(&ManifestFile) -> Option<i32>| -> ArrayRef {
         Arc::new(Int32Array::from_iter_values(manifests.iter().map(
             |manifest| {
@@ -125,6 +158,14 @@ pub(super) fn batch_from_manifest_files(
                 manifest.deleted_files_count
             }),
             "partition_summaries" => partition_summaries(metadata, manifests)?,
+            "reference_snapshot_id" => Arc::new(Int64Array::from_iter_values(
+                listed.iter().map(|listed| listed.snapshot_id),
+            )),
+            "key_metadata" => Arc::new(BinaryArray::from_iter(
+                manifests
+                    .iter()
+                    .map(|manifest| manifest.key_metadata.as_deref()),
+            )),
             name => {
                 return Err(DataFusionError::Internal(format!(
                     "unknown Iceberg manifest column {name}"
@@ -141,7 +182,7 @@ pub(super) fn batch_from_manifest_files(
     .map_err(Into::into)
 }
 
-fn partition_summaries(metadata: &TableMetadata, manifests: &[ManifestFile]) -> Result<ArrayRef> {
+fn partition_summaries(metadata: &TableMetadata, manifests: &[&ManifestFile]) -> Result<ArrayRef> {
     let summary_fields = partition_summary_fields();
     let mut summaries = ListBuilder::new(StructBuilder::from_fields(
         summary_fields.clone(),

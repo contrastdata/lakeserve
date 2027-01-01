@@ -4,12 +4,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StructArray, make_array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, Int64Array, RecordBatch, StringArray, StructArray, make_array,
+};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion_common::{DataFusionError, Result};
-use futures::stream::TryStreamExt;
+use datafusion_common::{DataFusionError, Result, internal_err};
+use futures::stream::{Stream, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
@@ -97,59 +99,79 @@ async fn for_each_position_delete(
     file_size: u64,
     mut delete: impl FnMut(&str, u64),
 ) -> Result<()> {
-    let (store, path) = store_ctx.resolve(file_path)?;
-    let reader = ObjectStoreParquetReader::new(Arc::clone(store), path, file_size);
-    let mut batches = ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .map_err(external_error)?
-        .build()
-        .map_err(external_error)?;
-    while let Some(batch) = batches.try_next().await.map_err(external_error)? {
-        let file_paths = batch
-            .column_by_name(POS_DELETE_FILE_PATH_COL)
-            .ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "position-delete file {} missing '{}' column",
-                    file_path, POS_DELETE_FILE_PATH_COL
-                ))
-            })?
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::StringArray>()
-            .ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "position-delete file {} '{}' column is not Utf8",
-                    file_path, POS_DELETE_FILE_PATH_COL
-                ))
-            })?
-            .clone();
-        let positions = batch
-            .column_by_name(POS_DELETE_POS_COL)
-            .ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "position-delete file {} missing '{}' column",
-                    file_path, POS_DELETE_POS_COL
-                ))
-            })?
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::Int64Array>()
-            .ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "position-delete file {} '{}' column is not Int64",
-                    file_path, POS_DELETE_POS_COL
-                ))
-            })?
-            .clone();
-        for row_index in 0..file_paths.len() {
-            if file_paths.is_null(row_index) || positions.is_null(row_index) {
-                continue;
-            }
-            let position = positions.value(row_index);
-            if position >= 0 {
-                delete(file_paths.value(row_index), position as u64);
+    let batches = position_delete_batches(store_ctx, file_path, file_size, None).await?;
+    let mut batches = std::pin::pin!(batches);
+    while let Some(deletes) = batches.try_next().await? {
+        let PositionDeletes {
+            file_paths,
+            positions,
+        } = deletes;
+        for (path, position) in file_paths.iter().zip(&positions) {
+            if let (Some(path), Some(position)) = (path, position)
+                && position >= 0
+            {
+                delete(path, position as u64);
             }
         }
     }
     Ok(())
+}
+
+/// Rows of a position-delete file.
+pub(crate) struct PositionDeletes {
+    pub(crate) file_paths: StringArray,
+    pub(crate) positions: Int64Array,
+}
+
+/// The rows of the Parquet position-delete file at `file_path`, at most `batch_size` at a time if
+/// it is given.
+pub(crate) async fn position_delete_batches(
+    store_ctx: &StoreContext,
+    file_path: &str,
+    file_size: u64,
+    batch_size: Option<usize>,
+) -> Result<impl Stream<Item = Result<PositionDeletes>> + Send + 'static> {
+    let (store, path) = store_ctx.resolve(file_path)?;
+    let reader = ObjectStoreParquetReader::new(Arc::clone(store), path, file_size);
+    let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
+        .await
+        .map_err(external_error)?;
+    if let Some(batch_size) = batch_size {
+        builder = builder.with_batch_size(batch_size);
+    }
+    let file_path = file_path.to_string();
+    Ok(builder
+        .build()
+        .map_err(external_error)?
+        .map_err(external_error)
+        .and_then(move |batch| {
+            let deletes = position_deletes_of(&batch, &file_path);
+            async move { deletes }
+        }))
+}
+
+fn position_deletes_of(batch: &RecordBatch, file_path: &str) -> Result<PositionDeletes> {
+    Ok(PositionDeletes {
+        file_paths: position_delete_column(batch, file_path, POS_DELETE_FILE_PATH_COL, "Utf8")?,
+        positions: position_delete_column(batch, file_path, POS_DELETE_POS_COL, "Int64")?,
+    })
+}
+
+fn position_delete_column<A: Array + Clone + 'static>(
+    batch: &RecordBatch,
+    file_path: &str,
+    name: &str,
+    data_type: &str,
+) -> Result<A> {
+    let Some(column) = batch.column_by_name(name) else {
+        return internal_err!("position-delete file {file_path} missing '{name}' column");
+    };
+    let Some(column) = column.as_any().downcast_ref::<A>() else {
+        return internal_err!(
+            "position-delete file {file_path} '{name}' column is not {data_type}"
+        );
+    };
+    Ok(column.clone())
 }
 
 pub(crate) struct EqualityKeyField {

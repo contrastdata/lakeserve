@@ -1,13 +1,16 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
-use datafusion::common::Result;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::{Result, internal_err};
+use lakeserve_source::lakerelation::LakeRelationTimeTravel;
 
-use super::{history, manifests, metadata_log_entries, refs, snapshots, statistics};
+use super::{
+    entries, files, history, manifests, metadata_log_entries, partitions, position_deletes, refs,
+    snapshots, statistics,
+};
 use crate::cache::IcebergMetadataCache;
+use crate::spec::{DataContentType, ManifestContentType, TableMetadata};
 use crate::table::Table;
+use crate::table::files::{EntrySelection, ManifestScope, SnapshotScope};
 
 /// Metadata relations owned by an Iceberg table rather than by its catalog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -102,48 +105,102 @@ impl IcebergMetadataRelationType {
         }
     }
 
-    pub(crate) fn is_supported(self) -> bool {
-        matches!(
-            self,
-            Self::Files
-                | Self::History
-                | Self::MetadataLogEntries
-                | Self::Snapshots
-                | Self::Refs
-                | Self::Manifests
-                | Self::Statistics
-        )
+    /// What the relation reads if its rows are those of manifest entries: `None` if it is made
+    /// from the table's metadata, its manifest lists or a summary of its manifests.
+    pub(super) fn entries(
+        self,
+        snapshot_id: Option<i64>,
+    ) -> Option<(ManifestScope, EntrySelection)> {
+        use ManifestContentType::{Data, Deletes};
+
+        let one = SnapshotScope::of(snapshot_id);
+        let all = SnapshotScope::All;
+        let live = EntrySelection::live;
+        let (snapshots, content, selection) = match self {
+            Self::Entries => (one, None, EntrySelection::all()),
+            Self::Files => (one, None, live()),
+            Self::DataFiles => (one, Some(Data), live()),
+            Self::DeleteFiles => (one, Some(Deletes), live()),
+            Self::PositionDeletes => (
+                one,
+                Some(Deletes),
+                live().of_content(DataContentType::PositionDeletes),
+            ),
+            Self::AllEntries => (all, None, EntrySelection::all()),
+            Self::AllFiles => (all, None, live()),
+            Self::AllDataFiles => (all, Some(Data), live()),
+            Self::AllDeleteFiles => (all, Some(Deletes), live()),
+            Self::History
+            | Self::MetadataLogEntries
+            | Self::Snapshots
+            | Self::Refs
+            | Self::Manifests
+            | Self::Partitions
+            | Self::AllManifests
+            | Self::Statistics => return None,
+        };
+        Some((ManifestScope { snapshots, content }, selection))
     }
 
-    pub(crate) fn unsupported_reason(self) -> String {
-        format!(
-            "Iceberg metadata table '{}' is recognized but not implemented",
-            self.name()
-        )
+    /// Whether the relation's rows are those of manifest entries.
+    pub(crate) fn lists_entries(self) -> bool {
+        self.entries(None).is_some()
     }
 
-    pub(super) fn schema(self) -> Arc<ArrowSchema> {
+    /// Whether the relation can be read as of an earlier snapshot. As in Iceberg, those that list
+    /// what the table's metadata holds accept one and are the same as of any.
+    pub(crate) fn time_travel(self) -> LakeRelationTimeTravel {
         match self {
+            Self::AllDataFiles
+            | Self::AllDeleteFiles
+            | Self::AllFiles
+            | Self::AllManifests
+            | Self::AllEntries
+            | Self::Statistics => LakeRelationTimeTravel::Unsupported,
+            Self::Entries
+            | Self::Files
+            | Self::DataFiles
+            | Self::DeleteFiles
+            | Self::History
+            | Self::MetadataLogEntries
+            | Self::Snapshots
+            | Self::Refs
+            | Self::Manifests
+            | Self::Partitions
+            | Self::PositionDeletes => LakeRelationTimeTravel::Supported,
+        }
+    }
+
+    pub(super) fn schema(self, metadata: &TableMetadata) -> Result<SchemaRef> {
+        Ok(match self {
+            Self::Entries | Self::AllEntries => entries::schema(metadata)?,
+            Self::Files
+            | Self::DataFiles
+            | Self::DeleteFiles
+            | Self::AllDataFiles
+            | Self::AllDeleteFiles
+            | Self::AllFiles => files::schema(metadata)?,
+            Self::PositionDeletes => position_deletes::schema(metadata)?,
+            Self::Partitions => partitions::schema(metadata)?,
             Self::History => history::schema(),
             Self::MetadataLogEntries => metadata_log_entries::schema(),
             Self::Snapshots => snapshots::schema(),
             Self::Refs => refs::schema(),
             Self::Manifests => manifests::schema(),
+            Self::AllManifests => manifests::all_schema(),
             Self::Statistics => statistics::schema(),
-            Self::Files => Arc::new(ArrowSchema::empty()),
-            unsupported => Arc::new(ArrowSchema::new_with_metadata(
-                Vec::<Field>::new(),
-                HashMap::from([("unsupported".to_string(), unsupported.name().to_string())]),
-            )),
-        }
+        })
     }
 
+    /// The rows of a relation that [`Self::entries`] is `None` for.
     pub(crate) async fn record_batch(
         self,
         table: &Table,
         cache: &IcebergMetadataCache,
+        snapshot_id: Option<i64>,
         projection: &[usize],
     ) -> Result<RecordBatch> {
+        let scope = SnapshotScope::of(snapshot_id);
         let batch = match self {
             Self::History => history::batch(table.metadata()),
             Self::MetadataLogEntries => {
@@ -151,14 +208,23 @@ impl IcebergMetadataRelationType {
             }
             Self::Refs => refs::batch(table.metadata()),
             Self::Snapshots => snapshots::batch(table.metadata()),
-            Self::Manifests => return manifests::batch(table, cache, projection).await,
+            Self::Manifests => return manifests::batch(table, cache, scope, projection).await,
+            Self::AllManifests => {
+                return manifests::batch(table, cache, SnapshotScope::All, projection).await;
+            }
+            Self::Partitions => partitions::batch(table, cache, scope).await,
             Self::Statistics => statistics::batch(table.metadata()),
-            Self::Files => Err(datafusion::common::DataFusionError::Internal(
-                "files requires a manifest scan".to_string(),
-            )),
-            unsupported => Err(datafusion::common::DataFusionError::NotImplemented(
-                unsupported.unsupported_reason(),
-            )),
+            Self::Entries
+            | Self::Files
+            | Self::DataFiles
+            | Self::DeleteFiles
+            | Self::AllDataFiles
+            | Self::AllDeleteFiles
+            | Self::AllFiles
+            | Self::AllEntries
+            | Self::PositionDeletes => {
+                internal_err!("{} requires a manifest scan", self.name())
+            }
         }?;
         Ok(batch.project(projection)?)
     }

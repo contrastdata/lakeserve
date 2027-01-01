@@ -72,6 +72,7 @@ mod tests {
     mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod metadata_tables;
 
     mod percentile_frequency;
 

@@ -22,7 +22,7 @@ struct ReadableField {
     primitive: PrimitiveType,
 }
 
-pub(crate) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
+pub(super) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
     let partition_type = unified_partition_type(metadata)?;
     let readable_fields = readable_fields(metadata)?;
     let mut fields = vec![
@@ -31,13 +31,7 @@ pub(crate) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
         Field::new("file_format", DataType::Utf8, false),
         Field::new("spec_id", DataType::Int32, true),
     ];
-    if !partition_type.fields().is_empty() {
-        fields.push(Field::new(
-            "partition",
-            iceberg_type_to_arrow(&Type::Struct(partition_type))?,
-            false,
-        ));
-    }
+    fields.extend(partition_field(partition_type)?);
     fields.extend([
         Field::new("record_count", DataType::Int64, false),
         Field::new("file_size_in_bytes", DataType::Int64, false),
@@ -96,6 +90,16 @@ pub(crate) fn schema(metadata: &TableMetadata) -> Result<SchemaRef> {
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
 
+/// The `partition` column of a table with partitions of `partition_type`, if it has any.
+pub(super) fn partition_field(partition_type: StructType) -> Result<Option<Field>> {
+    if partition_type.fields().is_empty() {
+        return Ok(None);
+    }
+    let data_type = iceberg_type_to_arrow(&Type::Struct(partition_type))?;
+    Ok(Some(Field::new("partition", data_type, false)))
+}
+
+/// The columns of a schema that [`schema`] has, for the content files of manifests.
 pub(crate) struct FilesProjection<'a> {
     metadata: &'a TableMetadata,
     schema: SchemaRef,
@@ -104,8 +108,7 @@ pub(crate) struct FilesProjection<'a> {
 }
 
 impl<'a> FilesProjection<'a> {
-    pub(crate) fn try_new(metadata: &'a TableMetadata, projection: &[usize]) -> Result<Self> {
-        let schema = Arc::new(schema(metadata)?.project(projection)?);
+    pub(super) fn try_new(metadata: &'a TableMetadata, schema: SchemaRef) -> Result<Self> {
         let partition_type = unified_partition_type(metadata)?;
         let readable_fields = if schema
             .fields()
@@ -124,7 +127,7 @@ impl<'a> FilesProjection<'a> {
         })
     }
 
-    pub(crate) fn batch<F: Borrow<DataFile>>(&self, files: &[F]) -> Result<RecordBatch> {
+    pub(super) fn batch<F: Borrow<DataFile>>(&self, files: &[F]) -> Result<RecordBatch> {
         if files.is_empty() {
             let columns = self
                 .schema
@@ -367,11 +370,26 @@ fn i32_list_scalar(values: &[i32]) -> Result<ScalarValue> {
     )
 }
 
-fn partition_value(
+/// The `partition` column of `file`: its partition values as fields of `partition_type`, the
+/// type that [`unified_partition_type`] makes.
+pub(super) fn partition_value(
     metadata: &TableMetadata,
     file: &DataFile,
     partition_type: &StructType,
 ) -> Result<ScalarValue> {
+    to_scalar(
+        &unified_partition(metadata, file, partition_type)?,
+        &Type::Struct(partition_type.clone()),
+    )
+}
+
+/// The partition values of `file` as fields of `partition_type`, by their field ids: null for a
+/// field that the file's own partition spec does not have.
+pub(super) fn unified_partition(
+    metadata: &TableMetadata,
+    file: &DataFile,
+    partition_type: &StructType,
+) -> Result<Literal> {
     let spec = metadata
         .partition_specs
         .iter()
@@ -396,10 +414,7 @@ fn partition_value(
             (field.name.clone(), value)
         })
         .collect();
-    to_scalar(
-        &Literal::Struct(values),
-        &Type::Struct(partition_type.clone()),
-    )
+    Ok(Literal::Struct(values))
 }
 
 fn readable_metrics_type(fields: &[ReadableField]) -> Result<DataType> {
@@ -525,7 +540,9 @@ fn readable_fields(metadata: &TableMetadata) -> Result<Vec<ReadableField>> {
     Ok(fields)
 }
 
-fn unified_partition_type(metadata: &TableMetadata) -> Result<StructType> {
+/// The partition fields of every spec of the table: what a `partition` column holds, and no such
+/// column if there are none.
+pub(super) fn unified_partition_type(metadata: &TableMetadata) -> Result<StructType> {
     let schema = metadata.current_schema().ok_or_else(|| {
         DataFusionError::Plan("Iceberg table metadata is missing the current schema".to_string())
     })?;
@@ -579,7 +596,7 @@ fn null_scalar(data_type: &DataType) -> Result<ScalarValue> {
     ScalarValue::try_new_null(data_type)
 }
 
-fn u64_to_i64(value: u64, field: &str) -> Result<i64> {
+pub(super) fn u64_to_i64(value: u64, field: &str) -> Result<i64> {
     i64::try_from(value).map_err(|error| {
         DataFusionError::Plan(format!("Iceberg {field} value does not fit int64: {error}"))
     })

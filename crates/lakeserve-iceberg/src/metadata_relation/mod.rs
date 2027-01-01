@@ -1,18 +1,23 @@
 //! Iceberg metadata relations.
 
-pub(crate) mod files;
+mod entries;
+mod files;
 mod history;
 mod kind;
 mod manifests;
 mod metadata_log_entries;
+mod partitions;
+mod position_deletes;
 mod provider;
 mod refs;
+mod rows;
 mod snapshots;
 mod statistics;
 mod time;
 
 pub(crate) use kind::IcebergMetadataRelationType;
 pub(crate) use provider::metadata_relation_provider;
+pub(crate) use rows::{ManifestReader, ManifestRows};
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
@@ -26,6 +31,7 @@ mod tests {
     use super::{
         IcebergMetadataRelationType, history, manifests, metadata_log_entries, refs, snapshots,
     };
+    use crate::options::r#gen::IcebergReadOptions;
     use crate::spec::{
         FormatVersion, ManifestContentType, ManifestFile, MetadataLog, Operation, PartitionSpec,
         Schema, Snapshot, SnapshotLog, SnapshotReference, SnapshotRetention, Summary,
@@ -222,6 +228,7 @@ mod tests {
         use super::metadata_relation_provider;
         use crate::cache::with_metadata_cache;
         use crate::io::StoreContext;
+        use crate::options::ResolveOptions;
         use crate::physical_plan::IcebergMetadataRelationExec;
 
         let url = Url::parse("memory://bucket/table").expect("table URL");
@@ -239,6 +246,7 @@ mod tests {
             url.clone(),
             Some("memory://bucket/table/metadata/v1.metadata.json".to_string()),
             IcebergMetadataRelationType::Files,
+            &IcebergReadOptions::resolve(&coordinator.state(), vec![])?,
         )
         .await?;
         // Manifests do not exist until after planning.
@@ -404,6 +412,7 @@ mod tests {
             url.clone(),
             metadata_location.clone(),
             IcebergMetadataRelationType::Files,
+            &IcebergReadOptions::resolve(&state, vec![])?,
         )
         .await?
         .scan(&state, None, &[], None)
@@ -418,6 +427,7 @@ mod tests {
             url,
             metadata_location.clone(),
             IcebergMetadataRelationType::Manifests,
+            &IcebergReadOptions::resolve(&state, vec![])?,
         )
         .await?;
         assert_eq!(context.read_table(manifests)?.count().await?, 2);
@@ -482,6 +492,7 @@ mod tests {
                 url.clone(),
                 metadata_location.clone(),
                 IcebergMetadataRelationType::Files,
+                &IcebergReadOptions::resolve(&state, vec![])?,
             )
             .await?;
             // The test table has no columns, which `readable_metrics` would describe.
@@ -567,8 +578,11 @@ mod tests {
             }
         ]))
         .expect("data files");
-        let batch =
-            super::files::FilesProjection::try_new(&metadata, &projection)?.batch(&files)?;
+        let batch = super::files::FilesProjection::try_new(
+            &metadata,
+            std::sync::Arc::new(schema.project(&projection)?),
+        )?
+        .batch(&files)?;
         let row = |index| {
             names
                 .iter()
@@ -845,31 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn implemented_metadata_tables_are_supported() {
-        for name in [
-            "files",
-            "history",
-            "metadata_log_entries",
-            "snapshots",
-            "refs",
-            "manifests",
-        ] {
-            assert!(
-                IcebergMetadataRelationType::parse(name)
-                    .expect("recognized static metadata table")
-                    .is_supported()
-            );
-        }
-        for name in ["entries", "position_deletes"] {
-            assert!(
-                !IcebergMetadataRelationType::parse(name)
-                    .expect("recognized deferred metadata table")
-                    .is_supported()
-            );
-        }
-    }
-
-    #[test]
     fn builds_spark_compatible_static_metadata_rows() -> Result<()> {
         let metadata = table_metadata();
 
@@ -964,11 +953,15 @@ mod tests {
             .build()
             .expect("valid delete manifest");
 
-        let descriptors = [data_manifest, delete_manifest];
+        let descriptors =
+            [&data_manifest, &delete_manifest].map(|manifest| manifests::ListedManifest {
+                snapshot_id: 20,
+                manifest,
+            });
         let schema = manifests::schema();
-        let batch = manifests::batch_from_manifest_files(&metadata, &descriptors, schema.clone())?;
+        let batch = manifests::batch_from_manifests(&metadata, &descriptors, schema.clone())?;
         for projection in [vec![], vec![8, 1, 5, 1], vec![11]] {
-            let projected = manifests::batch_from_manifest_files(
+            let projected = manifests::batch_from_manifests(
                 &metadata,
                 &descriptors,
                 schema.project(&projection)?.into(),

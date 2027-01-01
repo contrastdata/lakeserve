@@ -16,12 +16,10 @@ use url::Url;
 
 use crate::cache::IcebergMetadataCache;
 use crate::datasource::scan::files_relation::partition_concurrency;
-use crate::datasource::scan::snapshot_files::live_data_files;
-use crate::io::StoreContext;
-use crate::metadata_relation::{IcebergMetadataRelationType, files};
-use crate::spec::{DataFile, ManifestContentType, ManifestFile};
+use crate::metadata_relation::{IcebergMetadataRelationType, ManifestReader, ManifestRows};
+use crate::spec::ManifestFile;
 use crate::table::Table;
-use crate::table::files::{EntrySelection, manifest_entries};
+use crate::table::files::EntrySelection;
 use crate::utils::{external_error, parse_table_uri};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +45,9 @@ pub(crate) struct MetadataRelationScan {
     pub table_url: String,
     pub metadata_location: String,
     pub relation: IcebergMetadataRelationType,
+    /// The snapshot that the read names, rather than the current one.
+    #[serde(default)]
+    pub snapshot_id: Option<i64>,
     pub source: MetadataScanSource,
     pub projection: Vec<usize>,
     pub limit: Option<usize>,
@@ -68,14 +69,11 @@ impl IcebergMetadataRelationExec {
     }
 
     pub(crate) fn try_new(original_schema: SchemaRef, scan: MetadataRelationScan) -> Result<Self> {
-        if !scan.relation.is_supported()
-            || scan.metadata_location.is_empty()
-            || scan.source.partition_count() == 0
-        {
+        if scan.metadata_location.is_empty() || scan.source.partition_count() == 0 {
             return plan_err!("Invalid Iceberg metadata relation scan");
         }
         if matches!(scan.source, MetadataScanSource::ManifestEntries { .. })
-            != (scan.relation == IcebergMetadataRelationType::Files)
+            != scan.relation.lists_entries()
         {
             return plan_err!("Iceberg metadata relation does not match its scan source");
         }
@@ -119,30 +117,6 @@ impl DisplayAs for IcebergMetadataRelationExec {
             self.scan.projection
         )
     }
-}
-
-/// The files of `manifest` that `selection` selects. A data manifest's live files come from the
-/// manifest cache that scans share, and a miss leaves them there for scans.
-async fn live_files(
-    cache: &IcebergMetadataCache,
-    table_url: &Url,
-    store: &StoreContext,
-    selection: &EntrySelection,
-    manifest: ManifestFile,
-) -> Result<Vec<Arc<DataFile>>> {
-    if selection.selects_live_data() && manifest.content == ManifestContentType::Data {
-        let files = live_data_files(&cache.manifests, table_url, store, &manifest).await?;
-        return Ok(files
-            .iter()
-            .map(|file| Arc::clone(&file.data_file))
-            .collect());
-    }
-    Ok(manifest_entries(store, &manifest)
-        .await?
-        .into_iter()
-        .filter(|entry| selection.matches(entry))
-        .map(|entry| Arc::new(entry.data_file))
-        .collect())
 }
 
 impl ExecutionPlan for IcebergMetadataRelationExec {
@@ -190,28 +164,36 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
                     Some(scan.metadata_location.clone())).await?;
                 let mut remaining = scan.limit.unwrap_or(usize::MAX);
                 if let MetadataScanSource::ManifestEntries { groups, selection } = &scan.source {
-                    let projection = files::FilesProjection::try_new(table.metadata(), &scan.projection)?;
+                    let rows = ManifestRows::try_new(
+                        scan.relation, table.metadata(), &scan.projection)?;
                     // Decode as scans do, with the table's schemas, so that what this puts in the
                     // shared manifest cache is what a scan would.
                     let store = table.store_context().clone()
                         .with_metadata_cache(Some(Arc::clone(&cache)))
                         .with_manifest_schemas(table.metadata().schemas.clone().into());
-                    let (store, cache, table_url) = (&store, &cache, table.table_url());
+                    let concurrency = partition_concurrency(groups.len());
+                    let reader = ManifestReader {
+                        cache: &cache,
+                        table_url: table.table_url(),
+                        store: &store,
+                        selection,
+                        batch_size: batch_size.min(remaining),
+                        concurrency,
+                    };
                     // Fetch and decode manifests ahead while earlier ones are emitted, in order.
-                    let mut manifests = std::pin::pin!(stream::iter(groups[partition].clone())
-                        .map(|manifest| live_files(cache, table_url, store, selection, manifest))
-                        .buffered(partition_concurrency(groups.len())));
-                    'manifests: while let Some(files) = manifests.try_next().await? {
-                        for chunk in files.chunks(batch_size) {
-                            let count = chunk.len().min(remaining);
-                            let batch = projection.batch(&chunk[..count])?;
-                            yield batch;
-                            remaining -= count;
-                            if remaining == 0 { break 'manifests; }
-                        }
+                    let mut batches = std::pin::pin!(stream::iter(groups[partition].clone())
+                        .map(|manifest| rows.read(&reader, manifest))
+                        .buffered(concurrency)
+                        .try_flatten());
+                    while let Some(batch) = batches.try_next().await? {
+                        let count = batch.num_rows().min(remaining);
+                        yield batch.slice(0, count);
+                        remaining -= count;
+                        if remaining == 0 { break; }
                     }
                 } else {
-                    let batch = scan.relation.record_batch(&table, &cache, &scan.projection).await?;
+                    let batch = scan.relation
+                        .record_batch(&table, &cache, scan.snapshot_id, &scan.projection).await?;
                     let count = batch.num_rows().min(remaining);
                     for offset in (0..count).step_by(batch_size) {
                         yield batch.slice(offset, batch_size.min(count - offset));

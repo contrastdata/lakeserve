@@ -229,6 +229,15 @@ impl Table {
         Ok(read_scan.made_from(&self.metadata))
     }
 
+    /// The id of the snapshot that `options` name, or `None` if they leave it to be the current one.
+    pub(crate) fn named_snapshot(&self, options: &IcebergReadOptions) -> Result<Option<i64>> {
+        if !names_snapshot(options) {
+            return Ok(None);
+        }
+        let snapshot = self.select_snapshot(options)?;
+        Ok(snapshot.map(|(_, snapshot)| snapshot.snapshot_id()))
+    }
+
     /// [`Self::new_scan`], with strings and binaries read as views if `string_views`. A read of the
     /// current snapshot starts from the scan that `cache`, which the table was loaded through,
     /// keeps with the metadata file.
@@ -239,18 +248,7 @@ impl Table {
         string_views: bool,
     ) -> Result<IcebergScan> {
         let make = || Ok(self.new_scan(options)?.with_string_views(string_views));
-        let IcebergReadOptions {
-            snapshot_id,
-            use_ref,
-            timestamp_as_of,
-            as_of_timestamp,
-            metadata_as_data_read: _,
-        } = options;
-        if snapshot_id.is_some()
-            || use_ref.is_some()
-            || timestamp_as_of.is_some()
-            || as_of_timestamp.is_some()
-        {
+        if names_snapshot(options) {
             return make();
         }
         cache.current_scan(
@@ -429,6 +427,21 @@ fn find_snapshot_by_ts(meta: &TableMetadata, ts_ms: i64) -> Option<&Snapshot> {
     meta.snapshots
         .iter()
         .find(|s| s.snapshot_id() == entry.snapshot_id)
+}
+
+/// Whether `options` name the snapshot to read.
+fn names_snapshot(options: &IcebergReadOptions) -> bool {
+    let IcebergReadOptions {
+        snapshot_id,
+        use_ref,
+        timestamp_as_of,
+        as_of_timestamp,
+        metadata_as_data_read: _,
+    } = options;
+    snapshot_id.is_some()
+        || use_ref.is_some()
+        || timestamp_as_of.is_some()
+        || as_of_timestamp.is_some()
 }
 
 #[cfg(test)]
