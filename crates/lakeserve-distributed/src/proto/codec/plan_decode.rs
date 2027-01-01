@@ -1174,16 +1174,26 @@ impl RemoteExecutionCodec {
             NodeKind::Barrier(r#gen::BarrierExecNode {
                 preconditions,
                 plan,
+                completions,
             }) => {
-                let preconditions = preconditions
-                    .into_iter()
-                    .map(|i| {
-                        try_decode_physical_plan_with_converter(ctx, self, proto_converter, &i)
-                    })
-                    .collect::<Result<_>>()?;
+                let decoded = |plans: Vec<Vec<u8>>| {
+                    (plans.iter())
+                        .map(|plan| {
+                            try_decode_physical_plan_with_converter(
+                                ctx,
+                                self,
+                                proto_converter,
+                                plan,
+                            )
+                        })
+                        .collect::<Result<_>>()
+                };
                 let plan =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &plan)?;
-                Ok(Arc::new(BarrierExec::new(preconditions, plan)))
+                Ok(Arc::new(
+                    BarrierExec::new(decoded(preconditions)?, plan)
+                        .with_completions(decoded(completions)?),
+                ))
             }
             NodeKind::InputFileMetadata(r#gen::InputFileMetadataExecNode { projection_plan }) => {
                 let projection_plan = try_decode_physical_plan_with_converter(

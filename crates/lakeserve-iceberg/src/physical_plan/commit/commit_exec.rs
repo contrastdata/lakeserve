@@ -56,8 +56,8 @@ use crate::lake_source::{
     resolve_iceberg_metadata_location,
 };
 use crate::operations::bootstrap::{
-    NewTableMetadataStyle, bootstrap_new_table_with_style, prepare_bootstrap_snapshot,
-    publish_staged_snapshot,
+    NewTableMetadataStyle, bootstrap_new_table_with_style, is_validation_error,
+    prepare_bootstrap_snapshot, publish_staged_snapshot,
 };
 use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy, commit_turn};
 use crate::operations::dangling_deletes::dangling_delete_files;
@@ -584,7 +584,8 @@ impl IcebergCommitExec {
     /// Records the metadata location of a path table, which its metadata directory and not the
     /// catalog makes current, in the catalog that registers it. The table has committed by then,
     /// so a failure here, such as another writer having recorded its own commit first, must not
-    /// report the statement as failed: a client would retry a write that took effect.
+    /// report the statement as failed: a client would retry a write that took effect. A statement
+    /// that creates the table registers it after this.
     async fn record_registered_metadata_location(
         context: &Arc<TaskContext>,
         catalog_table: &[String],
@@ -602,6 +603,8 @@ impl IcebergCommitExec {
                 &mut true,
             )
             .await
+            && !matches!(&error, DataFusionError::External(e)
+                if matches!(e.downcast_ref(), Some(CatalogError::NotFound(..))))
         {
             log::warn!(
                 "committed {new_metadata_location} but cannot record it in the catalog entry of \
@@ -622,8 +625,20 @@ impl IcebergCommitExec {
         staged: StagedTable,
         statement: &mut CommitStatement,
     ) -> Result<()> {
-        let Some(lakehouse_table) = commit_info.lakehouse_table.as_ref() else {
-            return internal_err!("a staged Iceberg table commit requires a catalog table");
+        let Some(lakehouse_table) = commit_info
+            .lakehouse_table
+            .as_ref()
+            .filter(|table| table.commit != CommitAuthority::Filesystem)
+        else {
+            return Self::commit_staged_table_by_path(
+                context,
+                table_url,
+                store_ctx,
+                commit_info,
+                staged,
+                statement,
+            )
+            .await;
         };
         if lakehouse_table.commit == CommitAuthority::IcebergMetadataLocationCas {
             return Self::commit_staged_table_by_pointer(
@@ -765,6 +780,7 @@ impl IcebergCommitExec {
             staged.metadata,
             &prepared,
             base.as_deref(),
+            NewTableMetadataStyle::Uuid,
             statement,
         )
         .await?;
@@ -817,6 +833,54 @@ impl IcebergCommitExec {
                     plan_err!("Iceberg table changed while it was being replaced: {table_url}")
                 }
             }
+        }
+    }
+
+    /// Commits a staged create or replace of a table whose metadata directory makes it current:
+    /// the next version of its metadata, with the written files as the first snapshot.
+    async fn commit_staged_table_by_path(
+        context: &Arc<TaskContext>,
+        table_url: &Url,
+        store_ctx: &StoreContext,
+        commit_info: &IcebergCommitInfo,
+        staged: StagedTable,
+        statement: &mut CommitStatement,
+    ) -> Result<()> {
+        let creates_table = staged.creates_table();
+        let prepared = prepare_bootstrap_snapshot(
+            table_url,
+            store_ctx,
+            commit_info,
+            &staged.metadata,
+            statement,
+        )
+        .await?;
+        let published = publish_staged_snapshot(
+            table_url,
+            store_ctx,
+            staged.metadata,
+            &prepared,
+            staged.base_metadata_location.as_deref(),
+            NewTableMetadataStyle::Hadoop,
+            statement,
+        )
+        .await;
+        match published {
+            Ok(published) => {
+                let location = Self::table_metadata_location(table_url, &published.metadata_file)?;
+                Self::remember_metadata(context, &location, &published.metadata_json);
+                prepared.commit_succeeded(statement).await;
+                Ok(())
+            }
+            Err(error) if is_validation_error(&error) => {
+                prepared.cleanup(statement).await;
+                if creates_table {
+                    plan_err!("Iceberg table was created concurrently: {table_url}")
+                } else {
+                    plan_err!("Iceberg table changed while it was being replaced: {table_url}")
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 

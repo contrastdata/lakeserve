@@ -1068,6 +1068,8 @@ message BarrierExecNode {
   repeated bytes preconditions = 1;
   // The main plan to execute after all preconditions are exhausted.
   bytes plan = 2;
+  // Plans to be exhausted after the main plan has ended without an error.
+  repeated bytes completions = 3;
 }
 
 message IcebergMetadataRelationExecNode {

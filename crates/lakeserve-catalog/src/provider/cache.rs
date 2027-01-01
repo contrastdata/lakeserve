@@ -578,7 +578,7 @@ mod tests {
 
     use super::*;
     use crate::lakehouse::TableAccessPurpose;
-    use crate::provider::{CreateDatabaseOptions, CreateTableOptions, Namespace};
+    use crate::provider::{CreateDatabaseOptions, CreateTableOptions, CreateTablePhase, Namespace};
 
     struct MockProvider {
         db_calls: AtomicUsize,
@@ -939,7 +939,7 @@ mod tests {
             mode: crate::provider::CreateTableMode::Create,
             properties: vec![],
             is_external: false,
-            is_write_precondition: false,
+            phase: CreateTablePhase::Statement,
             publish_deadline: None,
         };
         provider.create_table(&ns, "t2", options).await.unwrap();

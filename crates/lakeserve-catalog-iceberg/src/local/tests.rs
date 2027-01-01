@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use arrow::datatypes::DataType;
 use datafusion::execution::object_store::DefaultObjectStoreRegistry;
-use lakeserve_catalog::provider::{CreateTableColumnOptions, PartitionTransform};
+use lakeserve_catalog::provider::{CreateTableColumnOptions, CreateTablePhase, PartitionTransform};
 use lakeserve_common::spec::CreateTableMode;
 use lakeserve_common_datafusion::catalog::{
     CatalogPartitionField, CatalogProviderId, CatalogTableIdentity, LakehouseAuthority,
@@ -67,7 +67,7 @@ fn create_options(properties: Vec<(String, String)>) -> CreateTableOptions {
         mode: CreateTableMode::Create,
         properties,
         is_external: false,
-        is_write_precondition: false,
+        phase: CreateTablePhase::Statement,
         publish_deadline: None,
     }
 }

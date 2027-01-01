@@ -8,7 +8,8 @@ use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStor
 use datafusion::object_store::ObjectStore;
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::provider::{
-    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, DropDatabaseOptions, Namespace,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateTablePhase,
+    DropDatabaseOptions, Namespace,
 };
 use lakeserve_catalog::table_state::TableStateOptions;
 use lakeserve_common_datafusion::catalog::{PublishDeadline, TableKind};
@@ -265,7 +266,7 @@ async fn publish_deadline_rejects_registration_without_sending_create_table() {
     let server = MockServer::start().await;
     let mut options = create_options();
     options.properties.push(("metadata_location".into(), first));
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
     options.publish_deadline = Some(PublishDeadline::from_unix_millis(0));
     let err = provider(&server)
         .create_table(&db(), "t", options)
@@ -295,7 +296,7 @@ async fn review_replace_prepared_against_absence_cannot_overwrite_a_new_glue_tab
         .properties
         .push(("metadata_location".into(), staged));
     options.mode = lakeserve_common::spec::CreateTableMode::CreateOrReplace;
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
     options.publish_deadline = Some(PublishDeadline::start());
     Mock::given(target("GetTable"))
         .respond_with(ResponseTemplate::new(200).set_body_json(glue_table(&winner, "9")))
@@ -361,7 +362,7 @@ async fn staged_create_if_not_exists_uses_the_attempt_outcome_not_the_current_po
             .properties
             .push(("metadata_location".into(), first.clone()));
         options.mode = lakeserve_common::spec::CreateTableMode::CreateIfNotExists;
-        options.is_write_precondition = false;
+        options.phase = CreateTablePhase::Statement;
         options.publish_deadline = Some(PublishDeadline::start());
         let mut submitted = false;
         let status = lakeserve_catalog::publication::track(
@@ -405,7 +406,7 @@ async fn staged_create_clears_only_a_definite_glue_rejection() {
         options
             .properties
             .push(("metadata_location".into(), first.clone()));
-        options.is_write_precondition = false;
+        options.phase = CreateTablePhase::Statement;
         options.publish_deadline = Some(PublishDeadline::start());
         let mut submitted = false;
         let error = lakeserve_catalog::publication::track(
@@ -1171,7 +1172,7 @@ fn create_options() -> lakeserve_catalog::provider::CreateTableOptions {
         mode: Default::default(),
         properties: vec![],
         is_external: false,
-        is_write_precondition: true,
+        phase: CreateTablePhase::BeforeCommit,
         publish_deadline: None,
     }
 }

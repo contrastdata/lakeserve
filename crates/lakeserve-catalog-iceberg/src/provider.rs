@@ -1189,7 +1189,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         mut request: LakehouseCreateRequest,
     ) -> CatalogResult<LakehouseCreatePlan> {
-        if request.options.is_write_precondition && request.options.location.is_none() {
+        if request.options.phase.precedes_write() && request.options.location.is_none() {
             request.options.location = Some(
                 self.new_table_location(database, table, &request.options)
                     .await?,
@@ -1220,7 +1220,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         }
         if options.columns.is_empty()
             && options.location.is_some()
-            && !options.is_write_precondition
+            && !options.phase.precedes_write()
         {
             Ok(CreateTableMetadataRequirement::LakeSource {
                 mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
@@ -1580,7 +1580,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     .iter()
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             );
-        if !options.is_write_precondition
+        if !options.phase.precedes_write()
             && metadata_location.is_some()
             && options.publish_deadline.is_some()
         {
@@ -1593,7 +1593,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         {
             return Ok(existing);
         }
-        if options.is_write_precondition {
+        if options.phase.precedes_write() {
             // The write commits the table together with its first snapshot.
             return Ok(planned_table_status(&self.name, database, table, options));
         }

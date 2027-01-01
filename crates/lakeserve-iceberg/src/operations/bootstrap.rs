@@ -566,6 +566,27 @@ pub(crate) fn prepare_empty_table_replacement(
     prepare_metadata_version(replacement_metadata, version, metadata_style)
 }
 
+/// Commits a metadata file whose place in the metadata directory makes it current.
+async fn publish_hadoop_version(
+    store: &StoreContext,
+    metadata: PreparedMetadataVersion,
+    statement: &mut CommitStatement,
+) -> Result<BootstrapResult> {
+    statement.begin_publication()?;
+    publish_metadata_version(store, metadata, None)
+        .await
+        .inspect_err(|error| {
+            if is_validation_error(error) {
+                statement.publication_did_not_happen();
+            }
+        })
+}
+
+/// Whether `error` says that another writer published the same version first.
+pub(crate) fn is_validation_error(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(e) if e.is::<CommitValidationError>())
+}
+
 async fn finish_bootstrap(
     store: &StoreContext,
     metadata: TableMetadata,
@@ -587,29 +608,23 @@ async fn finish_bootstrap(
         result.kept.insert(result.metadata_file.clone());
         Ok(result)
     } else {
-        statement.begin_publication()?;
-        let result = publish_metadata_version(store, metadata, None)
-            .await
-            .inspect_err(|error| {
-                if matches!(error, DataFusionError::External(e) if e.is::<CommitValidationError>())
-                {
-                    statement.publication_did_not_happen();
-                }
-            })?;
+        let result = publish_hadoop_version(store, metadata, statement).await?;
         snapshot.commit_succeeded(statement).await;
         Ok(result)
     }
 }
 
-/// Writes the metadata file of a staged create or replace with its first snapshot, for a
-/// catalog that holds the table's metadata pointer; the caller then swaps the pointer from
-/// `base_metadata_location` (none for a create) to the written file.
+/// Writes the metadata file of a staged create or replace with its first snapshot, which follows
+/// `base_metadata_location` (none for a create). For a catalog that holds the table's metadata
+/// pointer, the caller then swaps the pointer to the written file; in `Hadoop` style the file
+/// itself is the commit, and another writer's file of the same version fails it.
 pub(crate) async fn publish_staged_snapshot(
     table_url: &Url,
     store_ctx: &StoreContext,
     mut table_metadata: TableMetadata,
     prepared_snapshot: &PreparedSnapshotCommit,
     base_metadata_location: Option<&str>,
+    style: NewTableMetadataStyle,
     statement: &mut CommitStatement,
 ) -> Result<BootstrapResult> {
     let snapshot = prepared_snapshot
@@ -656,9 +671,16 @@ pub(crate) async fn publish_staged_snapshot(
     let version = base_metadata_location
         .and_then(metadata_file_version_from_path)
         .map(|version| version + 1)
-        .unwrap_or(0);
-    let prepared = prepare_metadata_version(table_metadata, version, NewTableMetadataStyle::Uuid)?;
-    publish_metadata_version(store_ctx, prepared, Some(statement)).await
+        .unwrap_or_else(|| initial_metadata_version(style));
+    let prepared = prepare_metadata_version(table_metadata, version, style)?;
+    match style {
+        NewTableMetadataStyle::Uuid => {
+            publish_metadata_version(store_ctx, prepared, Some(statement)).await
+        }
+        NewTableMetadataStyle::Hadoop => {
+            publish_hadoop_version(store_ctx, prepared, statement).await
+        }
+    }
 }
 
 /// The sketches of the rows a write wrote, which are all the rows of the first snapshot of a

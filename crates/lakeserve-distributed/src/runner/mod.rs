@@ -613,13 +613,12 @@ impl DistributedJobRunner {
             let first: Arc<dyn ExecutionPlan> =
                 Arc::new(commit.clone().with_commit_permit(Some(Arc::clone(&permit))));
             let first = match barrier {
-                Some(barrier) => {
-                    Arc::new(BarrierExec::new(barrier.preconditions().to_vec(), first))
-                        as Arc<dyn ExecutionPlan>
-                }
+                Some(barrier) => Arc::new(barrier.with_plan(first)) as Arc<dyn ExecutionPlan>,
                 None => first,
             };
-            (Arc::clone(write), first, Some(permit), None)
+            // The preconditions have run when the write does again, and the completions have not.
+            let again = barrier.map_or_else(|| Arc::clone(&plan), BarrierExec::after_preconditions);
+            (again, first, Some(permit), None)
         } else {
             let (plan, ctes) = if self.cluster.is_some() {
                 // The CTEs whose bodies read no scalar subquery first, which a subquery may scan,

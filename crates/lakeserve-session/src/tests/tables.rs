@@ -8,6 +8,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{DataFrame, SessionContext, col};
 use lakeserve_catalog::manager::pins::TablePins;
 use lakeserve_catalog::provider::CatalogProvider;
+use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_plan::config::PlanConfig;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::resolver::plan::NamedPlan;
@@ -48,7 +49,6 @@ impl Tables {
 
     /// Attach a fresh server cache with the given experimental setting.
     pub(super) fn set_text_indexes(&self, enabled: bool) {
-        use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
         self.session
             .state_ref()
             .write()
@@ -80,11 +80,13 @@ impl Tables {
                 )
                 .build(),
         );
-        session
-            .state_ref()
-            .write()
-            .config_mut()
-            .set_extension(crate::formats::create_data_source_registry()?);
+        let registry = crate::formats::create_data_source_registry()?;
+        let metadata = IcebergMetadataCache::new(&IcebergMetadataCacheOptions::default());
+        let state = session.state_ref();
+        let mut state = state.write();
+        state.config_mut().set_extension(registry);
+        state.config_mut().set_extension(Arc::new(metadata));
+        drop(state);
         Ok(Self {
             session,
             dir,

@@ -48,7 +48,7 @@ pub(crate) fn planned_table_status(
         mode: _,
         properties,
         is_external,
-        is_write_precondition: _,
+        phase: _,
         publish_deadline: _,
     } = options;
     let columns = columns
@@ -279,7 +279,7 @@ pub(super) fn create_table_request(
         mode: _,
         properties,
         is_external: _,
-        is_write_precondition: _,
+        phase: _,
         publish_deadline: _,
     } = options;
     let format_version = requested_iceberg_format_version(&properties)?;

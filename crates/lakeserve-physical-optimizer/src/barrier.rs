@@ -17,6 +17,7 @@ use lakeserve_physical_plan::barrier::BarrierExec;
 ///
 /// By wrapping preconditions this way, the actual plan will not start until all partitions of
 /// the preconditions are completed, even if we only call `execute()` for one partition.
+/// A plan with completions, which run after all of it, is coalesced to one partition.
 /// Such wrapping can be skipped if the precondition and the actual plan both have only one
 /// partition, since a single precondition partition is sufficient to block the actual plan.
 pub struct EnforceBarrierPartitioning {}
@@ -44,7 +45,12 @@ impl PhysicalOptimizerRule for EnforceBarrierPartitioning {
                 return Ok(Transformed::no(node));
             };
 
-            let plan = barrier.plan();
+            let mut plan = Arc::clone(barrier.plan());
+            if !barrier.completions().is_empty()
+                && plan.output_partitioning().partition_count() != 1
+            {
+                plan = Arc::new(CoalescePartitionsExec::new(plan));
+            }
             let target_partitions = plan.output_partitioning().partition_count();
 
             let preconditions: Vec<Arc<dyn ExecutionPlan>> = barrier
@@ -70,7 +76,8 @@ impl PhysicalOptimizerRule for EnforceBarrierPartitioning {
                 })
                 .collect::<Result<_>>()?;
 
-            let barrier = BarrierExec::new(preconditions, plan.clone());
+            let barrier = BarrierExec::new(preconditions, plan)
+                .with_completions(barrier.completions().to_vec());
             Ok(Transformed::yes(Arc::new(barrier) as Arc<dyn ExecutionPlan>))
         })?;
         Ok(result.data)
