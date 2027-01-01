@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -18,6 +19,7 @@ use lakeserve_common_datafusion::session::activity::ActivityTracker;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
 use lakeserve_logical_plan::observe::observations;
+use lakeserve_plan::statement_text::statement_text;
 use lakeserve_plan::{plan_statement, statement_plan};
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
@@ -377,7 +379,7 @@ pub(crate) async fn handle_execute_sql_command(
     metadata: ExecutorMetadata,
 ) -> SparkResult<ExecutePlanResponseStream> {
     let spark = ctx.extension::<SparkSession>()?;
-    let relation = if let Some(input) = sql.input {
+    let mut relation = if let Some(input) = sql.input {
         input
     } else {
         Relation {
@@ -392,6 +394,12 @@ pub(crate) async fn handle_execute_sql_command(
             })),
         }
     };
+    // The client then uses the relation that it gets back, so a later `SET` does not change it.
+    if let Some(relation::RelType::Sql(sql)) = &mut relation.rel_type
+        && let Cow::Owned(text) = statement_text(ctx, &sql.query)?
+    {
+        sql.query = text;
+    }
     let plan: spec::Plan = relation.clone().try_into()?;
     match plan {
         spec::Plan::Command(command) => {
@@ -428,17 +436,40 @@ pub(crate) async fn handle_execute_sql_command(
     }
 }
 
+/// The text of a statement that an endpoint of this process runs.
+pub(crate) enum SqlText {
+    /// As a user wrote it in Spark's dialect, in which `${name}` is a setting of the session.
+    Spark(String),
+    /// Translated from another dialect, in which `${name}` means nothing.
+    Translated(String),
+}
+
+impl SqlText {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Spark(text) | Self::Translated(text) => text.len(),
+        }
+    }
+
+    fn in_session(self, ctx: &SessionContext) -> SparkResult<String> {
+        Ok(match self {
+            Self::Spark(text) => statement_text(ctx, &text)?.into_owned(),
+            Self::Translated(text) => text,
+        })
+    }
+}
+
 /// Runs a SQL statement in one execution: a command as a SQL command runs it, with its result as
 /// a local relation, and a query by sending its rows.
 pub(crate) async fn handle_execute_sql(
     ctx: &SessionContext,
-    sql: String,
+    sql: SqlText,
     metadata: ExecutorMetadata,
 ) -> SparkResult<ExecutePlanResponseStream> {
     let relation = Relation {
         common: None,
         rel_type: Some(relation::RelType::Sql(Sql {
-            query: sql,
+            query: sql.in_session(ctx)?,
             ..Default::default()
         })),
     };

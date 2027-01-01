@@ -56,6 +56,7 @@ use uuid::Uuid;
 use crate::auth::{Authenticator, Verdict, presented, too_many_attempts};
 use crate::entrypoint::EndpointShutdown;
 use crate::server::SparkConnectServer;
+use crate::service::SqlText;
 use crate::spark::connect::data_type::Kind;
 use crate::spark::connect::execute_plan_response::{ResponseType, SqlCommandResult};
 use crate::spark::connect::{self as sc, LocalRelation, Relation, relation};
@@ -637,7 +638,7 @@ async fn run_sql_with_work(
         .execute_sql_with_work(
             session.to_string(),
             USER_ID.to_string(),
-            sql,
+            SqlText::Spark(sql),
             deadline,
             planning_bytes,
             work.as_ref(),

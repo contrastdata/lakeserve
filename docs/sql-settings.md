@@ -49,6 +49,12 @@ developers' testing and tuning are on [internal settings](internal-settings.md).
 - A `spark.conf.set` of several keys sets all its Spark keys or none. Its `datafusion.*` and
   `lakeserve.*` keys are set one by one after the Spark values are checked. A silent set (PySpark
   uses one for session builder options) skips keys that cannot be set, as Spark does.
+- `${name}` in the text of a statement is the value of the setting `name`, as in Spark, wherever it
+  is in the text: `SET day = 2026-01-01`, then `SELECT * FROM events WHERE date = '${day}'`. A
+  setting that is not set is empty text. `${hiveconf:name}`, `${hivevar:name}`, `${spark:name}` and
+  `${sparkconf:name}` are the same. `${env:...}` and `${system:...}` stay as they are.
+  `SET spark.sql.variable.substitute = false` turns this off. It does not apply to PostgreSQL
+  clients.
 - A session cannot set or reset `datafusion.runtime.*` keys (`... is a setting of the server and
   cannot be changed by a session`). Set them in the server configuration.
 
@@ -292,6 +298,7 @@ its value: `SET spark.sql.ansi.enabled = maybe` fails with
 | `spark.sql.execution.arrow.useLargeVarTypes` | `false` | Whether string and binary columns use Arrow's large types. | Stable |
 | `spark.sql.caseSensitive` | `false` | Whether the names of columns, common table expressions and DataFrame parameters are matched case-sensitively. | Experimental |
 | `spark.sql.timestampType` | `TIMESTAMP_LTZ` | The type of `TIMESTAMP` without a qualifier: `TIMESTAMP_LTZ` or `TIMESTAMP_NTZ`. | Experimental |
+| `spark.sql.variable.substitute` | `true` | Whether `${name}` in the text of a statement is the value of the setting `name`. | Stable |
 | `spark.sql.crossJoin.enabled` | `true` | Whether a join without a condition is allowed without `CROSS JOIN`. | Experimental |
 | `spark.sql.orderByOrdinal` | `true` | Whether `ORDER BY 1` refers to the first select-list item. | Experimental |
 | `spark.sql.pivotMaxValues` | `10000` | The most distinct values a `PIVOT` without a value list collects; more is an error. A negative count fails the `SET`. | Experimental |

@@ -8,6 +8,7 @@ use lakeserve_sql_analyzer::statement::from_ast_statement;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
+use crate::statement_text::statement_text;
 
 impl PlanResolver<'_> {
     /// The statement that `EXECUTE IMMEDIATE` runs.
@@ -19,6 +20,7 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<spec::Plan> {
         let text = self.evaluate_statement_text(statement, state).await?;
+        let text = statement_text(self.ctx, &text)?;
         let (text, markers) = rewrite_positional_parameter_markers(&text)?;
         let plan = from_ast_statement(parse_one_statement(&text)?)?;
         let (positional_arguments, named_arguments) = if markers > 0 {

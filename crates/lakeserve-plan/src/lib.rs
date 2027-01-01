@@ -48,6 +48,7 @@ pub mod procedure;
 pub mod resolver;
 pub mod semantics;
 pub mod session_variable;
+pub mod statement_text;
 #[cfg(test)]
 mod testing;
 mod window_join;

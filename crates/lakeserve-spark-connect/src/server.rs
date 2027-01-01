@@ -32,7 +32,7 @@ use crate::maintenance::ServerSessions;
 use crate::proto::expression::udf_kind;
 use crate::query_events::{Execution, QueryCounters};
 use crate::service;
-use crate::service::ExecutePlanResponseStream;
+use crate::service::{ExecutePlanResponseStream, SqlText};
 use crate::session::SparkSession;
 use crate::spark::connect::analyze_plan_request::Analyze;
 use crate::spark::connect::interrupt_request::{Interrupt, InterruptType};
@@ -155,6 +155,7 @@ impl SparkConnectServer {
         deadline: Option<Instant>,
     ) -> SparkResult<ExecutePlanResponseStream> {
         let bytes = sql.len();
+        let sql = SqlText::Spark(sql);
         self.execute_sql_with_work(session_id, user_id, sql, deadline, bytes, None)
             .await
     }
@@ -165,7 +166,7 @@ impl SparkConnectServer {
         &self,
         session_id: String,
         user_id: String,
-        sql: String,
+        sql: SqlText,
         deadline: Option<Instant>,
         planning_bytes: usize,
         work: Option<&Arc<Work>>,
@@ -192,8 +193,8 @@ impl SparkConnectServer {
         Ok(stream.with_execution(Some(execution)))
     }
 
-    /// Runs the SQL statement `sql` in a session as one execution, as [`Self::execute_sql`] does,
-    /// for an endpoint in this process: a query streams its rows, and a command runs to its end
+    /// Runs the SQL statement `sql`, which another dialect was translated to, in a session as one
+    /// execution, for an endpoint in this process: a query streams its rows, and a command runs to its end
     /// before its result arrives as a local relation. Dropping the stream interrupts the
     /// execution.
     pub async fn execute_sql_responses(
@@ -220,7 +221,14 @@ impl SparkConnectServer {
         work: Option<&Arc<Work>>,
     ) -> Result<BoxStream<'static, Result<ExecutePlanResponse, Status>>, Status> {
         let stream = self
-            .execute_sql_with_work(session_id, user_id, sql, deadline, planning_bytes, work)
+            .execute_sql_with_work(
+                session_id,
+                user_id,
+                SqlText::Translated(sql),
+                deadline,
+                planning_bytes,
+                work,
+            )
             .await?;
         Ok(Box::pin(stream))
     }

@@ -8,6 +8,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `${name}` in the text of a statement is the value of the session's setting `name`, as in Spark:
+  `SET day = 2026-01-01` and then `SELECT * FROM events WHERE date = '${day}'`. Also as
+  `${hiveconf:name}`, `${hivevar:name}`, `${spark:name}` and `${sparkconf:name}`, and in the text that
+  `EXECUTE IMMEDIATE` runs. A setting that is not set is empty text.
+  `SET spark.sql.variable.substitute = false` keeps such text as it is. `${env:...}` and
+  `${system:...}`, which would show the server's environment, are not replaced.
+
 - A partition column of files read by their path has the type of its values, as in Spark: `day` is a
   DATE in `day=2024-01-02`, and `n` an INT in `n=1`, so that `ORDER BY n` and `n + 1` work as for a
   stored column. They were strings. `spark.sql.sources.partitionColumnTypeInference.enabled=false`

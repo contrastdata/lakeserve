@@ -12,6 +12,7 @@ pub mod parser;
 pub mod query;
 pub mod statement;
 mod value;
+pub mod variables;
 
 /// The keywords of the SQL dialect. None of them is reserved.
 pub fn keywords() -> &'static [&'static str] {
