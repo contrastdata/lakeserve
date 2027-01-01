@@ -232,11 +232,12 @@ pub fn create_date_parser<'a, E>() -> impl Parser<'a, &'a str, DateValue, E>
 where
     E: ParserExtra<'a, &'a str> + 'a,
 {
-    // A date value is allowed to be followed by an arbitrary string which is ignored.
+    // A date value is allowed to be followed by white space or a `T` and an arbitrary string, which
+    // is ignored.
     date()
         .then_ignore(
             any()
-                .filter(|c: &char| c.is_ascii_whitespace())
+                .filter(|c: &char| c.is_ascii_whitespace() || *c == 'T')
                 .then(any().repeated())
                 .or_not(),
         )

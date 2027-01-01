@@ -48,6 +48,12 @@ impl<T: FromStr> FromStr for Signed<T> {
     }
 }
 
+/// A string without the ASCII white space and control characters around it, which Spark ignores in
+/// the strings of typed literals and intervals (`UTF8String.trimAll`).
+pub fn trim_all(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_ascii_control())
+}
+
 pub fn parse_signed_value<T>(expr: Expr) -> SqlResult<T>
 where
     T: Neg<Output = T> + FromStr,
@@ -57,6 +63,7 @@ where
             let value: T = parse_signed_value(*expr)?;
             Ok(-value)
         }
+        Expr::UnaryOperator(UnaryOperator::Plus(_), expr) => parse_signed_value(*expr),
         Expr::Atom(AtomExpr::NumberLiteral(NumberLiteral {
             span: _,
             value,
@@ -72,7 +79,7 @@ where
                 ));
             }
             let value = from_ast_string(head)?;
-            match value.parse::<T>() {
+            match trim_all(&value).parse::<T>() {
                 Ok(x) => Ok(x),
                 Err(_) => Err(SqlError::invalid(format!("literal: {value}"))),
             }

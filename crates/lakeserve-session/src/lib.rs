@@ -55,8 +55,9 @@ mod tests {
     mod cte_names;
     mod databases;
     mod date_arithmetic;
-
     mod described_queries;
+
+    mod dates_and_numbers;
     mod empty_inputs;
     mod expire_snapshots;
     mod file_counts;

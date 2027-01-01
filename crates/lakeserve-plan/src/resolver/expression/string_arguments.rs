@@ -1,5 +1,5 @@
 //! The casts that Spark adds to STRING arguments of arithmetic operators and of functions that take
-//! numbers.
+//! numbers or dates.
 //! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/AnsiStringPromotionTypeCoercion.scala>
 
 use arrow::datatypes::{DataType, Field};
@@ -12,7 +12,8 @@ use crate::resolver::PlanResolver;
 
 /// What a function makes of a STRING argument.
 #[derive(Clone, Copy)]
-enum Number {
+enum Parameter {
+    Date,
     Double,
     Int,
     BigInt,
@@ -20,9 +21,10 @@ enum Number {
     Decimal,
 }
 
-impl Number {
+impl Parameter {
     fn data_type(self) -> DataType {
         match self {
+            Self::Date => DataType::Date32,
             Self::Double => DataType::Float64,
             Self::Int => DataType::Int32,
             Self::BigInt => DataType::Int64,
@@ -31,10 +33,15 @@ impl Number {
     }
 }
 
-/// The type of the argument at `index` of `count` of the function `name`, if it is a number.
-fn function_argument(name: &str, index: usize, count: usize) -> Option<Number> {
-    use Number::*;
+/// The type of the argument at `index` of `count` of the function `name`, if a STRING is cast to it.
+fn function_argument(name: &str, index: usize, count: usize) -> Option<Parameter> {
+    use Parameter::*;
     match (name, index) {
+        (
+            "day" | "dayname" | "dayofmonth" | "dayofweek" | "dayofyear" | "last_day" | "month"
+            | "monthname" | "quarter" | "unix_date" | "weekday" | "weekofyear" | "year",
+            0,
+        ) => Some(Date),
         ("ceil" | "ceiling" | "floor", 0) if count == 2 => Some(Decimal),
         ("date_add" | "date_sub", 1) if count == 2 => Some(Int),
         (
@@ -123,24 +130,28 @@ impl PlanResolver<'_> {
             .iter()
             .map(|argument| argument.get_type(schema).ok())
             .collect::<Vec<_>>();
-        if !types.iter().flatten().any(DataType::is_string) {
+        let has_string = types.iter().flatten().any(DataType::is_string);
+        if !has_string && !types.iter().flatten().any(DataType::is_null) {
             return Ok(arguments);
         }
         let ansi = self.config.ansi_mode;
         let targets = match types.as_slice() {
             [Some(left), Some(right)]
-                if let Some((left, right)) = operand_types(name, left, right, ansi) =>
+                if has_string
+                    && let Some((left, right)) = operand_types(name, left, right, ansi) =>
             {
                 vec![Some(left), Some(right)]
             }
             // The binary operator, which has no such cast for these types.
             [_, _] if name == "+" => return Ok(arguments),
             types => {
-                let target = |(index, from): (usize, &Option<DataType>)| match from {
-                    Some(from) if from.is_string() => {
-                        function_argument(name, index, types.len()).map(Number::data_type)
-                    }
-                    _ => None,
+                let target = |(index, from): (usize, &Option<DataType>)| {
+                    let from = from.as_ref()?;
+                    let parameter = function_argument(name, index, types.len())?;
+                    // The functions that take numbers take a NULL without a type themselves.
+                    let is_cast = from.is_string()
+                        || (from.is_null() && matches!(parameter, Parameter::Date));
+                    is_cast.then(|| parameter.data_type())
                 };
                 types.iter().enumerate().map(target).collect()
             }

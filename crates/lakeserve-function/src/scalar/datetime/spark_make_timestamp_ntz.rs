@@ -4,7 +4,7 @@ use chrono::{Duration, NaiveDate};
 use datafusion::arrow::array::{Array, PrimitiveArray, PrimitiveBuilder};
 use datafusion::arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
 use datafusion_common::cast::{
-    as_date32_array, as_float64_array, as_int32_array, as_time64_microsecond_array, as_uint32_array,
+    as_date32_array, as_float64_array, as_int32_array, as_time64_microsecond_array,
 };
 use datafusion_common::types::NativeType;
 use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
@@ -103,10 +103,10 @@ impl ScalarUDFImpl for SparkMakeTimestampNtz {
             let seconds = seconds.to_array(number_rows)?;
 
             let years = as_int32_array(&years)?;
-            let months = as_uint32_array(&months)?;
-            let days = as_uint32_array(&days)?;
-            let hours = as_uint32_array(&hours)?;
-            let minutes = as_uint32_array(&minutes)?;
+            let months = as_int32_array(&months)?;
+            let days = as_int32_array(&days)?;
+            let hours = as_int32_array(&hours)?;
+            let minutes = as_int32_array(&minutes)?;
             let seconds = as_float64_array(&seconds)?;
 
             let mut builder: PrimitiveBuilder<TimestampMicrosecondType> =
@@ -192,10 +192,10 @@ impl ScalarUDFImpl for SparkMakeTimestampNtz {
             {
                 return Ok(vec![
                     DataType::Int32,
-                    DataType::UInt32,
-                    DataType::UInt32,
-                    DataType::UInt32,
-                    DataType::UInt32,
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Int32,
                     DataType::Float64,
                 ]);
             } else {
@@ -246,12 +246,16 @@ fn make_timestamp_from_date_time(date: i32, time: i64) -> Option<i64> {
 ///     returns None (invalid: fractional seconds with sec=60).
 fn make_timestamp_ntz(
     year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    min: u32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    min: i32,
     sec: f64,
 ) -> Option<i64> {
+    let month = u32::try_from(month).ok()?;
+    let day = u32::try_from(day).ok()?;
+    let hour = u32::try_from(hour).ok()?;
+    let min = u32::try_from(min).ok()?;
     // Spark restricts year to 1-9999 (chrono accepts wider range)
     if !(1..=9999).contains(&year) {
         return None;

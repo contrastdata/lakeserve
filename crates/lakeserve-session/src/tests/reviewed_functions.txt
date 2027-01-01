@@ -477,6 +477,7 @@ unplanned int
 unplanned smallint
 unplanned string
 unplanned time
+unplanned timediff
 unplanned timestamp
 unplanned tinyint
 window cume_dist

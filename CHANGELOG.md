@@ -285,6 +285,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   grouping are planned with all its groups. They were planned as if it had only the few that could
   be among the first ten.
 
+- `to_timestamp(1.5)` is one and a half seconds after 1970. The number was taken as microseconds.
+
+- Date and time literals may have spaces around them or a time after a date (`DATE
+  '2020-01-02T10:00:00'`), and intervals a sign (`INTERVAL +1 DAY`).
+
+- `try_sum` and `try_avg` of intervals.
+
 - A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
   outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
   ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
