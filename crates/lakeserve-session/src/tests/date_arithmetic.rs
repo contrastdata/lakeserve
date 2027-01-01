@@ -103,7 +103,9 @@ async fn a_count_too_large_for_an_int_fails() -> Result<()> {
     ] {
         let sql = format!("{select} {ROWS}");
         let error = tables.sql(&sql).await.err().ok_or(sql)?;
-        assert!(error.to_string().contains("to type Int32"), "{error}");
+        let error = error.to_string();
+        let overflows = ["to type Int32", "[CAST_OVERFLOW]"];
+        assert!(overflows.iter().any(|x| error.contains(x)), "{error}");
     }
     Ok(())
 }

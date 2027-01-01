@@ -1,0 +1,376 @@
+abs	~NUMERIC|INTERVAL DAY TO SECOND|INTERVAL YEAR TO MONTH
+acos	~DOUBLE
+acosh	~DOUBLE
+add_months	~DATE	~INT
+aes_decrypt	~BINARY	~BINARY	~STRING	~STRING	~BINARY
+aes_encrypt	~BINARY	~BINARY	~STRING	~STRING	~BINARY	~BINARY
+aggregate	ARRAY
+any	~BOOLEAN
+approx_percentile	~NUMERIC|DATE|TIMESTAMP|TIMESTAMP_NTZ|INTERVAL YEAR TO MONTH|INTERVAL DAY TO SECOND	~DOUBLE|ARRAY<DOUBLE>	INTEGRAL
+approx_top_k	-	~INT	~INT
+approx_top_k_accumulate	-	~INT
+approx_top_k_combine	STRUCT
+approx_top_k_estimate	STRUCT	~INT
+array_append	ARRAY
+array_compact	ARRAY
+array_distinct	ARRAY
+array_join	ARRAY<STRING>	STRING	STRING
+array_max	ARRAY
+array_min	ARRAY
+array_prepend	ARRAY
+array_repeat	-	INT
+array_size	ARRAY
+array_sort	ARRAY
+arrays_zip	ARRAY	ARRAY
+ascii	~STRING
+asin	~DOUBLE
+asinh	~DOUBLE
+assert_true	BOOLEAN
+atan	~DOUBLE
+atan2	~DOUBLE	~DOUBLE
+atanh	~DOUBLE
+avg	~NUMERIC|ANSI INTERVAL
+base64	~BINARY
+bin	~BIGINT
+bit_and	INTEGRAL
+bit_count	INTEGRAL|BOOLEAN
+bit_get	INTEGRAL	~INT
+bit_length	~STRING|BINARY
+bit_or	INTEGRAL
+bit_xor	INTEGRAL
+bitmap_and_agg	BINARY
+bitmap_bit_position	~BIGINT
+bitmap_bucket_number	~BIGINT
+bitmap_construct_agg	~BIGINT
+bitmap_count	BINARY
+bitmap_or_agg	BINARY
+bool_and	~BOOLEAN
+bool_or	~BOOLEAN
+bround	~NUMERIC	~INT
+btrim	~STRING	~STRING
+cardinality	ARRAY|MAP
+cbrt	~DOUBLE
+ceil	~DOUBLE|DECIMAL|BIGINT
+ceil/2	~DECIMAL
+ceiling	~DOUBLE|DECIMAL|BIGINT
+ceiling/2	~DECIMAL
+char	~BIGINT
+char_length	~STRING|BINARY
+character_length	~STRING|BINARY
+chr	~BIGINT
+collate	STRING
+collation	STRING
+concat	~STRING|BINARY|ARRAY	~STRING|BINARY|ARRAY
+concat_ws	~STRING	~ARRAY<STRING>|STRING
+contains	~STRING|BINARY	~STRING|BINARY
+conv	~STRING	~INT	~INT
+convert_timezone	~STRING	~STRING	~TIMESTAMP_NTZ
+convert_timezone/2	~STRING	~TIMESTAMP_NTZ
+corr	~DOUBLE	~DOUBLE
+cos	~DOUBLE
+cosh	~DOUBLE
+cot	~DOUBLE
+count_if	~BOOLEAN
+count_min_sketch	INTEGRAL|STRING|BINARY	DOUBLE	DOUBLE	INT|BIGINT
+covar_pop	~DOUBLE	~DOUBLE
+covar_samp	~DOUBLE	~DOUBLE
+crc32	~BINARY
+csc	~DOUBLE
+date_add/2	~DATE	'INT|SMALLINT|TINYINT
+date_diff/2	~DATE	~DATE
+date_format	~TIMESTAMP	~STRING
+date_from_unix_date	~INT
+date_sub/2	~DATE	'INT|SMALLINT|TINYINT
+date_trunc	~STRING	~TIMESTAMP
+dateadd/2	~DATE	'INT|SMALLINT|TINYINT
+datediff/2	~DATE	~DATE
+day	~DATE
+dayname	~DATE
+dayofmonth	~DATE
+dayofweek	~DATE
+dayofyear	~DATE
+decode/2	~BINARY	~STRING
+degrees	~DOUBLE
+element_at	ARRAY|MAP
+elt	~INT
+encode	~STRING	~STRING
+endswith	~STRING|BINARY	~STRING|BINARY
+every	~BOOLEAN
+exists	ARRAY
+exp	~DOUBLE
+explode	ARRAY|MAP
+explode_outer	ARRAY|MAP
+expm1	~DOUBLE
+factorial	~INT
+filter	ARRAY
+find_in_set	~STRING	~STRING
+floor	~DOUBLE|DECIMAL|BIGINT
+floor/2	~DECIMAL
+forall	ARRAY
+format_number	NUMERIC	INT|STRING
+format_string	~STRING
+from_unixtime	~BIGINT	~STRING
+from_utc_timestamp	~TIMESTAMP	~STRING
+get	ARRAY
+get_json_object	STRING	STRING
+getbit	INTEGRAL	~INT
+hex	~BIGINT|BINARY|STRING
+histogram_numeric	~NUMERIC|DATE|TIMESTAMP|TIMESTAMP_NTZ|INTERVAL YEAR TO MONTH|INTERVAL DAY TO SECOND	~INT
+hll_sketch_agg	INT|BIGINT|STRING|BINARY	INT
+hll_sketch_estimate	BINARY
+hll_union	BINARY	BINARY	BOOLEAN
+hll_union_agg	BINARY	BOOLEAN
+hour	~(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)
+hypot	~DOUBLE	~DOUBLE
+if	BOOLEAN
+ilike	~STRING	~STRING
+initcap	~STRING
+instr	~STRING	~STRING
+is_valid_utf8	~STRING
+is_variant_null	VARIANT
+isnan	~DOUBLE|FLOAT
+json_array_length	STRING
+json_object_keys	STRING
+kll_sketch_agg_bigint	TINYINT|INT|BIGINT|SMALLINT	INT
+kll_sketch_agg_double	FLOAT|DOUBLE	INT
+kll_sketch_agg_float	FLOAT	INT
+kll_sketch_get_n_bigint	~BINARY
+kll_sketch_get_n_double	~BINARY
+kll_sketch_get_n_float	~BINARY
+kll_sketch_get_quantile_bigint	~BINARY
+kll_sketch_get_quantile_double	~BINARY
+kll_sketch_get_quantile_float	~BINARY
+kll_sketch_get_rank_bigint	~BINARY
+kll_sketch_get_rank_double	~BINARY
+kll_sketch_get_rank_float	~BINARY
+kll_sketch_merge_bigint	~BINARY	~BINARY
+kll_sketch_merge_double	~BINARY	~BINARY
+kll_sketch_merge_float	~BINARY	~BINARY
+kll_sketch_to_string_bigint	~BINARY
+kll_sketch_to_string_double	~BINARY
+kll_sketch_to_string_float	~BINARY
+kurtosis	~DOUBLE
+lag	-	~INT
+last_day	~DATE
+lcase	~STRING
+lead	-	~INT
+left	~STRING|BINARY	~INT
+len	~STRING|BINARY
+length	~STRING|BINARY
+levenshtein	~STRING	~STRING	~INT
+like	~STRING	~STRING
+listagg	~STRING|BINARY	~STRING|BINARY|VOID
+ln	~DOUBLE
+locate	~STRING	~STRING	~INT
+log	~DOUBLE	~DOUBLE
+log10	~DOUBLE
+log1p	~DOUBLE
+log2	~DOUBLE
+lower	~STRING
+lpad	~STRING|BINARY	~INT	~STRING|BINARY
+ltrim	~STRING	~STRING
+luhn_check	~STRING
+make_date	~INT	~INT	~INT
+make_dt_interval	~INT	~INT	~INT
+make_interval	~INT	~INT	~INT	~INT	~INT	~INT
+make_timestamp/1	DATE
+make_timestamp/2	DATE
+make_timestamp/3	DATE	-	STRING
+make_timestamp/6	~INT	~INT	~INT	~INT	~INT
+make_timestamp/7	~INT	~INT	~INT	~INT	~INT	-	~STRING
+make_timestamp_ltz/2	DATE
+make_timestamp_ltz/3	DATE	-	STRING
+make_timestamp_ltz/6	~INT	~INT	~INT	~INT	~INT
+make_timestamp_ltz/7	~INT	~INT	~INT	~INT	~INT	-	~STRING
+make_timestamp_ntz/2	DATE
+make_timestamp_ntz/6	~INT	~INT	~INT	~INT	~INT
+make_valid_utf8	~STRING
+make_ym_interval	~INT	~INT
+map_entries	MAP
+map_filter	MAP
+map_from_arrays	ARRAY	ARRAY
+map_keys	MAP
+map_values	MAP
+map_zip_with	MAP	MAP
+mask	STRING	STRING	STRING	STRING	STRING
+md5	~BINARY
+mean	~NUMERIC|ANSI INTERVAL
+median	~NUMERIC|INTERVAL DAY TO SECOND|INTERVAL YEAR TO MONTH
+minute	~(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)
+month	~DATE
+monthname	~DATE
+months_between	~TIMESTAMP	~TIMESTAMP	~BOOLEAN
+nanvl	~DOUBLE|FLOAT	~DOUBLE|FLOAT
+negative	~NUMERIC|INTERVAL DAY TO SECOND|INTERVAL YEAR TO MONTH|INTERVAL
+next_day	~DATE	~STRING
+nth_value	-	~INT
+octet_length	~STRING|BINARY
+overlay	~STRING|BINARY	~STRING|BINARY	~INT	~INT
+parse_json	STRING
+parse_url	STRING	STRING	STRING
+percentile	~NUMERIC|INTERVAL DAY TO SECOND|INTERVAL YEAR TO MONTH	~DOUBLE|ARRAY<DOUBLE>	INTEGRAL
+percentile_approx	~NUMERIC|DATE|TIMESTAMP|TIMESTAMP_NTZ|INTERVAL YEAR TO MONTH|INTERVAL DAY TO SECOND	~DOUBLE|ARRAY<DOUBLE>	INTEGRAL
+posexplode	ARRAY|MAP
+posexplode_outer	ARRAY|MAP
+position	~STRING	~STRING	~INT
+positive	~NUMERIC|INTERVAL DAY TO SECOND|INTERVAL YEAR TO MONTH|INTERVAL
+pow	~DOUBLE	~DOUBLE
+power	~DOUBLE	~DOUBLE
+printf	~STRING
+quarter	~DATE
+quote	~STRING
+radians	~DOUBLE
+rand	INT|BIGINT
+randn	INT|BIGINT
+random	INT|BIGINT
+randstr	~INT	INT|BIGINT
+reduce	ARRAY
+regexp	~STRING	~STRING
+regexp_count	~STRING	~STRING
+regexp_extract	~STRING	~STRING	~INT
+regexp_extract_all	~STRING	~STRING	~INT
+regexp_instr	~STRING	~STRING	~INT
+regexp_like	~STRING	~STRING
+regexp_replace	~STRING	~STRING	~STRING	~INT
+regexp_substr	~STRING	~STRING
+regr_avgx	~NUMERIC	~NUMERIC
+regr_avgy	~NUMERIC	~NUMERIC
+regr_count	~NUMERIC	~NUMERIC
+regr_intercept	~DOUBLE	~DOUBLE
+regr_r2	~DOUBLE	~DOUBLE
+regr_slope	~DOUBLE	~DOUBLE
+regr_sxx	~DOUBLE	~DOUBLE
+regr_sxy	~DOUBLE	~DOUBLE
+regr_syy	~DOUBLE	~DOUBLE
+repeat	~STRING	~INT
+replace	~STRING	~STRING	~STRING
+reverse	~STRING|ARRAY
+right	~STRING	~INT
+rint	~DOUBLE
+rlike	~STRING	~STRING
+round	~NUMERIC	~INT
+rpad	~STRING|BINARY	~INT	~STRING|BINARY
+rtrim	~STRING	~STRING
+schema_of_variant	VARIANT
+schema_of_variant_agg	VARIANT
+sec	~DOUBLE
+second	~(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)
+sentences	~STRING	~STRING	~STRING
+sha	~BINARY
+sha1	~BINARY
+sha2	~BINARY	~INT
+shiftleft	~INT|BIGINT	~INT
+shiftright	~INT|BIGINT	~INT
+shiftrightunsigned	~INT|BIGINT	~INT
+shuffle	ARRAY
+sign	~DOUBLE|INTERVAL YEAR TO MONTH|INTERVAL DAY TO SECOND
+signum	~DOUBLE|INTERVAL YEAR TO MONTH|INTERVAL DAY TO SECOND
+sin	~DOUBLE
+sinh	~DOUBLE
+size	ARRAY|MAP
+skewness	~DOUBLE
+slice	ARRAY	~INT	~INT
+some	~BOOLEAN
+sort_array	ARRAY
+soundex	STRING
+space	~INT
+split	~STRING	~STRING	~INT
+split_part	~STRING	~STRING	~INT
+sqrt	~DOUBLE
+stack	INT
+startswith	~STRING|BINARY	~STRING|BINARY
+std	~DOUBLE
+stddev	~DOUBLE
+stddev_pop	~DOUBLE
+stddev_samp	~DOUBLE
+str_to_map	STRING	STRING	STRING
+string_agg	~STRING|BINARY	~STRING|BINARY|VOID
+substr	~STRING|BINARY	~INT	~INT
+substring	~STRING|BINARY	~INT	~INT
+substring_index	~STRING	~STRING	~INT
+sum	~NUMERIC|ANSI INTERVAL
+tan	~DOUBLE
+tanh	~DOUBLE
+theta_difference	BINARY	BINARY
+theta_intersection	BINARY	BINARY
+theta_intersection_agg	BINARY
+theta_sketch_agg	ARRAY<INT>|ARRAY<BIGINT>|BINARY|DOUBLE|FLOAT|INT|BIGINT|STRING	INT
+theta_sketch_estimate	BINARY
+theta_union	BINARY	BINARY	INT
+theta_union_agg	BINARY	INT
+timestamp_micros	INTEGRAL
+timestamp_millis	INTEGRAL
+timestamp_seconds	NUMERIC
+to_binary	~STRING
+to_char	-	~STRING
+to_date	~STRING|DATE|TIMESTAMP|TIMESTAMP_NTZ	~STRING
+to_number	~STRING	~STRING
+to_timestamp	~STRING|DATE|TIMESTAMP|TIMESTAMP_NTZ|NUMERIC	~STRING
+to_timestamp_ltz	~STRING|DATE|TIMESTAMP|TIMESTAMP_NTZ|NUMERIC	~STRING
+to_timestamp_ntz	~STRING|DATE|TIMESTAMP|TIMESTAMP_NTZ	~STRING
+to_unix_timestamp	STRING|DATE|TIMESTAMP|TIMESTAMP_NTZ	STRING
+to_utc_timestamp	~TIMESTAMP	~STRING
+to_varchar	-	~STRING
+transform	ARRAY
+transform_keys	MAP
+transform_values	MAP
+translate	~STRING	~STRING	~STRING
+trim	~STRING	~STRING
+trunc	~DATE	~STRING
+try_aes_decrypt	~BINARY	~BINARY	~STRING	~STRING	~BINARY
+try_avg	~NUMERIC|ANSI INTERVAL
+try_element_at	ARRAY|MAP
+try_make_interval	~INT	~INT	~INT	~INT	~INT	~INT
+try_make_timestamp/1	DATE
+try_make_timestamp/2	DATE
+try_make_timestamp/3	DATE	-	STRING
+try_make_timestamp/6	~INT	~INT	~INT	~INT	~INT
+try_make_timestamp/7	~INT	~INT	~INT	~INT	~INT	-	~STRING
+try_make_timestamp_ltz/2	DATE
+try_make_timestamp_ltz/3	DATE	-	STRING
+try_make_timestamp_ltz/6	~INT	~INT	~INT	~INT	~INT
+try_make_timestamp_ltz/7	~INT	~INT	~INT	~INT	~INT	-	~STRING
+try_make_timestamp_ntz/2	DATE
+try_make_timestamp_ntz/6	~INT	~INT	~INT	~INT	~INT
+try_parse_json	STRING
+try_parse_url	STRING	STRING	STRING
+try_sum	~NUMERIC|ANSI INTERVAL
+try_to_binary	~STRING
+try_to_date	~STRING|DATE|TIMESTAMP|TIMESTAMP_NTZ	~STRING
+try_to_number	~STRING	~STRING
+try_to_timestamp	~STRING|DATE|TIMESTAMP|TIMESTAMP_NTZ|NUMERIC	~STRING
+try_url_decode	~STRING
+try_validate_utf8	~STRING
+try_variant_get	VARIANT	STRING
+ucase	~STRING
+unbase64	~STRING
+unhex	~STRING
+uniform	NUMERIC	NUMERIC	INT|BIGINT
+unix_date	DATE
+unix_micros	TIMESTAMP
+unix_millis	TIMESTAMP
+unix_seconds	TIMESTAMP
+unix_timestamp	STRING|DATE|TIMESTAMP|TIMESTAMP_NTZ	STRING
+upper	~STRING
+url_decode	~STRING
+url_encode	~STRING
+validate_utf8	~STRING
+var_pop	~DOUBLE
+var_samp	~DOUBLE
+variance	~DOUBLE
+variant_get	VARIANT	STRING
+weekday	~DATE
+weekofyear	~DATE
+width_bucket	~DOUBLE|INTERVAL YEAR TO MONTH|INTERVAL DAY TO SECOND	~DOUBLE|INTERVAL YEAR TO MONTH|INTERVAL DAY TO SECOND	~DOUBLE|INTERVAL YEAR TO MONTH|INTERVAL DAY TO SECOND	~BIGINT
+window_time	STRUCT
+xpath	STRING
+xpath_boolean	STRING
+xpath_double	STRING
+xpath_float	STRING
+xpath_int	STRING
+xpath_long	STRING
+xpath_number	STRING
+xpath_short	STRING
+xpath_string	STRING
+year	~DATE
+zip_with	ARRAY	ARRAY

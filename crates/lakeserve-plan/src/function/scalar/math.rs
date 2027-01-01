@@ -9,8 +9,8 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_function::error::generic_exec_err;
 use lakeserve_function::scalar::datetime::negate_duration::NegateDuration;
 use lakeserve_function::scalar::math::rand_poisson::RandPoisson;
 use lakeserve_function::scalar::math::randn::Randn;
@@ -39,8 +39,8 @@ use lakeserve_function::scalar::math::spark_uniform::SparkUniform;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
 use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 
-use crate::error::PlanResult;
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::error::{PlanError, PlanResult};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, evaluate_constant};
 use crate::function::datetime_utils::{
     date_interval_arithmetic, date_subtraction, session_timestamp_interval_arithmetic,
     session_timestamp_subtraction,
@@ -669,63 +669,21 @@ fn ceil_floor(input: ScalarFunctionInput, name: &str) -> PlanResult<Expr> {
         function_context,
     } = input;
     let ansi_mode = function_context.plan_config.ansi_mode;
-    // DataFusion bug: `ReturnTypeArgs.scalar_arguments` is None if scalar argument is nested
+    // The scale decides the type of the value.
     let arguments = if arguments.len() == 2 {
-        let (arg, target_scale) = arguments.two()?;
-        let target_scale = match target_scale {
-            Expr::Literal(_, _) => Ok(target_scale),
-            Expr::Negative(negative) => {
-                if let Expr::Literal(scalar, metadata) = *negative {
-                    match scalar {
-                        ScalarValue::Int8(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -v as i32)),
-                            metadata,
-                        )),
-                        ScalarValue::Int16(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -v as i32)),
-                            metadata,
-                        )),
-                        ScalarValue::Int32(v) => {
-                            Ok(Expr::Literal(ScalarValue::Int32(v.map(|v| -v)), metadata))
-                        }
-                        ScalarValue::Int64(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        ScalarValue::UInt8(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        ScalarValue::UInt16(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        ScalarValue::UInt32(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        ScalarValue::UInt64(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        other => Err(generic_exec_err(
-                            "ceil",
-                            format!("Target scale must be Integer literal, got {other}").as_str(),
-                        )),
-                    }
-                } else {
-                    Err(generic_exec_err(
-                        "ceil",
-                        format!("Target scale must be Integer literal, got {negative}").as_str(),
-                    ))
-                }
-            }
-            _ => Err(generic_exec_err(
-                "ceil",
-                format!("Target scale must be Integer literal, got {target_scale}").as_str(),
-            )),
-        }?;
-        vec![arg, target_scale]
+        let (value, scale) = arguments.two()?;
+        let scale = evaluate_constant(cast(scale, DataType::Int32), function_context.schema)
+            .map_err(|_| {
+                PlanError::condition(
+                    "NON_FOLDABLE_ARGUMENT",
+                    &[
+                        ("funcName", &quoted_name(&[name])),
+                        ("paramName", &quoted_name(&["scale"])),
+                        ("paramType", "\"INT\""),
+                    ],
+                )
+            })?;
+        vec![value, lit(scale)]
     } else {
         arguments
     };

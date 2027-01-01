@@ -221,6 +221,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `nullif` and `JOIN .. USING` too. Without ANSI mode, the key of a `FULL JOIN .. USING` of a string
   and another type is a string.
 
+- Functions refuse arguments of types that Spark refuses, with `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`:
+  `upper(array(1))`, `year(5)`, `sum(true)`, `date_add(d, 1.5)`. Many of them took the argument as a
+  string or a number, or failed while the query ran.
 - Files are skipped by the statistics of a DECIMAL column of more than 15 digits that is compared
   with a DOUBLE or FLOAT constant, or, without ANSI mode, with a string. Every file was read before.
 
@@ -508,6 +511,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `left` and `right` of a negative length give an empty string: `left('abcd', -2)` was `ab`.
 
+- Functions take the types of arguments that Spark casts for them: `levenshtein(7, 75)`,
+  `split(ts, ' ')`, `trim(true)`, `rpad('a', 2.5D, 'b')`, `chr(65.9D)`, `upper` of a VARIANT. They
+  failed, with an error about DataFusion's signatures. `ceil` and `floor` of a DOUBLE with a number
+  of digits compute in DECIMAL, so that `ceil(0.1D + 0.2D, 1)` is `0.3` and was `0.4`.
 - `CREATE TABLE t USING parquet OPTIONS (path '/data/t')` is a table of the files at that path, as in
   Spark. The path was ignored, so that the table was empty. `SHOW CREATE TABLE` prints the options of
   a table as `OPTIONS`, and `spark.catalog.createTable("t", path, "parquet")` needs no schema.

@@ -244,9 +244,10 @@ impl PlanResolver<'_> {
                                 _ => argument,
                             })
                             .collect();
-                        let arguments = self.cast_string_arguments(
+                        let arguments = self.cast_arguments(
                             &canonical_function_name,
                             arguments,
+                            &argument_display_names,
                             None,
                             schema,
                         )?;
@@ -286,9 +287,10 @@ impl PlanResolver<'_> {
                             );
                             let order_by = order_by.into_iter().flatten();
                             let order_by = order_by.map(|(_, sort)| sort).collect();
-                            let arguments = self.cast_string_arguments(
+                            let arguments = self.cast_arguments(
                                 &canonical_function_name,
                                 arguments,
+                                &argument_display_names,
                                 filter.as_deref(),
                                 schema,
                             )?;

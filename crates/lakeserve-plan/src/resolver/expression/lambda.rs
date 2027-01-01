@@ -7,9 +7,11 @@ use lakeserve_common::spec;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::argument_types::function_parameter;
 use crate::function::get_lambda_parameters;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::argument_casts::wrong_type;
 use crate::resolver::state::PlanResolverState;
 
 pub(super) fn is_spec_lambda_argument(argument: &spec::Expr) -> bool {
@@ -56,7 +58,8 @@ impl PlanResolver<'_> {
             Lambda(spec::Expr, Vec<spec::UnresolvedNamedLambdaVariable>),
         }
 
-        let mut slots: Vec<Slot> = Vec::with_capacity(arguments.len());
+        let count = arguments.len();
+        let mut slots: Vec<Slot> = Vec::with_capacity(count);
         for argument in arguments {
             if is_spec_lambda_argument(&argument) {
                 let Some((function, arguments)) = take_spec_lambda_argument(argument) else {
@@ -70,6 +73,23 @@ impl PlanResolver<'_> {
                     self.resolve_named_expression(argument, schema, state)
                         .await?,
                 ));
+            }
+        }
+
+        for (index, slot) in slots.iter().enumerate() {
+            let Slot::Resolved(named) = slot else {
+                continue;
+            };
+            let from = named.expr.to_field(schema)?.1;
+            let Some(parameter) = function_parameter(function_name, index, count) else {
+                continue;
+            };
+            // Spark does not cast a NULL to an array here.
+            if (from.data_type().is_null() && parameter.takes_array()) || !parameter.takes(&from) {
+                let mut names = vec![String::new(); index];
+                names.extend(named.name.clone());
+                let required = parameter.required_type();
+                return Err(wrong_type(function_name, &names, index, &required, &from));
             }
         }
 

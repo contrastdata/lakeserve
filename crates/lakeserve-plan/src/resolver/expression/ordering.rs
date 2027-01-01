@@ -13,7 +13,6 @@ use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_common_datafusion::variant::is_marked_variant_storage_type;
 
 use crate::error::{PlanError, PlanResult};
-use crate::resolver::expression::string_arguments::is_binary;
 use crate::resolver::state::PlanResolverState;
 
 fn type_name(data_type: &DataType) -> String {
@@ -111,14 +110,6 @@ pub(super) fn check_argument_types(name: &str, types: &[Option<DataType>]) -> Pl
             if (0..2).filter_map(known).any(DataType::is_null) {
                 return Err(PlanError::analysis(format!(
                     "[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"{name}\" due to data type mismatch: Null typed values cannot be used as arguments of `{name}`."
-                )));
-            }
-        }
-        // Unlike other functions of strings, these do not cast a BINARY.
-        "collate" | "get_json_object" | "mask" | "str_to_map" => {
-            if known(0).is_some_and(is_binary) {
-                return Err(PlanError::analysis(format!(
-                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}\" due to data type mismatch: The first parameter requires the \"STRING\" type, however it has the type \"BINARY\"."
                 )));
             }
         }

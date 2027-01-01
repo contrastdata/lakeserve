@@ -15,6 +15,7 @@ use crate::function::common::ScalarFunction;
 
 mod aggregate;
 pub(crate) mod argument_count;
+pub(crate) mod argument_types;
 pub(crate) mod common;
 pub(crate) mod datetime_utils;
 mod generator;

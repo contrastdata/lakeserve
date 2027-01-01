@@ -172,8 +172,13 @@ impl PlanResolver<'_> {
                         "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: \"{name}\"."
                     )));
                 }
-                let arguments =
-                    self.cast_string_arguments(&canonical_function_name, arguments, None, schema)?;
+                let arguments = self.cast_arguments(
+                    &canonical_function_name,
+                    arguments,
+                    &argument_display_names,
+                    None,
+                    schema,
+                )?;
                 // The values that such a function orders are those of a whole partition, so that the
                 // order of the window is free for them.
                 let (within_group, sorts, window_frame) = match within_group {
