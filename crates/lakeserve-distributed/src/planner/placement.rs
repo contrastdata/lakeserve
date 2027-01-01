@@ -13,11 +13,11 @@ use std::sync::Arc;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, plan_err};
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::ExecutionPlan;
 use lakeserve_common_datafusion::scan::{
-    MAX_PLANNED_FILES, PlannedReads, Steered, is_scoped_store_url,
+    MAX_PLANNED_FILES, PlannedReads, Steered, is_scoped_store_url, parquet_scan,
 };
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_mesh::WorkerInfo;
@@ -33,7 +33,7 @@ use super::split::{
 };
 use super::write::writer_partitions;
 use super::{StagePlanner, Weighing, whole_or_spread};
-use crate::parts::free_scans;
+use crate::parts::{free_scans, reads_in_any_order};
 
 /// A task ships what planning read of its files only within this many bytes, which a lookup that
 /// planning narrowed to a few files stays within.
@@ -416,8 +416,9 @@ impl StagePlanner<'_> {
     /// The leaf stage with each partitioned scan reading only the assigned splits, in
     /// `scan_partitions_per_core` partitions per core of the worker, or one per core in a stage
     /// that writes, dividing splits at row groups to fill them; or, if it reads bucket groups, in
-    /// its groups with those of other workers empty. A scan whose partitions the plan fixes, such
-    /// as the build side of a collected join, keeps as many as it was planned with.
+    /// its groups with those of other workers empty. A scan that the stage repeats is read in up to
+    /// as many partitions, its files as planned. A scan whose partitions the plan fixes, such as
+    /// the input of a partitioned join, keeps as many as it was planned with.
     ///
     /// A writing stage's writers take its rows round-robin from all of the scan's partitions at
     /// once, and each partition holds the bytes and pages of the row group it decodes, which no
@@ -452,10 +453,20 @@ impl StagePlanner<'_> {
         Arc::clone(stage)
             .transform_up(|node| {
                 let id = node_id(&node);
+                let free = free.iter().any(|free| Arc::ptr_eq(free, &node));
                 let Some(scan) = partitioned.iter().find(|scan| scan.node == id) else {
-                    return Ok(Transformed::no(node));
+                    // A scan that the stage repeats waits for its store file after file, as one
+                    // it splits does, and reads as many files at once.
+                    let wider = match parquet_scan(&node) {
+                        Some((config, _)) if free => in_more_groups(config, partitions),
+                        _ => None,
+                    };
+                    return Ok(match wider {
+                        Some(config) => Transformed::yes(DataSourceExec::from_data_source(config)),
+                        None => Transformed::no(node),
+                    });
                 };
-                let partitions = match free.iter().any(|free| Arc::ptr_eq(free, &node)) {
+                let partitions = match free {
                     true => partitions,
                     false => scan.config.file_groups.len().max(1),
                 };
@@ -480,6 +491,31 @@ impl StagePlanner<'_> {
             })
             .map(|t| t.data)
     }
+}
+
+/// `config` with its files, or ranges of files, in up to `groups` file groups of similar size;
+/// `None` if it has as many groups already or no file to put in another, or if its groups keep an
+/// order, a partitioning or a limit.
+fn in_more_groups(config: &FileScanConfig, groups: usize) -> Option<FileScanConfig> {
+    let files = scan_files(config);
+    let filled = config.file_groups.iter().filter(|g| !g.is_empty()).count();
+    if filled >= groups || files.len() <= filled || !reads_in_any_order(config) {
+        return None;
+    }
+    let splits = files
+        .into_iter()
+        .map(|file| Split {
+            file: file.clone(),
+            range: 0,
+            bytes: file.effective_size(),
+            columns: Arc::new([]),
+        })
+        .collect();
+    Some(
+        FileScanConfigBuilder::from(config.clone())
+            .with_file_groups(group_splits(splits, groups))
+            .build(),
+    )
 }
 
 /// What placement assigns to one worker: a split, or the splits of a bucket group of every scan.

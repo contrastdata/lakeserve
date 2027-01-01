@@ -18,6 +18,8 @@ pub(crate) mod portability;
 mod qualify;
 mod runtime_filters;
 mod split;
+#[cfg(test)]
+mod split_build_worker_tests;
 mod spread;
 mod stages;
 mod steering;

@@ -892,6 +892,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   planned without running its filter first. Planning does that to estimate joins and groups, which
   such a query has none of. Nor does it read column values or statistics files for estimates.
 
+- On a cluster, an inner join of a large table with small ones uses every worker also when the large
+  table is on the build side, as it is when filters leave few of its rows. One worker used to read
+  all of the large table, or each of them did. Its files are now split between the workers, and each
+  reads the small tables whole. Such tables are also read in more parts at once, which shortens the
+  first read of many files from object storage. On TPC-DS the 12 queries with such joins take 5% less
+  time when first run, and up to 18% less. See
+  [Join distribution](docs/performance-tuning.md#join-distribution).
+
 - The first query over a table on a local disk takes less time on a server with many cores. Its
   scan reads each row group in many small parts at once, and a volume that serves a limited number
   of reads a second, such as a general-purpose EBS volume, was busy with them long before its

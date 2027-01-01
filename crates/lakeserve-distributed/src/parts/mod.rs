@@ -711,7 +711,7 @@ fn chosen(group: &FileGroup) -> bool {
 
 /// Whether the scan of `config` promises neither an order nor a partitioning, which its file
 /// groups would have to keep, and applies no limit, which each part would apply on its own.
-fn reads_in_any_order(config: &FileScanConfig) -> bool {
+pub(crate) fn reads_in_any_order(config: &FileScanConfig) -> bool {
     !config.preserve_order
         && config.output_ordering.is_empty()
         && config.output_partitioning.is_none()

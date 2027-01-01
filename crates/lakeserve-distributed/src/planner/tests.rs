@@ -603,6 +603,59 @@ async fn workers_read_whole_bucket_groups_of_every_scan_of_a_join() {
     assert_eq!(placed, [1; 8], "every group is read once, of both scans");
 }
 
+/// Each stream of a cold scan waits for its store one file after another, so a scan that every
+/// worker reads whole is read in as many as one split between them.
+#[tokio::test]
+async fn a_repeated_scan_is_read_in_as_many_partitions_as_a_split_one() {
+    let workers = [worker("a", 4), worker("b", 4)];
+    let options = DistributedOptions {
+        single_worker_threshold: 0,
+        ..Default::default()
+    };
+    let mut planner = planner(&workers, &options).await;
+    let few = files_of("few", 3, 1 << 20);
+    let repeated = files_of("repeated", 40, 1 << 20);
+    let bucketed = bucketed_scan("bucketed", 2);
+    let fact = files_of("fact", 40, 8 << 20);
+    let mut plan = Arc::clone(&fact);
+    for build in [&few, &repeated, &bucketed] {
+        plan = hash_join(
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(build))),
+            plan,
+            JoinType::Inner,
+            PartitionMode::CollectLeft,
+        )
+        .build_exec()
+        .unwrap();
+    }
+    let Some(StagePlan::Leaf { plan, partitioned }) = planner.stage_plan(&plan).unwrap() else {
+        panic!("collected joins of scans are a leaf stage");
+    };
+    let assignments = planner.place_leaf(&partitioned, false);
+    assert_eq!(assignments.len(), 2);
+    for assignment in assignments {
+        let task = planner.with_splits(plan, &partitioned, assignment).unwrap();
+        check_plan_tree_sanity(&task, &ConfigOptions::default().optimizer).unwrap();
+        let scans = scan_groups(&task);
+        let of = |table: &str| -> &Vec<Vec<String>> {
+            let reads =
+                |scan: &&Vec<Vec<String>>| scan.iter().flatten().any(|f| f.starts_with(table));
+            scans.iter().find(reads).unwrap()
+        };
+        assert_eq!(of("fact").len(), 4 * options.scan_partitions_per_core);
+        assert_eq!(of("repeated").len(), 4 * options.scan_partitions_per_core);
+        // Every file of it once, and no more groups than files.
+        let mut read: Vec<_> = of("repeated").iter().flatten().collect();
+        read.sort();
+        read.dedup();
+        assert_eq!(read.len(), 40);
+        assert_eq!(of("repeated").iter().flatten().count(), 40);
+        assert_eq!(of("few").len(), 3);
+        // Groups that hold the buckets of a key stay as they are.
+        assert_eq!(of("bucketed"), &scan_groups(&bucketed)[0]);
+    }
+}
+
 #[tokio::test]
 async fn stages_reading_bucket_groups_alongside_other_scans_stay_on_the_coordinator() {
     let workers = [worker("a", 4), worker("b", 4)];
@@ -1357,7 +1410,8 @@ async fn a_limit_skips_learning_but_does_not_spend_switching_savings_twice() {
 }
 
 /// Two files in one bucket group always travel together. A second nonempty group
-/// lets the other worker take part and read a second copy of the build.
+/// lets the other worker take part and read a second copy of the build. The join keeps its probe
+/// side's rows, so that only the build can be repeated.
 #[test]
 fn only_a_leaf_with_several_units_can_repeat_its_build() {
     let workers = [worker("a", 4), worker("b", 4)];
@@ -1367,7 +1421,7 @@ fn only_a_leaf_with_several_units_can_repeat_its_build() {
         let join = hash_join(
             Arc::clone(&build),
             probe,
-            JoinType::Inner,
+            JoinType::Right,
             PartitionMode::CollectLeft,
         )
         .build()
@@ -1421,17 +1475,25 @@ async fn a_small_join_spreads_only_when_it_can_divide_the_work() {
     // One probe range cannot make another copy of the large build. Keep the
     // ordinary estimate. With two probe ranges the extra copy matters.
     check(
-        join(Arc::clone(&large), Arc::clone(&small), JoinType::Inner),
+        join(Arc::clone(&large), Arc::clone(&small), JoinType::Right),
         &large,
         false,
     );
     let pair = files_of("pair", 2, 1 << 20);
     read_by_owners(&placer, &pair);
     check(
-        join(Arc::clone(&large), pair, JoinType::Inner),
+        join(Arc::clone(&large), Arc::clone(&pair), JoinType::Right),
         &large,
         true,
     );
+    // An inner join can split its larger side, whichever it is, and repeat the small one.
+    for probe in [&small, &pair] {
+        check(
+            join(Arc::clone(&large), Arc::clone(probe), JoinType::Inner),
+            probe,
+            false,
+        );
+    }
     // Preserving the build splits that side instead. Only the small scan repeats.
     check(
         join(Arc::clone(&large), Arc::clone(&small), JoinType::LeftSemi),

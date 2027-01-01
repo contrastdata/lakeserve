@@ -238,6 +238,27 @@ impl StageInputs<'_> {
             .all(|scan| !self.replicated.contains(&scan.node))
     }
 
+    /// The bytes a worker would decode to read whole the split scans from the `from`th on.
+    fn split_bytes(&mut self, from: usize) -> u64 {
+        self.partitioned[from..]
+            .iter_mut()
+            .map(|scan| {
+                *scan
+                    .bytes
+                    .get_or_insert_with(|| whole_scan_bytes(scan.config))
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The files, or ranges of files, of the split scans from the `from`th on.
+    fn split_units(&self, from: usize) -> usize {
+        self.partitioned[from..]
+            .iter()
+            .flat_map(|scan| scan.config.file_groups.iter())
+            .map(|group| group.len())
+            .sum()
+    }
+
     /// Whether the split scans have files, without which a leaf stage would have no tasks.
     pub(super) fn has_files(&self) -> bool {
         self.partitioned
@@ -258,6 +279,8 @@ pub(super) struct ExtensionScan<'a> {
 pub(super) struct PartitionedScan<'a> {
     pub(super) node: usize,
     pub(super) config: &'a FileScanConfig,
+    /// The bytes that decoding it whole takes ([`whole_scan_bytes`]), once a join asked.
+    bytes: Option<u64>,
 }
 
 /// The count of the bucket groups that every scan of `partitioned` reads, `Some(None)` if none
@@ -437,6 +460,7 @@ pub(super) fn leaf_qualifies<'a>(
                     inputs.partitioned.push(PartitionedScan {
                         node: node_id(plan),
                         config,
+                        bytes: None,
                     });
                     true
                 }
@@ -543,7 +567,12 @@ fn collected_join_qualifies<'a>(
     let build_repeatable =
         join_type.is_none_or(|t| build_side_not_preserved(&t)) && replicated(build, &mut tried);
     if build_repeatable && split_side(probe, &mut tried) {
-        *inputs = tried;
+        *inputs = match join_type {
+            Some(JoinType::Inner) => {
+                split_build_instead(plan, inputs, &mut tried, split_side).unwrap_or(tried)
+            }
+            _ => tried,
+        };
         return true;
     }
     let first = tried.refused;
@@ -582,6 +611,50 @@ fn collected_join_qualifies<'a>(
         }
         _ => inputs.refuse(Reason::Operator, plan),
     }
+}
+
+/// What a leaf stage of the inner join `plan` reads if it splits the build side and every worker
+/// reads the probe side whole, where that leaves a worker less to decode than `probe_split`, which
+/// splits the probe side.
+///
+/// The optimizer collects the side with fewer rows, which its joins with filtered dimensions can
+/// make that of the fact table: the probe side is then a dimension, often of one file. Split,
+/// it would run the stage on one worker, or have each worker read the whole fact table. Either
+/// side of an inner join can be the one split: the union of the workers' matches is the same.
+/// What a worker decodes is what the stage repeats and its part of what the stage splits, and
+/// the two placements read the same scans, so the one that repeats less is the better on any
+/// number of workers, cold or cached.
+fn split_build_instead<'a>(
+    plan: &'a Arc<dyn ExecutionPlan>,
+    inputs: &StageInputs<'a>,
+    probe_split: &mut StageInputs<'a>,
+    split_side: fn(&'a Arc<dyn ExecutionPlan>, &mut StageInputs<'a>) -> bool,
+) -> Option<StageInputs<'a>> {
+    // The groups of bucketed scans, and exchanges, divide more than one scan at once.
+    let leaf = |inputs: &StageInputs<'_>| {
+        inputs.exchanges.is_empty()
+            && inputs.extensions.is_empty()
+            && key_groups(&inputs.partitioned) == Some(None)
+    };
+    if !leaf(probe_split) || matches!(plan.output_partitioning(), Partitioning::KeyGrouped(_)) {
+        return None;
+    }
+    let children = plan.children();
+    let (build, probe) = (children[0], children[1]);
+    let before = inputs.partitioned.len();
+    // Splitting the build side repeats at least what is split now.
+    let repeated = probe_split.replicated_bytes - inputs.replicated_bytes;
+    if probe_split.split_bytes(before) >= repeated {
+        return None;
+    }
+    let mut build_split = inputs.clone();
+    (split_side(without_coalesce(build), &mut build_split)
+        && replicated(probe, &mut build_split)
+        && leaf(&build_split)
+        && build_split.disjoint()
+        && build_split.split_units(before) > 1
+        && build_split.replicated_bytes < probe_split.replicated_bytes)
+        .then_some(build_split)
 }
 
 /// Whether a stage that runs `repeated` whole on every worker and splits `split` between them
@@ -1067,6 +1140,116 @@ mod tests {
             assert_eq!(split, [built]);
             assert_eq!(inputs.replicated.len(), 1);
         }
+    }
+
+    /// The scans of `plan`, a leaf stage, that it splits between the workers, and those that every
+    /// worker reads whole.
+    fn split_and_repeated(plan: &Arc<dyn ExecutionPlan>) -> (Vec<usize>, Vec<usize>) {
+        let mut inputs = StageInputs::default();
+        assert!(leaf_qualifies(plan, &mut inputs));
+        let split = inputs.partitioned.iter().map(|scan| scan.node).collect();
+        (split, inputs.replicated)
+    }
+
+    /// `join_type` of `build`, which every worker of a stage collects, and `probe`.
+    fn collected(
+        build: &Arc<dyn ExecutionPlan>,
+        probe: &Arc<dyn ExecutionPlan>,
+        join_type: JoinType,
+    ) -> Arc<dyn ExecutionPlan> {
+        hash_join(
+            Arc::clone(build),
+            Arc::clone(probe),
+            join_type,
+            PartitionMode::CollectLeft,
+        )
+        .build_exec()
+        .unwrap()
+    }
+
+    #[test]
+    fn an_inner_join_splits_the_side_that_leaves_a_worker_less_to_read() {
+        let fact = sized_scan(&["fact/0.parquet", "fact/1.parquet"], 1 << 30);
+        let [a, b, c] = ["a.parquet", "b.parquet", "c.parquet"].map(|d| sized_scan(&[d], 1000));
+        let [fact_id, a_id, b_id, c_id] = [&fact, &a, &b, &c].map(node_id);
+        fn inner(
+            build: &Arc<dyn ExecutionPlan>,
+            probe: &Arc<dyn ExecutionPlan>,
+        ) -> Arc<dyn ExecutionPlan> {
+            collected(build, probe, JoinType::Inner)
+        }
+        // Whichever side it is on, and however many joins are above it.
+        assert_eq!(
+            split_and_repeated(&inner(&a, &fact)),
+            (vec![fact_id], vec![a_id])
+        );
+        assert_eq!(
+            split_and_repeated(&inner(&fact, &a)),
+            (vec![fact_id], vec![a_id])
+        );
+        let chain = inner(&inner(&inner(&a, &fact), &b), &c);
+        let (split, repeated) = split_and_repeated(&chain);
+        assert_eq!(split, [fact_id]);
+        assert_eq!(repeated, [a_id, b_id, c_id]);
+        // A join that a worker may only run with all of its build side repeats it.
+        for join_type in [JoinType::Right, JoinType::RightSemi, JoinType::RightAnti] {
+            let join = collected(&fact, &a, join_type);
+            assert_eq!(split_and_repeated(&join), (vec![a_id], vec![fact_id]));
+        }
+        // Of two sides as large, the probe side is split.
+        let same = sized_scan(&["same/0.parquet", "same/1.parquet"], 1 << 30);
+        let join = inner(&fact, &same);
+        assert_eq!(
+            split_and_repeated(&join),
+            (vec![node_id(&same)], vec![fact_id])
+        );
+        // A build side of one file or range keeps one worker busy, split or not.
+        let one = sized_scan(&["one.parquet"], 1 << 30);
+        let join = inner(&one, &a);
+        assert_eq!(split_and_repeated(&join), (vec![a_id], vec![node_id(&one)]));
+    }
+
+    #[test]
+    fn a_build_side_is_not_split_below_a_probe_side_no_worker_can_repeat() {
+        let fact = sized_scan(&["fact/0.parquet", "fact/1.parquet"], 1 << 30);
+        let small = sized_scan(&["a.parquet"], 1000);
+        let random: PhysicalExprRef = Arc::new(
+            datafusion::physical_expr::ScalarFunctionExpr::try_new(
+                datafusion::functions::math::random(),
+                vec![],
+                &small.schema(),
+                Arc::new(datafusion::config::ConfigOptions::default()),
+            )
+            .unwrap(),
+        );
+        let key: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        let volatile: Arc<dyn ExecutionPlan> = Arc::new(
+            datafusion::physical_plan::projection::ProjectionExec::try_new(
+                vec![(key, "a".to_string()), (random, "r".to_string())],
+                Arc::clone(&small),
+            )
+            .unwrap(),
+        );
+        let join = collected(&fact, &volatile, JoinType::Inner);
+        assert_eq!(
+            split_and_repeated(&join),
+            (vec![node_id(&small)], vec![node_id(&fact)])
+        );
+        // One scan read on both sides would be both split and read whole.
+        let other = sized_scan(&["b/0.parquet", "b/1.parquet"], 1000);
+        let probe = collected(&small, &other, JoinType::Inner);
+        let build = collected(&small, &fact, JoinType::Inner);
+        let join = collected(&build, &probe, JoinType::Inner);
+        let mut inputs = StageInputs::default();
+        assert!(leaf_qualifies(&join, &mut inputs) && inputs.disjoint());
+        let twice = collected(
+            &fact,
+            &collected(&fact, &other, JoinType::Inner),
+            JoinType::Inner,
+        );
+        let mut inputs = StageInputs::default();
+        assert!(leaf_qualifies(&twice, &mut inputs) && inputs.disjoint());
+        assert_eq!(inputs.partitioned[0].node, node_id(&other));
     }
 
     #[test]
