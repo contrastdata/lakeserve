@@ -4202,6 +4202,40 @@
               }
             },
             {
+              "name": "InsertBranch",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Insert)"
+                  },
+                  {
+                    "nonTerminal": "Either(Keyword(Into), Keyword(Overwrite))"
+                  },
+                  {
+                    "nonTerminal": "Option(Keyword(Table))"
+                  },
+                  {
+                    "nonTerminal": "ObjectName"
+                  },
+                  {
+                    "nonTerminal": "Option(PartitionClause)"
+                  },
+                  {
+                    "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Not), Keyword(Exists)))"
+                  },
+                  {
+                    "nonTerminal": "Option(Either(Tuple(Keyword(By), Keyword(Name)), IdentList))"
+                  },
+                  {
+                    "nonTerminal": "FromFirstBody"
+                  },
+                  {
+                    "nonTerminal": "Vector(QueryModifier)"
+                  }
+                ]
+              }
+            },
+            {
               "name": "InsertDirectoryDestination",
               "node": {
                 "choice": [
@@ -11149,6 +11183,9 @@
                     "sequence": [
                       {
                         "nonTerminal": "Query"
+                      },
+                      {
+                        "nonTerminal": "Vector(InsertBranch)"
                       }
                     ]
                   },
@@ -14308,6 +14345,14 @@
               "node": {
                 "zeroOrMore": {
                   "nonTerminal": "HintClause"
+                }
+              }
+            },
+            {
+              "name": "Vector(InsertBranch)",
+              "node": {
+                "zeroOrMore": {
+                  "nonTerminal": "InsertBranch"
                 }
               }
             },
