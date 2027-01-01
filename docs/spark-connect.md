@@ -194,10 +194,12 @@ only in the DataFrame API and have no tests.
 | `listFunctions`, `getFunction`, `functionExists` | Stable | |
 | `createTable`, `createExternalTable` | Stable | |
 | `dropTempView`, `dropGlobalTempView` | Stable | |
+| `dropTable`, `dropView`, `createDatabase`, `dropDatabase`, `truncateTable`, `analyzeTable` | Stable | As the SQL statements. |
+| `getTableProperties`, `getCreateTableString` | Stable | The latter without `asSerde`. |
 | `refreshTable` | Stable | Drops what the server holds of the table's metadata. |
-| `dropTable`, `dropView`, `createDatabase`, `dropDatabase`, `truncateTable` | Not implemented | Always rejected; use the SQL statements. |
-| `listPartitions`, `getTableProperties`, `getCreateTableString`, `analyzeTable`, `recoverPartitions`, `refreshByPath` | Not implemented | Always rejected. |
-| `cacheTable`, `uncacheTable`, `isCached`, `clearCache` | Not implemented | Always rejected. |
+| `refreshByPath` | Stable | Queries of files at the path see new ones at once. |
+| `listPartitions`, `recoverPartitions` | Not implemented | Always rejected. |
+| `cacheTable`, `uncacheTable`, `isCached`, `clearCache` | Stable | Without an effect on reads: the server decides what it holds in memory. `isCached` tells what the session asked for. |
 
 ## AnalyzePlan requests
 

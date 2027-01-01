@@ -110,7 +110,7 @@ impl CatalogManager {
         &self,
         view: &str,
         options: DropTemporaryViewOptions,
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<bool> {
         let DropTemporaryViewOptions { if_exists } = options;
         self.global_temporary_views.drop_view(view, if_exists)
     }
@@ -119,7 +119,7 @@ impl CatalogManager {
         &self,
         view: &str,
         options: DropTemporaryViewOptions,
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<bool> {
         let DropTemporaryViewOptions { if_exists } = options;
         self.temporary_views.drop_view(view, if_exists)
     }

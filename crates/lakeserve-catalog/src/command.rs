@@ -958,15 +958,15 @@ impl CatalogCommand {
                 is_global,
                 options,
             } => {
-                if is_global {
-                    manager.drop_global_temporary_view(&view, options).await?;
+                let existed = if is_global {
+                    manager.drop_global_temporary_view(&view, options).await?
                 } else {
                     manager
                         .forget_cached_table(std::slice::from_ref(&view))
                         .await?;
-                    manager.drop_temporary_view(&view, options).await?;
-                }
-                display.bools().to_record_batch(vec![true])?
+                    manager.drop_temporary_view(&view, options).await?
+                };
+                display.bools().to_record_batch(vec![existed])?
             }
             CatalogCommand::DropSessionVariable { name, if_exists } => {
                 manager.session_variables().remove(&name, if_exists)?;

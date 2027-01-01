@@ -321,6 +321,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
   these casts returned an unrelated value.
 
+- `spark.catalog.dropTempView` and `dropGlobalTempView` return `False` when there is no such view.
+  They failed.
+
 - `make_dt_interval` reaches the whole range of an interval. It was NULL from about 4,000 years on. Out
   of the range it fails.
 
@@ -807,8 +810,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
-
-
 - Iceberg writes take `snapshot-property.<key>` as an option or, for a whole session, as
   `spark.sql.iceberg.snapshot-property.<key>`, and add it to the snapshot's summary. The session
   settings `spark.sql.iceberg.distribution-mode`, `compression-codec`, `compression-level`,
@@ -848,6 +849,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Casts of a `VARIANT`, `variant_get` and `try_variant_get` to arrays, maps and structs, which were
   refused, and from strings: `try_variant_get(v, '$.s', 'INT')` of `"12"` was `NULL`. A value that does
   not fit fails with `INVALID_VARIANT_CAST`.
+
+- The methods of [`spark.catalog`](docs/spark-connect.md#catalog-api) that are new in PySpark 4.2:
+  `dropTable`, `dropView`, `createDatabase`, `dropDatabase`, `truncateTable`, `analyzeTable`,
+  `getTableProperties` and `getCreateTableString`. `refreshByPath`, `cacheTable`, `uncacheTable`,
+  `isCached` and `clearCache` work too.
 
 - `GROUP BY session_window(ts, '5 minutes')`, which groups rows that follow each other within a gap. The
   gap can depend on the row. It was rejected as not implemented.

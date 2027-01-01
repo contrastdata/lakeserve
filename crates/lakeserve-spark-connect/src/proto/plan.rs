@@ -211,9 +211,7 @@ impl RelationNode {
                             options,
                         } = x;
                         spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
-                            name: from_ast_object_name(parse_object_name(
-                                unparsed_identifier.as_str(),
-                            )?)?,
+                            name: object_name(&unparsed_identifier)?,
                             temporal: None,
                             sample: None,
                             options: options.into_iter().collect(),
@@ -1028,7 +1026,7 @@ impl RelationNode {
                     function_name,
                     arguments,
                 } = function;
-                let name = from_ast_object_name(parse_object_name(function_name.as_str())?)?;
+                let name = object_name(&function_name)?;
                 let mut positional = vec![];
                 let mut named = vec![];
                 for argument in arguments {
@@ -1267,6 +1265,19 @@ impl RelationNode {
     }
 }
 
+/// The name that a string of the client spells, which may be qualified and quoted.
+fn object_name(name: &str) -> SparkResult<spec::ObjectName> {
+    Ok(from_ast_object_name(parse_object_name(name)?)?)
+}
+
+/// `name` in `database`, where it is one plain part, or what it spells without a database.
+fn name_in(database: Option<String>, name: String) -> SparkResult<spec::ObjectName> {
+    match database {
+        Some(database) => Ok(object_name(&database)?.child(name)),
+        None => object_name(&name),
+    }
+}
+
 impl TryFrom<Catalog> for spec::CommandNode {
     type Error = SparkError;
 
@@ -1281,7 +1292,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::SetCurrentDatabase(x) => {
                 let sc::SetCurrentDatabase { db_name } = x;
                 Ok(spec::CommandNode::SetCurrentDatabase {
-                    database: from_ast_object_name(parse_object_name(&db_name)?)?,
+                    database: object_name(&db_name)?,
                 })
             }
             CatType::ListDatabases(x) => {
@@ -1294,18 +1305,14 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::ListTables(x) => {
                 let sc::ListTables { db_name, pattern } = x;
                 Ok(spec::CommandNode::ListTables {
-                    database: db_name
-                        .map(|x| from_ast_object_name(parse_object_name(x.as_str())?))
-                        .transpose()?,
+                    database: db_name.as_deref().map(object_name).transpose()?,
                     pattern,
                 })
             }
             CatType::ListFunctions(x) => {
                 let sc::ListFunctions { db_name, pattern } = x;
                 Ok(spec::CommandNode::ListFunctions {
-                    database: db_name
-                        .map(|x| from_ast_object_name(parse_object_name(x.as_str())?))
-                        .transpose()?,
+                    database: db_name.as_deref().map(object_name).transpose()?,
                     pattern,
                 })
             }
@@ -1314,18 +1321,13 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     table_name,
                     db_name,
                 } = x;
-                let table = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(table_name)
-                    }
-                    None => from_ast_object_name(parse_object_name(table_name.as_str())?)?,
-                };
+                let table = name_in(db_name, table_name)?;
                 Ok(spec::CommandNode::ListColumns { table })
             }
             CatType::GetDatabase(x) => {
                 let sc::GetDatabase { db_name } = x;
                 Ok(spec::CommandNode::GetDatabase {
-                    database: from_ast_object_name(parse_object_name(db_name.as_str())?)?,
+                    database: object_name(&db_name)?,
                 })
             }
             CatType::GetTable(x) => {
@@ -1333,12 +1335,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     table_name,
                     db_name,
                 } = x;
-                let table = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(table_name)
-                    }
-                    None => from_ast_object_name(parse_object_name(table_name.as_str())?)?,
-                };
+                let table = name_in(db_name, table_name)?;
                 Ok(spec::CommandNode::GetTable { table })
             }
             CatType::GetFunction(x) => {
@@ -1347,9 +1344,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     db_name,
                 } = x;
                 let function = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(function_name)
-                    }
+                    Some(x) => object_name(&x)?.child(function_name),
                     None => spec::ObjectName::bare(function_name),
                 };
                 Ok(spec::CommandNode::GetFunction { function })
@@ -1357,7 +1352,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::DatabaseExists(x) => {
                 let sc::DatabaseExists { db_name } = x;
                 Ok(spec::CommandNode::DatabaseExists {
-                    database: from_ast_object_name(parse_object_name(db_name.as_str())?)?,
+                    database: object_name(&db_name)?,
                 })
             }
             CatType::TableExists(x) => {
@@ -1365,12 +1360,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     table_name,
                     db_name,
                 } = x;
-                let table = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(table_name)
-                    }
-                    None => from_ast_object_name(parse_object_name(table_name.as_str())?)?,
-                };
+                let table = name_in(db_name, table_name)?;
                 Ok(spec::CommandNode::TableExists { table })
             }
             CatType::FunctionExists(x) => {
@@ -1378,12 +1368,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     function_name,
                     db_name,
                 } = x;
-                let function = match db_name {
-                    Some(x) => {
-                        from_ast_object_name(parse_object_name(x.as_str())?)?.child(function_name)
-                    }
-                    None => from_ast_object_name(parse_object_name(function_name.as_str())?)?,
-                };
+                let function = name_in(db_name, function_name)?;
                 Ok(spec::CommandNode::FunctionExists { function })
             }
             CatType::CreateExternalTable(x) => {
@@ -1403,7 +1388,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     .map(table_column_definition_from_field)
                     .collect();
                 Ok(spec::CommandNode::CreateTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                     definition: spec::TableDefinition {
                         external: true,
                         columns,
@@ -1441,7 +1426,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     .map(table_column_definition_from_field)
                     .collect();
                 Ok(spec::CommandNode::CreateTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                     definition: spec::TableDefinition {
                         external: false,
                         columns,
@@ -1465,7 +1450,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                 Ok(spec::CommandNode::DropTemporaryView {
                     view: view_name.into(),
                     is_global: false,
-                    if_exists: false,
+                    if_exists: true,
                 })
             }
             CatType::DropGlobalTempView(x) => {
@@ -1479,13 +1464,13 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::RecoverPartitions(x) => {
                 let sc::RecoverPartitions { table_name } = x;
                 Ok(spec::CommandNode::RecoverPartitions {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                 })
             }
             CatType::IsCached(x) => {
                 let sc::IsCached { table_name } = x;
                 Ok(spec::CommandNode::IsCached {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                 })
             }
             CatType::CacheTable(x) => {
@@ -1496,7 +1481,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                 let storage_level: Option<spec::StorageLevel> =
                     storage_level.map(|s| s.try_into()).transpose()?;
                 Ok(spec::CommandNode::CacheTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                     lazy: false,
                     storage_level,
                     query: None,
@@ -1505,7 +1490,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::UncacheTable(x) => {
                 let sc::UncacheTable { table_name } = x;
                 Ok(spec::CommandNode::UncacheTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                     if_exists: false,
                 })
             }
@@ -1516,7 +1501,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::RefreshTable(x) => {
                 let sc::RefreshTable { table_name } = x;
                 Ok(spec::CommandNode::RefreshTable {
-                    table: from_ast_object_name(parse_object_name(table_name.as_str())?)?,
+                    table: object_name(&table_name)?,
                 })
             }
             CatType::RefreshByPath(x) => {
@@ -1537,26 +1522,105 @@ impl TryFrom<Catalog> for spec::CommandNode {
                 let sc::ListCatalogs { pattern } = x;
                 Ok(spec::CommandNode::ListCatalogs { pattern })
             }
-            CatType::DropTable(_) => Err(SparkError::unsupported("drop table")),
-            CatType::DropView(_) => Err(SparkError::unsupported("drop view")),
-            CatType::CreateDatabase(_) => Err(SparkError::unsupported("create database")),
-            CatType::DropDatabase(_) => Err(SparkError::unsupported("drop database")),
+            CatType::DropTable(x) => {
+                let sc::DropTable {
+                    table_name,
+                    if_exists,
+                    purge,
+                } = x;
+                Ok(spec::CommandNode::DropTable {
+                    table: object_name(&table_name)?,
+                    if_exists,
+                    purge,
+                })
+            }
+            CatType::DropView(x) => {
+                let sc::DropView {
+                    view_name,
+                    if_exists,
+                } = x;
+                Ok(spec::CommandNode::DropView {
+                    view: object_name(&view_name)?,
+                    if_exists,
+                })
+            }
+            CatType::CreateDatabase(x) => {
+                let sc::CreateDatabase {
+                    db_name,
+                    if_not_exists,
+                    mut properties,
+                } = x;
+                // Spark keeps these two apart from the properties, as `CREATE DATABASE` does.
+                let comment = properties.remove("comment");
+                let location = properties.remove("location");
+                Ok(spec::CommandNode::CreateDatabase {
+                    database: object_name(&db_name)?,
+                    definition: spec::DatabaseDefinition {
+                        if_not_exists,
+                        comment,
+                        location,
+                        properties: properties.into_iter().collect(),
+                    },
+                })
+            }
+            CatType::DropDatabase(x) => {
+                let sc::DropDatabase {
+                    db_name,
+                    if_exists,
+                    cascade,
+                } = x;
+                Ok(spec::CommandNode::DropDatabase {
+                    database: object_name(&db_name)?,
+                    if_exists,
+                    cascade,
+                })
+            }
             CatType::ListPartitions(_) => Err(SparkError::unsupported("list partitions")),
             CatType::ListViews(x) => {
                 let sc::ListViews { db_name, pattern } = x;
                 Ok(spec::CommandNode::ListViews {
-                    database: db_name
-                        .map(|x| from_ast_object_name(parse_object_name(x.as_str())?))
-                        .transpose()?,
+                    database: db_name.as_deref().map(object_name).transpose()?,
                     pattern,
                 })
             }
-            CatType::GetTableProperties(_) => Err(SparkError::unsupported("get table properties")),
-            CatType::GetCreateTableString(_) => {
-                Err(SparkError::unsupported("get create table string"))
+            CatType::GetTableProperties(x) => {
+                let sc::GetTableProperties { table_name } = x;
+                Ok(spec::CommandNode::ShowTableProperties {
+                    table: object_name(&table_name)?,
+                    property: None,
+                })
             }
-            CatType::TruncateTable(_) => Err(SparkError::unsupported("truncate table")),
-            CatType::AnalyzeTable(_) => Err(SparkError::unsupported("analyze table")),
+            CatType::GetCreateTableString(x) => {
+                let sc::GetCreateTableString {
+                    table_name,
+                    as_serde,
+                } = x;
+                if as_serde {
+                    return Err(SparkError::unsupported("SHOW CREATE TABLE ... AS SERDE"));
+                }
+                Ok(spec::CommandNode::ShowCreateTable {
+                    table: object_name(&table_name)?,
+                })
+            }
+            CatType::TruncateTable(x) => {
+                let sc::TruncateTable { table_name } = x;
+                Ok(spec::CommandNode::TruncateTable {
+                    table: object_name(&table_name)?,
+                })
+            }
+            CatType::AnalyzeTable(x) => {
+                let sc::AnalyzeTable {
+                    table_name,
+                    no_scan,
+                } = x;
+                Ok(spec::CommandNode::AnalyzeTable {
+                    table: object_name(&table_name)?,
+                    partition: vec![],
+                    for_columns: false,
+                    columns: vec![],
+                    no_scan,
+                })
+            }
         }
     }
 }
@@ -1660,7 +1724,7 @@ impl TryFrom<WriteOperation> for spec::Write {
                     table_name,
                     save_method,
                 } = table;
-                let table = from_ast_object_name(parse_object_name(table_name.as_str())?)?;
+                let table = object_name(&table_name)?;
                 let save_method = TableSaveMethod::try_from(save_method).required("save method")?;
                 let save_method = match save_method {
                     TableSaveMethod::Unspecified => {
@@ -1709,7 +1773,7 @@ impl TryFrom<WriteOperationV2> for spec::WriteTo {
             return Err(SparkError::unsupported("write schema evolution"));
         }
         let input = input.required("input")?.try_into()?;
-        let table = from_ast_object_name(parse_object_name(table_name.as_str())?)?;
+        let table = object_name(&table_name)?;
         let partitioning_columns = partitioning_columns
             .into_iter()
             .map(|x| x.try_into())
@@ -1763,7 +1827,7 @@ impl TryFrom<CreateDataFrameViewCommand> for spec::CommandNode {
             is_global,
             replace,
         } = command;
-        let name = from_ast_object_name(parse_object_name(&name)?)?;
+        let name = object_name(&name)?;
         let view = match name.parts() {
             [view] => view.clone(),
             _ => {
@@ -1955,7 +2019,7 @@ impl TryFrom<MergeIntoTableCommand> for spec::CommandNode {
             not_matched_by_source_actions,
             with_schema_evolution,
         } = command;
-        let target = from_ast_object_name(parse_object_name(target_table_name.as_str())?)?;
+        let target = object_name(&target_table_name)?;
         let source_table_plan = source_table_plan.required("source table plan")?;
         let merge_condition = merge_condition.required("merge condition")?;
         let source = spec::MergeSource::Query {

@@ -158,15 +158,17 @@ impl TemporaryViewManager {
         Ok(())
     }
 
-    pub fn drop_view(&self, name: &str, if_exists: bool) -> CatalogResult<()> {
+    /// Drops the view, if there is one, and returns whether there was.
+    pub fn drop_view(&self, name: &str, if_exists: bool) -> CatalogResult<bool> {
         let mut views = self.write()?;
-        if views.remove(&name.to_lowercase()).is_none() && !if_exists {
+        let existed = views.remove(&name.to_lowercase()).is_some();
+        if !existed && !if_exists {
             return Err(CatalogError::NotFound(
                 CatalogObject::TemporaryView,
                 name.to_string(),
             ));
         }
-        Ok(())
+        Ok(existed)
     }
 
     pub fn get_view(&self, name: &str) -> CatalogResult<Arc<TemporaryView>> {
