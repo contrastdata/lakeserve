@@ -334,6 +334,35 @@ fn regexp_replace(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     Ok(ScalarUDF::from(SparkRegex::new(SparkRegexKind::Replace)).call(arguments))
 }
 
+/// The value at an index that starts with one. Values that are all BINARY give a BINARY.
+fn elt(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
+    let elt = ScalarUDF::from(SparkElt::new());
+    let (index, values) = input.arguments.at_least_one()?;
+    let mut are_binary = !values.is_empty();
+    for value in &values {
+        are_binary &= value.get_type(schema)? == DataType::Binary;
+    }
+    if !are_binary {
+        return Ok(elt.call([vec![index], values].concat()));
+    }
+    // The function itself fails or gives NULL for an index without a value.
+    let texts = vec![lit(""); values.len()];
+    let other = cast(
+        elt.call([vec![index.clone()], texts].concat()),
+        DataType::Binary,
+    );
+    let branches = (1_i64..)
+        .zip(values)
+        .map(|(position, value)| (Box::new(lit(position)), Box::new(value)))
+        .collect();
+    Ok(expr::Expr::Case(expr::Case::new(
+        Some(Box::new(cast(index, DataType::Int64))),
+        branches,
+        Some(Box::new(other)),
+    )))
+}
+
 fn position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
         mut arguments,
@@ -612,7 +641,7 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("concat_ws", F::custom(concat_ws)),
         ("contains", F::custom(contains)),
         ("decode", F::custom(decode)),
-        ("elt", F::udf(SparkElt::new())),
+        ("elt", F::custom(elt)),
         ("encode", F::udf(SparkEncode::new())),
         ("endswith", F::custom(endswith)),
         ("find_in_set", F::binary(expr_fn::find_in_set)),

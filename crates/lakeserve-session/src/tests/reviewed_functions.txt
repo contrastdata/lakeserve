@@ -328,6 +328,7 @@ scalar spark_bin
 scalar spark_binary_lpad
 scalar spark_binary_rpad
 scalar spark_binary_substring
+scalar spark_binary_to_string
 scalar spark_bit_length
 scalar spark_bround
 scalar spark_ceil

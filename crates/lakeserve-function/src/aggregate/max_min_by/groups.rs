@@ -122,8 +122,11 @@ impl GroupsAccumulator for GroupedExtrema {
     ) -> Result<()> {
         let key = normalize(&values[1])?;
         self.winners.resize_with(total, || None);
+        // Logical nulls, so that a key of the NULL type counts as NULL too.
+        let nulls = key.logical_nulls();
         let rows = groups.iter().copied().enumerate().filter(|&(i, _)| {
-            key.is_valid(i) && filter.is_none_or(|f| f.is_valid(i) && f.value(i))
+            nulls.as_ref().is_none_or(|n| n.is_valid(i))
+                && filter.is_none_or(|f| f.is_valid(i) && f.value(i))
         });
         // With many rows per group, compare within the input batch first so
         // row encoding and payload copies are bounded by the batch's winners.

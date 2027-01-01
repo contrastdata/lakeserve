@@ -155,7 +155,7 @@
         }
       },
       "output": {
-        "failure": "error in DataFusion: Execution error: array_reverse does not support type 'Binary'."
+        "failure": "different result: expected [\"FECA\"], got [\"EFBFBDEFBFBD\"]"
       }
     },
     {

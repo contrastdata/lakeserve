@@ -523,6 +523,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
 
+- Functions of strings take `BINARY` columns of tables: `regexp_extract`, `instr`, `replace`, `split`,
+  `url_encode` and others. Sketch and bitmap aggregates of such columns can be merged and estimated.
+
+- `every`, `some`, `bool_and` and `bool_or` take strings, `map_contains_key` a number of another type
+  than the keys.
+
 - `date_trunc`, `sha2`, `encode`, `decode` and `variant_get` accept a column for the unit, length,
   character set or path. `sha2` with another length is NULL.
 

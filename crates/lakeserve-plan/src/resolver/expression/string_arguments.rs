@@ -1,5 +1,5 @@
 //! The casts that Spark adds to STRING arguments of arithmetic operators and of functions that take
-//! numbers or dates.
+//! numbers or dates, and to BINARY arguments of functions that take strings.
 //! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/AnsiStringPromotionTypeCoercion.scala>
 
 use arrow::datatypes::{DataType, Field};
@@ -17,6 +17,7 @@ enum Parameter {
     Double,
     Int,
     BigInt,
+    Boolean,
     /// The DECIMAL that Spark makes of a string where it takes any DECIMAL.
     Decimal,
 }
@@ -28,6 +29,7 @@ impl Parameter {
             Self::Double => DataType::Float64,
             Self::Int => DataType::Int32,
             Self::BigInt => DataType::Int64,
+            Self::Boolean => DataType::Boolean,
             Self::Decimal => DataType::Decimal128(38, 18),
         }
     }
@@ -68,8 +70,36 @@ fn function_argument(name: &str, index: usize, count: usize) -> Option<Parameter
         | ("add_months" | "left" | "lpad" | "repeat" | "right" | "rpad", 1)
         | ("slice" | "substr" | "substring", 1..) => Some(Int),
         ("char" | "chr", 0) | ("width_bucket", 3) => Some(BigInt),
+        ("any" | "bool_and" | "bool_or" | "count_if" | "every" | "some", 0) => Some(Boolean),
         _ => None,
     }
+}
+
+/// Whether the function `name` takes a STRING at `index`, to which Spark casts a BINARY. The functions
+/// that do so themselves, such as `upper`, are not here.
+fn takes_string(name: &str, index: usize) -> bool {
+    match name {
+        "contains" | "find_in_set" | "instr" | "levenshtein" | "locate" | "position" | "regexp"
+        | "regexp_count" | "regexp_extract" | "regexp_extract_all" | "regexp_like"
+        | "regexp_substr" | "rlike" | "split" | "strpos" => index < 2,
+        "regexp_replace" | "replace" | "sentences" | "split_part" => index < 3,
+        "date_format" | "to_char" | "to_varchar" => index == 1,
+        "quote" | "repeat" | "reverse" | "to_number" | "try_to_number" | "url_decode"
+        | "url_encode" => index == 0,
+        _ => false,
+    }
+}
+
+/// Whether the function `name` reads its BINARY arguments, such as sketches, only in Arrow's plain
+/// layout. The columns of a table can be views.
+fn reads_plain_binary(name: &str) -> bool {
+    ["bitmap_", "hll_", "kll_", "st_", "theta_", "tuple_"]
+        .iter()
+        .any(|family| name.starts_with(family))
+        || matches!(
+            name,
+            "concat" | "count_min_sketch" | "elt" | "overlay" | "||"
+        )
 }
 
 /// The types that the operator `name` takes instead of `left` and `right`, one or both of them
@@ -105,6 +135,13 @@ fn operand_types(
     }
 }
 
+pub(super) fn is_binary(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
 impl PlanResolver<'_> {
     /// `arguments` of the built-in function or operator `name` with the casts that Spark adds
     /// where one of them is a STRING. An aggregate does not cast the rows that `filter` excludes.
@@ -121,7 +158,12 @@ impl PlanResolver<'_> {
             .map(|argument| argument.get_type(schema).ok())
             .collect::<Vec<_>>();
         let has_string = types.iter().flatten().any(DataType::is_string);
-        if !has_string && !types.iter().flatten().any(DataType::is_null) {
+        if !has_string
+            && !types
+                .iter()
+                .flatten()
+                .any(|from| from.is_null() || is_binary(from))
+        {
             return Ok(arguments);
         }
         let ansi = self.config.ansi_mode;
@@ -137,6 +179,13 @@ impl PlanResolver<'_> {
             types => {
                 let target = |(index, from): (usize, &Option<DataType>)| {
                     let from = from.as_ref()?;
+                    if is_binary(from) {
+                        return if takes_string(name, index) {
+                            Some(DataType::Utf8)
+                        } else {
+                            reads_plain_binary(name).then_some(DataType::Binary)
+                        };
+                    }
                     let parameter = function_argument(name, index, types.len())?;
                     // The functions that take numbers take a NULL without a type themselves.
                     let is_cast = from.is_string()
@@ -159,10 +208,8 @@ impl PlanResolver<'_> {
                         }
                         _ => argument,
                     };
-                    {
-                        let to = Field::new("value", to, true);
-                        self.cast_value(argument, &to, SparkCastMode::new(ansi), schema)
-                    }
+                    let to = Field::new("value", to, true);
+                    self.cast_value(argument, &to, SparkCastMode::new(ansi), schema)
                 }
                 _ => Ok(argument),
             })

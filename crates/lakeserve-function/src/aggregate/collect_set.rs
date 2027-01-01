@@ -195,6 +195,10 @@ impl CollectSetGroups {
         groups: impl Fn(usize) -> usize,
         filter: Option<&BooleanArray>,
     ) -> Result<()> {
+        // Its array does not mark its values as NULL.
+        if self.data_type.is_null() {
+            return Ok(());
+        }
         let nans = nans_of(values);
         let key_rows = self.converter.convert_columns(&[keys_of(values)])?;
         let original_rows = match self.originals {
@@ -248,6 +252,9 @@ impl CollectSetGroups {
 
     /// Retracts the non-NULL values of group 0, which a window's frame left.
     fn retract(&mut self, values: &ArrayRef) -> Result<()> {
+        if self.data_type.is_null() {
+            return Ok(());
+        }
         let key_rows = self.converter.convert_columns(&[keys_of(values)])?;
         for i in 0..values.len() {
             if values.is_null(i) {

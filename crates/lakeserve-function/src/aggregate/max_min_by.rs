@@ -372,7 +372,11 @@ fn keep_extrema(
             && params.order_by.is_empty()
             && !params.distinct
             && params.null_treatment.is_none()
-            && matches!(ctx.get_data_type(&params.args[1])?, DataType::Struct(_))))
+            // `last_value` cannot order values of the NULL type.
+            && matches!(
+                ctx.get_data_type(&params.args[1])?,
+                DataType::Struct(_) | DataType::Null
+            )))
 }
 
 impl AggregateUDFImpl for MaxByFunction {

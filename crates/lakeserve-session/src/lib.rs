@@ -68,8 +68,10 @@ mod tests {
     mod file_ordering;
     mod files_relation;
     mod fingerprint;
+
     mod first_snapshot;
     mod formatted_values;
+    mod function_argument_types;
     mod function_rows;
     mod functions;
     mod functions_below_joins;
@@ -133,6 +135,7 @@ mod tests {
     mod stack_rows;
     mod statistics_on_write;
     mod storage_credentials;
+    mod stored_binary;
     mod string_arguments;
     mod string_function_arguments;
     mod struct_comparisons;
