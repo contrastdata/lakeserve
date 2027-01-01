@@ -16,12 +16,12 @@ use crate::ast::identifier::{Ident, ObjectName, table_ident};
 use crate::ast::keywords::{
     Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collation, Collection, Column,
-    Columns, Comment, Compute, Constraint, Cost, Create, Data, Database, Databases, Dbproperties,
-    Declare, Default, Defined, Delete, Delimited, Desc, Describe, Directory, Distributed, Drop,
-    Escaped, Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For,
-    Format, Formatted, From, Function, Functions, Generated, Global, Identity, If, In, Increment,
-    Index, Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like,
-    Limit, Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Name, Namespace,
+    Columns, Comment, Compute, Constraint, Cost, Create, Current, Data, Database, Databases,
+    Dbproperties, Declare, Default, Defined, Delete, Delimited, Desc, Describe, Directory,
+    Distributed, Drop, Escaped, Evolution, Exists, Explain, Extended, External, Fields, Fileformat,
+    First, For, Format, Formatted, From, Function, Functions, Generated, Global, Identity, If, In,
+    Increment, Index, Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy,
+    Like, Limit, Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Name, Namespace,
     Namespaces, Noscan, Not, Null, On, Options, Or, Outputformat, Overwrite, Partition,
     Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict,
     Row, Schema, Schemas, Serde, Serdeproperties, Set, Show, Sorted, Source, Start, Statistics,
@@ -134,6 +134,11 @@ pub enum Statement {
         from: Option<(Either<From, In>, ObjectName)>,
         like: Option<(Option<Like>, StringLiteral)>,
     },
+    ShowCurrentNamespace {
+        show: Show,
+        current: Current,
+        namespace: DatabaseKeyword,
+    },
     ShowCatalogs {
         show: Show,
         catalogs: Catalogs,
@@ -173,6 +178,10 @@ pub enum Statement {
         refresh: Refresh,
         table: Table,
         name: ObjectName,
+    },
+    RefreshByPath {
+        refresh: Refresh,
+        path: StringLiteral,
     },
     MaterializeIndex {
         alter: Alter,
@@ -576,6 +585,12 @@ pub enum PropertyValue {
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 pub enum AlterDatabaseOperation {
     SetProperties(Set, Either<Dbproperties, Properties>, PropertyList),
+    UnsetProperties(
+        Unset,
+        Either<Dbproperties, Properties>,
+        Option<(If, Exists)>,
+        PropertyKeyList,
+    ),
     SetLocation(Set, Location, StringLiteral),
 }
 

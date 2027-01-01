@@ -15,12 +15,12 @@ use lakeserve_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLi
 use lakeserve_sql_parser::ast::operator::{Minus, Plus};
 use lakeserve_sql_parser::ast::query::{IdentList, Query, QueryBody, QueryTerm, WhereClause};
 use lakeserve_sql_parser::ast::statement::{
-    AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
-    AsQueryClause, Assignment, AssignmentList, ColumnAlteration, ColumnAlterationList,
-    ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList, ColumnDefinitionOption,
-    ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue, CreateDatabaseClause,
-    CreateTableClause, CreateViewClause, CreateViewDefinition, DeleteTableAlias,
-    DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertBranch,
+    AlterColumnOperation, AlterDatabaseOperation, AlterTableOperation, AlterViewOperation,
+    AnalyzeTableModifier, AsQueryClause, Assignment, AssignmentList, ColumnAlteration,
+    ColumnAlterationList, ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList,
+    ColumnDefinitionOption, ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
+    CreateDatabaseClause, CreateTableClause, CreateViewClause, CreateViewDefinition,
+    DeleteTableAlias, DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertBranch,
     InsertDirectoryDestination, MergeMatchClause, MergeMatchedAction,
     MergeNotMatchedBySourceAction, MergeNotMatchedByTargetAction, MergeSource, PartitionByItem,
     PartitionByList, PartitionClause, PartitionValue, PartitionValueList, PropertyKey,
@@ -305,7 +305,35 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
-        Statement::AlterDatabase { .. } => Err(SqlError::todo("ALTER DATABASE")),
+        Statement::AlterDatabase {
+            alter: _,
+            database: _,
+            name,
+            operation,
+        } => {
+            let operation = match operation {
+                AlterDatabaseOperation::SetProperties(_, _, properties) => {
+                    spec::AlterDatabaseOperation::SetProperties {
+                        properties: from_ast_property_list(properties)?,
+                    }
+                }
+                AlterDatabaseOperation::UnsetProperties(_, _, _, keys) => {
+                    spec::AlterDatabaseOperation::UnsetProperties {
+                        keys: from_ast_property_key_list(keys)?,
+                    }
+                }
+                AlterDatabaseOperation::SetLocation(_, _, location) => {
+                    spec::AlterDatabaseOperation::SetLocation {
+                        location: from_ast_string(location)?,
+                    }
+                }
+            };
+            let node = spec::CommandNode::AlterDatabase {
+                database: from_ast_object_name(name)?,
+                operation,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::DropDatabase {
             drop: _,
             database: _,
@@ -335,6 +363,10 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 .map(|(_, pattern)| from_ast_string(pattern))
                 .transpose()?;
             let node = spec::CommandNode::ListDatabases { qualifier, pattern };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::ShowCurrentNamespace { .. } => {
+            let node = spec::CommandNode::ShowCurrentNamespace;
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::ShowCatalogs {
@@ -459,6 +491,12 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
         } => {
             let node = spec::CommandNode::RefreshTable {
                 table: from_ast_object_name(name)?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::RefreshByPath { refresh: _, path } => {
+            let node = spec::CommandNode::RefreshByPath {
+                path: from_ast_string(path)?,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }

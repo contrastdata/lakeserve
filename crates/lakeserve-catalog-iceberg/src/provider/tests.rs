@@ -10,7 +10,9 @@ use lakeserve_common_datafusion::catalog::{
     MetadataPointerAuthority, TableLifecycle,
 };
 use tempfile::TempDir;
-use wiremock::matchers::{header, header_regex, method, path, query_param, query_param_is_missing};
+use wiremock::matchers::{
+    body_json, header, header_regex, method, path, query_param, query_param_is_missing,
+};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::lifecycle::table_definition;
@@ -1723,6 +1725,56 @@ async fn a_prefix_is_sent_as_the_server_encodes_it() {
         let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
         catalog.get_database(&namespace).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn alter_database_updates_and_removes_properties() {
+    let ctx = TestContext::new(Some("test")).await;
+    let namespace = Namespace::try_from(vec!["ns1".to_string()]).unwrap();
+    for (options, body) in [
+        (
+            AlterDatabaseOptions::SetComment {
+                comment: Some("c".to_string()),
+            },
+            serde_json::json!({ "updates": { "comment": "c" } }),
+        ),
+        (
+            AlterDatabaseOptions::SetComment { comment: None },
+            serde_json::json!({ "removals": ["comment"] }),
+        ),
+        (
+            AlterDatabaseOptions::SetProperties {
+                properties: vec![("k".to_string(), "v".to_string())],
+            },
+            serde_json::json!({ "updates": { "k": "v" } }),
+        ),
+        (
+            AlterDatabaseOptions::UnsetProperties {
+                keys: vec!["k".to_string()],
+            },
+            serde_json::json!({ "removals": ["k"] }),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(ctx.path("/namespaces/ns1/properties")))
+            .and(body_json(&body))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "updated": [], "removed": [], "missing": [] }),
+                ),
+            )
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        ctx.catalog
+            .alter_database(&namespace, options)
+            .await
+            .unwrap();
+    }
+    let missing = Namespace::try_from(vec!["ns2".to_string()]).unwrap();
+    let options = AlterDatabaseOptions::SetComment { comment: None };
+    let error = ctx.catalog.alter_database(&missing, options).await;
+    assert!(matches!(error, Err(CatalogError::NotFound(..))));
 }
 
 async fn test_drop_view_impl(name: Option<&str>) {

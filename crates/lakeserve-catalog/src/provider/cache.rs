@@ -16,9 +16,9 @@ use crate::lakehouse::{
     TableAccessSession,
 };
 use crate::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, TableCreationDefaults, TableGcGuard,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, Namespace, TableCreationDefaults, TableGcGuard,
 };
 
 #[derive(Clone)]
@@ -250,6 +250,19 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         } else {
             self.inner.list_databases(prefix).await
         }
+    }
+
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let altered = self.inner.alter_database(database, options).await;
+        if let Some(c) = self.database_cache.as_ref() {
+            let c: &Cache<Option<Namespace>, Vec<DatabaseStatus>> = c;
+            c.invalidate_all();
+        }
+        altered
     }
 
     async fn drop_database(

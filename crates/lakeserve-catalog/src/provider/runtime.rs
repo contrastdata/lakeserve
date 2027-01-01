@@ -7,9 +7,9 @@ use lakeserve_common_datafusion::catalog::{DatabaseStatus, TableStatus};
 use tokio::runtime::Handle;
 
 use super::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, TableCreationDefaults, TableGcGuard,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, Namespace, TableCreationDefaults, TableGcGuard,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -108,6 +108,19 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let prefix = prefix.cloned();
         self.run("list_databases", async move {
             inner.list_databases(prefix.as_ref()).await
+        })
+        .await
+    }
+
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let database = database.clone();
+        self.run("alter_database", async move {
+            inner.alter_database(&database, options).await
         })
         .await
     }

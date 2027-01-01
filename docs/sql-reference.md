@@ -12,7 +12,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | Statement | Status | Notes |
 |---|---|---|
 | `CREATE DATABASE`, `CREATE SCHEMA`, `CREATE NAMESPACE` | Stable | `IF NOT EXISTS`, `COMMENT`, `LOCATION` and `WITH DBPROPERTIES` are accepted. An `iceberg_local` catalog rejects a comment, properties or a location other than its own directory. |
-| `ALTER DATABASE ... SET DBPROPERTIES`, `SET LOCATION` | Not implemented | Parsed and rejected. |
+| `ALTER DATABASE ... SET DBPROPERTIES`, `UNSET DBPROPERTIES`, `SET LOCATION`, `COMMENT ON DATABASE` | Stable | Also with `SCHEMA` or `NAMESPACE`. An `iceberg_local` catalog, which has only directories, rejects them. |
 | `DROP DATABASE` | Stable | `IF EXISTS`, `CASCADE` and `RESTRICT` work. `RESTRICT`, the default, refuses a non-empty database. `CASCADE` drops each table as `DROP TABLE` without `PURGE`. |
 | `CREATE TABLE` | Stable | `USING`, `PARTITIONED BY` (columns or Iceberg transforms), `LOCATION`, `COMMENT`, `OPTIONS`, `TBLPROPERTIES`, `IF NOT EXISTS` and `OR REPLACE` work. `iceberg_rest`, `iceberg_local` and `glue` catalogs create only Iceberg tables. Only `UTF8_BINARY` collation. Iceberg tables reject `DEFAULT`, `GENERATED` and `IDENTITY` columns. |
 | `CREATE TABLE ... AS SELECT` | Stable | As `CREATE TABLE`. A column list, `SORTED BY`, bucketing and constraints are rejected. |
@@ -44,7 +44,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `ANALYZE TABLE ... COMPUTE STATISTICS FOR COLUMNS`, `FOR ALL COLUMNS` | Experimental | Iceberg tables: runs the `compute_table_stats` procedure. A `PARTITION` clause is rejected. |
 | `ANALYZE TABLE ... COMPUTE STATISTICS [NOSCAN]`, `ANALYZE TABLES` | Not implemented | Accepted and does nothing, since Iceberg metadata holds row counts and sizes. `ANALYZE TABLES` checks that the database exists. |
 | `COMMENT ON TABLE`, `COMMENT ON COLUMN` | Experimental | |
-| `COMMENT ON CATALOG`, `COMMENT ON DATABASE` | Not implemented | |
+| `COMMENT ON CATALOG` | Not implemented | |
 | `CREATE INDEX [IF NOT EXISTS] name ON table USING text (column)`, `DROP INDEX [IF EXISTS] name ON table` | Experimental | [Text indexes](iceberg.md#text-indexes) on Iceberg tables. Enabled by default. Specify the type explicitly. New writes and rewrites build indexes on declared columns unless `iceberg.text_indexes = false`. |
 | `SHOW INDEXES FROM table`, `SHOW INDEXES ON table` | Experimental | Lists declared indexes by name with `index_name`, `index_type` and `column_name`. This reads table metadata without opening the individual [index files](iceberg.md#text-indexes). |
 | `SHOW INDEXES EXTENDED [VERIFY] FROM table` | Experimental | [Coverage by column](iceberg.md#checking-coverage) from the current data manifests. `VERIFY` also reads index directories and requires text indexes to be enabled. |
@@ -145,7 +145,7 @@ These Spark statements fail with a syntax error:
 - `CREATE`, `ALTER` and `DROP CATALOG`. Catalogs come from the server configuration.
 - `CREATE FUNCTION` (see above).
 - `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
-- `MSCK REPAIR TABLE`, `SHOW PARTITIONS`, `SHOW CURRENT NAMESPACE`, and `REFRESH` of a path.
+- `MSCK REPAIR TABLE`, and `SHOW PARTITIONS`.
 - `EXECUTE IMMEDIATE`.
 - `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
 - Change queries (`CHANGES FROM VERSION ...`).

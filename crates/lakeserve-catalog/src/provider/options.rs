@@ -19,6 +19,15 @@ pub struct CreateDatabaseOptions {
     pub properties: Vec<(String, String)>,
 }
 
+/// What `ALTER DATABASE` and `COMMENT ON DATABASE` change.
+#[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum AlterDatabaseOptions {
+    SetComment { comment: Option<String> },
+    SetLocation { location: String },
+    SetProperties { properties: Vec<(String, String)> },
+    UnsetProperties { keys: Vec<String> },
+}
+
 /// What a catalog chooses for a table when the statement that creates it does not say.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct TableCreationDefaults {

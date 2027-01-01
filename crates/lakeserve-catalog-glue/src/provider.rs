@@ -11,9 +11,10 @@ use std::sync::Arc;
 use datafusion::execution::object_store::ObjectStoreRegistry;
 use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    LakeSourceCreateMetadataMode, Namespace, TableCreationDefaults,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
+    TableCreationDefaults,
 };
 use lakeserve_catalog::table_state::{TableStateOptions, TableStates, TableStatuses};
 use lakeserve_catalog::utils::{quote_name_if_needed, quote_namespace_if_needed};
@@ -564,6 +565,33 @@ impl CatalogProvider for GlueCatalogProvider {
             })
             .map(|db| self.database_status(db))
             .collect())
+    }
+
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let name = database_name(database)?;
+        let mut input = self
+            .client
+            .get_database(&name)
+            .await
+            .map_err(|e| database_error(&name, e))?;
+        match options {
+            AlterDatabaseOptions::SetComment { comment } => input.description = comment,
+            AlterDatabaseOptions::SetLocation { location } => input.location_uri = Some(location),
+            AlterDatabaseOptions::SetProperties { properties } => {
+                input.parameters.extend(properties);
+            }
+            AlterDatabaseOptions::UnsetProperties { keys } => {
+                input.parameters.retain(|key, _| !keys.contains(key));
+            }
+        }
+        self.database_locations.invalidate(&name);
+        let updated = self.client.update_database(&name, &input).await;
+        self.database_locations.invalidate(&name);
+        updated.map_err(|e| database_error(&name, e))
     }
 
     async fn drop_database(
