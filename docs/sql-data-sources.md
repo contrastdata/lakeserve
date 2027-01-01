@@ -81,6 +81,10 @@ server file.
 Google Cloud Storage and Azure fail with "unsupported object store URL". S3 credentials and
 endpoints come from the server's environment, not read options.
 
+A read fails with `PATH_NOT_FOUND` if there is nothing at one of its paths, or no file matches a
+pattern, and with `UNABLE_TO_INFER_SCHEMA` if a directory has no files that say which columns there
+are. A table can be without files.
+
 ### HTTP and HTTPS URLs
 
 A read of a web server's URL takes one file per path, with `GET` and `HEAD` requests, and Range

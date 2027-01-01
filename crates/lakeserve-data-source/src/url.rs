@@ -7,12 +7,16 @@ use chumsky::{IterParser, Parser};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err};
+use futures::TryStreamExt;
 use glob::Pattern;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use log::debug;
-use object_store::ObjectStoreExt;
+use object_store::{ObjectStore, ObjectStoreExt};
 use percent_encoding::percent_decode;
 use url::Url;
+
+/// The pattern of the files that a read of a directory takes.
+const VISIBLE_FILES: &str = "[!._]*";
 
 /// A parsed pattern segment in a glob pattern.
 #[derive(Debug, PartialEq)]
@@ -516,19 +520,38 @@ impl TryFrom<GlobUrl> for ListingTableUrl {
     }
 }
 
-pub async fn resolve_listing_urls(
-    ctx: &dyn Session,
-    paths: Vec<String>,
-) -> Result<Vec<ListingTableUrl>> {
+/// The files, directories and patterns that `path` names.
+pub async fn resolve_listing_urls(ctx: &dyn Session, path: &str) -> Result<Vec<ListingTableUrl>> {
     let mut urls = vec![];
-    for path in paths {
-        for url in GlobUrl::parse(&path)? {
-            let url = rewrite_directory_url(url, ctx).await?;
-            let url = attach_default_glob(url)?;
-            urls.push(url.try_into()?);
-        }
+    for url in GlobUrl::parse(path)? {
+        let url = rewrite_directory_url(url, ctx).await?;
+        let url = attach_default_glob(url)?;
+        urls.push(url.try_into()?);
     }
     Ok(urls)
+}
+
+/// Whether there is anything at `url`, such as an empty file, or a directory with hidden files only.
+pub async fn listing_url_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bool> {
+    // Resolving the URL found the file.
+    if !url.is_collection() {
+        return Ok(true);
+    }
+    let pattern = (url.get_glob().as_ref()).filter(|glob| glob.as_str() != VISIBLE_FILES);
+    if pattern.is_none()
+        && url.scheme() == "file"
+        && (url.get_url().to_file_path()).is_ok_and(|path| path.is_dir())
+    {
+        return Ok(true);
+    }
+    let store = ctx.runtime_env().object_store(url)?;
+    let mut objects = store.list(Some(url.prefix()));
+    while let Some(object) = objects.try_next().await? {
+        if pattern.is_none() || url.contains(&object.location, false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn fill_directory_root_path(mut path: String) -> Result<String> {
@@ -614,7 +637,7 @@ pub fn resolve_table_url(path: String) -> Result<Url> {
 /// Spark see the same set of files included in directory reads.
 fn attach_default_glob(mut url: GlobUrl) -> Result<GlobUrl> {
     if url.glob.is_none() && url.base.path().ends_with(object_store::path::DELIMITER) {
-        let pattern = Pattern::new("[!._]*")
+        let pattern = Pattern::new(VISIBLE_FILES)
             .map_err(|e| plan_datafusion_err!("default hidden-file glob: {e}"))?;
         url.glob = Some(pattern);
     }

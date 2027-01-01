@@ -34,12 +34,12 @@ use crate::listing::partitions::{partitions, with_partition_texts};
 use crate::listing::planner::kept_files_for_scan;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig};
 use crate::listing::utils::{
-    infer_partitions, inferred_partition_fields, remove_partition_collisions,
+    infer_partitions, inferred_partition_fields, list_all_files, remove_partition_collisions,
     rewrite_unsupported_fields, sample_listing_files, validate_partitions,
 };
 use crate::listing::write::{ExistingFiles, FileWriteNode, FileWriteOptions};
-use crate::resolve_listing_urls;
 use crate::url::{PathGlobFilter, resolve_listing_writer_url};
+use crate::{listing_url_exists, resolve_listing_urls};
 
 /// A trait for creating format instances when reading and writing listing files.
 pub trait FormatFactory: Debug + Send + Sync + 'static {
@@ -243,7 +243,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
     ) -> Result<Arc<dyn TableSource>> {
         let SourceInfo {
             paths,
-            lakehouse_table: _,
+            lakehouse_table,
             schema,
             constraints,
             partition_by,
@@ -258,8 +258,21 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             .path_glob_filter()
             .map(PathGlobFilter::parse)
             .transpose()?;
-        let urls = resolve_listing_urls(ctx, paths).await?;
+        let mut urls = vec![];
+        let mut named = vec![];
+        for path in paths {
+            let resolved = resolve_listing_urls(ctx, &path).await?;
+            named.push((path, urls.len()..urls.len() + resolved.len()));
+            urls.extend(resolved);
+        }
         let sampled_files = sample_listing_files(ctx, &urls, path_glob_filter.as_ref()).await?;
+        // A table can be without files, but a path that a read names is there.
+        let is_table = lakehouse_table.is_some();
+        if !is_table {
+            for (path, range) in named {
+                check_path_exists(ctx, &path, &sampled_files[range]).await?;
+            }
+        }
         let compression = read_format.infer_compression(ctx, &sampled_files).await?;
 
         let (schema, partition_fields) = match schema {
@@ -319,6 +332,9 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 let schema = read_format
                     .infer_schema(ctx, &sampled_files, compression)
                     .await?;
+                if !is_table && schema.fields().is_empty() {
+                    check_has_files::<T>(ctx, &sampled_files, path_glob_filter.as_ref()).await?;
+                }
                 let schema = rewrite_unsupported_fields(schema);
 
                 let partition_by = if partition_by.is_empty() {
@@ -458,6 +474,47 @@ fn partition_condition(condition: Expr, partition_by: &[CatalogPartitionField]) 
         }
     }
     Ok(condition)
+}
+
+/// Fails if there is nothing at a `path` that a read names, whose files are `samples`.
+async fn check_path_exists(
+    ctx: &dyn Session,
+    path: &str,
+    samples: &[ListingFileSample<'_>],
+) -> Result<()> {
+    if samples.iter().any(|sample| !sample.objects.is_empty()) {
+        return Ok(());
+    }
+    for sample in samples {
+        if listing_url_exists(ctx, sample.url).await? {
+            return Ok(());
+        }
+    }
+    plan_err!("[PATH_NOT_FOUND] Path does not exist: {path}.")
+}
+
+/// Fails if there are no files, not even empty ones, that say which columns a read has.
+async fn check_has_files<T: FormatFactory>(
+    ctx: &dyn Session,
+    samples: &[ListingFileSample<'_>],
+    path_glob_filter: Option<&PathGlobFilter>,
+) -> Result<()> {
+    for ListingFileSample { url, store, .. } in samples {
+        let mut files = list_all_files(url, ctx, store.as_ref(), path_glob_filter).await?;
+        if files.try_next().await?.is_some() {
+            return Ok(());
+        }
+    }
+    let format = match T::name() {
+        "parquet" => "Parquet",
+        "csv" => "CSV",
+        "json" => "JSON",
+        "avro" => "Avro",
+        name => name,
+    };
+    plan_err!(
+        "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for {format}. It must be specified manually."
+    )
 }
 
 async fn listing_target_exists(ctx: &dyn Session, url: &Url) -> Result<bool> {

@@ -9,4 +9,4 @@ pub mod options;
 mod url;
 mod utils;
 
-pub use url::{resolve_listing_urls, resolve_table_url};
+pub use url::{listing_url_exists, resolve_listing_urls, resolve_table_url};

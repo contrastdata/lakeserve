@@ -228,7 +228,8 @@ redirect, or `INSERT OVERWRITE DIRECTORY`.
 
 | Error | What to do |
 |---|---|
-| `no such file or directory: PATH` | The path is relative to the directory you run the command in. Check it, or give an absolute path. |
+| `[PATH_NOT_FOUND] Path does not exist: PATH.` | The path is relative to the directory you run the command in. Check it, or give an absolute path. |
+| `[PATH_NOT_FOUND] Path does not exist: PATH` | There is nothing at the path, or no file matches the pattern. Check it, and that it is a path of the server. |
 | `cannot tell the format of 'PATH' from its name` | Name the format: `read_files('PATH', format => 'parquet')`. |
 | `URL names no single file` | A web server lists no files: name each file, or read the directory from S3. |
 | `no file at URL` | The server answered 404. URLs that need a query string, such as presigned links, are not supported yet. |

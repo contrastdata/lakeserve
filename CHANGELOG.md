@@ -118,6 +118,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   them before (a version 3 table kept the text of the `DEFAULT`), so that inserts wrote
   NULL for the column.
 
+- A read of a path where there is nothing fails with `PATH_NOT_FOUND`, as in Spark: a mistyped path, or
+  a pattern that no file matches. It had no rows, so that `INSERT INTO t SELECT * FROM ...` copied
+  nothing without an error. A directory without files fails with `UNABLE_TO_INFER_SCHEMA`, unless the
+  read has a schema. Tables can still be without files.
 - Data files that an Iceberg table with a sort order writes declare the order in their Parquet
   footers (`sorting_columns`), and set `sort_order_id` only when their rows follow the table's
   order. Files that a merge-on-read `UPDATE` or `MERGE` writes, in the order of their position

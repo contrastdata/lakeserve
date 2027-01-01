@@ -11,6 +11,7 @@ use datafusion_expr::{
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::lakehouse::TableAccessPurpose;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
 use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
@@ -822,8 +823,9 @@ impl PlanResolver<'_> {
             )));
         };
         if let Some(missing) = paths.iter().find(|path| is_missing_local_path(path)) {
-            return Err(PlanError::invalid(format!(
-                "no such file or directory: {missing}"
+            return Err(PlanError::analysis(condition_message(
+                "PATH_NOT_FOUND",
+                &[("path", missing)],
             )));
         }
         let extension = file_format_of_path(first);
