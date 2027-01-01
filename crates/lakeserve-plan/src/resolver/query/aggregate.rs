@@ -901,7 +901,18 @@ impl PlanResolver<'_> {
             .into_iter()
             .map(|x| {
                 let NamedExpr { name, expr, .. } = x;
-                Ok(expr.alias(state.register_field_name(name.one()?)))
+                let name = name.one()?;
+                // A key that is a column of the input stays that column, but for grouping sets,
+                // in which it can be NULL.
+                let field = match &expr {
+                    Expr::Column(key)
+                        if !has_grouping_set && state.get_field_info(&key.name).is_ok() =>
+                    {
+                        state.register_identity_field(name, &key.name)?
+                    }
+                    _ => state.register_field_name(name),
+                };
+                Ok(expr.alias(field))
             })
             .collect::<PlanResult<Vec<_>>>()?;
         Ok(LogicalPlanBuilder::from(plan)

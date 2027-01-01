@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef};
@@ -30,11 +32,14 @@ pub(super) enum Visibility {
     Metadata,
 }
 
+/// The DataFrames that have a column, by their plan IDs, and its position in the output of each.
+pub(super) type PlanColumns = BTreeMap<i64, usize>;
+
 /// The field information for fields in the logical plan.
 #[derive(Debug, Clone)]
 pub(super) struct FieldInfo {
-    /// The set of plan IDs, if any, that reference this field.
-    plan_ids: HashSet<i64>,
+    /// The DataFrames, if any, whose columns `df["name"]` can be this field.
+    plan_columns: PlanColumns,
     /// Attribute identity, preserved by identity projections.
     origin: usize,
     /// The user-facing name of the field.
@@ -52,8 +57,8 @@ impl FieldInfo {
         self.origin
     }
 
-    pub fn plan_ids(&self) -> impl Iterator<Item = i64> + '_ {
-        self.plan_ids.iter().copied()
+    pub fn plan_columns(&self) -> &PlanColumns {
+        &self.plan_columns
     }
 
     pub fn visibility(&self) -> Visibility {
@@ -72,7 +77,7 @@ impl FieldInfo {
     pub fn matches(&self, name: &str, plan_id: Option<i64>) -> bool {
         self.name.eq_ignore_ascii_case(name)
             && match plan_id {
-                Some(plan_id) => self.plan_ids.contains(&plan_id),
+                Some(plan_id) => self.plan_columns.contains_key(&plan_id),
                 None => true,
             }
     }
@@ -143,6 +148,10 @@ pub(super) struct PlanResolverState {
     root_names: Option<RootNames>,
     /// An output schema of each DataFrame plan ID, for checking references against it.
     plan_schemas: HashMap<i64, DFSchemaRef>,
+    /// The plan IDs in `plan_schemas`, in the order of their resolution.
+    resolved_plans: Vec<i64>,
+    /// The inputs of the join whose condition is being resolved.
+    join_inputs: Option<JoinInputs>,
     /// The outer query schema for the current subquery.
     outer_query_schema: Option<DFSchemaRef>,
     /// The schemas of the queries that enclose the outer query, the outermost first.
@@ -243,6 +252,8 @@ impl PlanResolverState {
             fields: HashMap::new(),
             root_names: None,
             plan_schemas: HashMap::new(),
+            resolved_plans: vec![],
+            join_inputs: None,
             outer_query_schema: None,
             enclosing_query_schemas: vec![],
             missing_input_resolution: None,
@@ -307,19 +318,19 @@ impl PlanResolverState {
     /// Reserve a typed lateral binding without consuming output field IDs.
     /// Most select lists never use these bindings, so keep their namespace separate.
     pub fn register_lateral_field(&mut self, source: Option<&str>) -> PlanResult<String> {
-        let (origin, plan_ids) = match source {
+        let (origin, plan_columns) = match source {
             Some(source) => {
                 let info = self.get_field_info(source)?;
-                (info.origin, info.plan_ids.clone())
+                (info.origin, info.plan_columns.clone())
             }
-            None => (self.next_origin(), HashSet::new()),
+            None => (self.next_origin(), PlanColumns::new()),
         };
         let field_id = format!("#lateral{}", self.next_lateral_id);
         self.next_lateral_id += 1;
         self.fields.insert(
             field_id.clone(),
             FieldInfo {
-                plan_ids,
+                plan_columns,
                 origin,
                 name: String::new(),
                 // Temporary bindings must not participate in wildcard expansion.
@@ -338,7 +349,7 @@ impl PlanResolverState {
 
     fn register_field_info(&mut self, name: impl Into<String>, visibility: Visibility) -> String {
         let origin = self.next_origin();
-        self.register_field_with_origin(name.into(), visibility, origin, HashSet::new())
+        self.register_field_with_origin(name.into(), visibility, origin, PlanColumns::new())
     }
 
     /// Registers a field of the attribute identity and returns its generated field ID.
@@ -347,11 +358,11 @@ impl PlanResolverState {
         name: String,
         visibility: Visibility,
         origin: usize,
-        plan_ids: HashSet<i64>,
+        plan_columns: PlanColumns,
     ) -> String {
         let field_id = self.next_field_id();
         let info = FieldInfo {
-            plan_ids,
+            plan_columns,
             origin,
             name,
             visibility,
@@ -406,7 +417,7 @@ impl PlanResolverState {
             info.name = name;
         } else {
             let info = FieldInfo {
-                plan_ids: HashSet::new(),
+                plan_columns: PlanColumns::new(),
                 origin: self.next_origin(),
                 name,
                 visibility: Visibility::Visible,
@@ -441,33 +452,52 @@ impl PlanResolverState {
             .collect()
     }
 
-    pub fn clear_field_plan_ids(&mut self, field_id: &str) -> PlanResult<()> {
+    pub fn clear_plan_columns(&mut self, field_id: &str) -> PlanResult<()> {
         let field_info = self
             .fields
             .get_mut(field_id)
             .ok_or_else(|| PlanError::internal(format!("unknown field: {field_id}")))?;
-        field_info.plan_ids.clear();
+        field_info.plan_columns.clear();
         Ok(())
     }
 
-    pub fn register_plan_id_for_field(&mut self, field_id: &str, plan_id: i64) -> PlanResult<()> {
+    /// Notes that the field is a column of these DataFrames too.
+    pub fn add_plan_columns(
+        &mut self,
+        field_id: &str,
+        plan_columns: impl IntoIterator<Item = (i64, usize)>,
+    ) -> PlanResult<()> {
         let field_info = self
             .fields
             .get_mut(field_id)
             .ok_or_else(|| PlanError::internal(format!("unknown field: {field_id}")))?;
-        field_info.plan_ids.insert(plan_id);
+        field_info.plan_columns.extend(plan_columns);
         Ok(())
     }
 
     pub fn register_plan_schema(&mut self, schema: &DFSchemaRef, plan_id: i64) -> PlanResult<()> {
         // Every instance has the same output names. Keep one to resolve roots against.
-        self.plan_schemas
-            .entry(plan_id)
-            .or_insert_with(|| Arc::clone(schema));
-        for field in schema.fields() {
-            self.register_plan_id_for_field(field.name(), plan_id)?;
+        if !self.plan_schemas.contains_key(&plan_id) {
+            self.plan_schemas.insert(plan_id, Arc::clone(schema));
+            self.resolved_plans.push(plan_id);
+        }
+        for (position, field) in schema.fields().iter().enumerate() {
+            self.add_plan_columns(field.name(), [(plan_id, position)])?;
         }
         Ok(())
+    }
+
+    /// The number of the DataFrames that are resolved so far, for [`Self::forget_plans`].
+    pub fn resolved_plans(&self) -> usize {
+        self.resolved_plans.len()
+    }
+
+    /// Forgets the DataFrames resolved after the first `count` ones. No column of an operation
+    /// above them can be theirs.
+    pub fn forget_plans(&mut self, count: usize) {
+        for plan_id in self.resolved_plans.drain(count..) {
+            self.plan_schemas.remove(&plan_id);
+        }
     }
 
     pub fn get_plan_schema(&self, plan_id: i64) -> Option<&DFSchemaRef> {
@@ -527,6 +557,23 @@ impl PlanResolverState {
         self.enclosing_query_schemas.iter().rev()
     }
 
+    /// Whether `position` of the joined `schema` is a column that `df["name"]` cannot be in the
+    /// condition of the join: if the DataFrame itself is an input of the join, the column is that
+    /// input's, and not one that the other input has from the same DataFrame.
+    pub fn is_of_other_join_input(&self, schema: &DFSchema, position: usize, plan_id: i64) -> bool {
+        let Some(join) = &self.join_inputs else {
+            return false;
+        };
+        if !std::ptr::eq(Arc::as_ptr(&join.schema), schema) {
+            return false;
+        }
+        let mut direct = join.inputs.iter().filter(|(id, _)| *id == Some(plan_id));
+        match (direct.next(), direct.next()) {
+            (Some((_, columns)), None) => !columns.contains(&position),
+            _ => false,
+        }
+    }
+
     /// Returns the missing-input resolution whose type-checking schema is `schema`.
     pub fn missing_input(&self, schema: &DFSchemaRef) -> Option<&MissingInputResolution> {
         self.missing_input_resolution
@@ -558,6 +605,19 @@ impl PlanResolverState {
     ) -> MissingInputScope<'_> {
         let previous = self.missing_input_resolution.replace(resolution);
         MissingInputScope {
+            state: self,
+            previous,
+        }
+    }
+
+    /// Resolves the condition of a join of `inputs`, the plan IDs and the columns in `schema`.
+    pub fn enter_join_condition_scope(
+        &mut self,
+        schema: DFSchemaRef,
+        inputs: [(Option<i64>, Range<usize>); 2],
+    ) -> JoinConditionScope<'_> {
+        let previous = self.join_inputs.replace(JoinInputs { schema, inputs });
+        JoinConditionScope {
             state: self,
             previous,
         }
@@ -728,8 +788,8 @@ impl PlanResolverState {
     /// Registers a field of the same attribute as the source field.
     pub fn register_identity_field(&mut self, name: String, source: &str) -> PlanResult<String> {
         let source = self.get_field_info(source)?;
-        let (origin, plan_ids) = (source.origin, source.plan_ids.clone());
-        Ok(self.register_field_with_origin(name, Visibility::Visible, origin, plan_ids))
+        let (origin, plan_columns) = (source.origin, source.plan_columns.clone());
+        Ok(self.register_field_with_origin(name, Visibility::Visible, origin, plan_columns))
     }
 
     /// Returns a subquery reference plan from state by plan_id.
@@ -839,6 +899,30 @@ impl ParametersScope<'_> {
 impl Drop for ParametersScope<'_> {
     fn drop(&mut self) {
         self.state.parameters = std::mem::take(&mut self.previous);
+    }
+}
+
+/// The joined schema, and the plan ID and the columns of each input of the join.
+#[derive(Debug)]
+struct JoinInputs {
+    schema: DFSchemaRef,
+    inputs: [(Option<i64>, Range<usize>); 2],
+}
+
+pub(crate) struct JoinConditionScope<'a> {
+    state: &'a mut PlanResolverState,
+    previous: Option<JoinInputs>,
+}
+
+impl JoinConditionScope<'_> {
+    pub(crate) fn state(&mut self) -> &mut PlanResolverState {
+        self.state
+    }
+}
+
+impl Drop for JoinConditionScope<'_> {
+    fn drop(&mut self) {
+        self.state.join_inputs = self.previous.take();
     }
 }
 

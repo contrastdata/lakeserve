@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,6 +13,9 @@ use lakeserve_common::spec;
 pub struct ViewPlan {
     plan: Arc<LogicalPlan>,
     reads: Arc<[ViewRead]>,
+    /// For each column, the DataFrames of the session that have it, by their plan IDs, and its
+    /// position in the output of each.
+    plan_columns: Arc<[BTreeMap<i64, usize>]>,
 }
 
 impl ViewPlan {
@@ -20,7 +23,19 @@ impl ViewPlan {
         Self {
             plan,
             reads: reads.into(),
+            plan_columns: Arc::new([]),
         }
+    }
+
+    pub fn with_plan_columns(self, plan_columns: Vec<BTreeMap<i64, usize>>) -> Self {
+        Self {
+            plan_columns: plan_columns.into(),
+            ..self
+        }
+    }
+
+    pub fn plan_columns(&self) -> &[BTreeMap<i64, usize>] {
+        &self.plan_columns
     }
 
     /// The plan as it was when the view was created.

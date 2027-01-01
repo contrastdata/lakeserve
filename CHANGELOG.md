@@ -561,6 +561,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
   `spark.sql.storeAssignmentPolicy = LEGACY`.
 
+- A column of a DataFrame, such as `df.a` in PySpark, is found wherever Spark finds it: after
+  `groupBy` and `pivot`, in a join of a DataFrame with one made of it, and in a temporary view.
+  `df["*"]` and `join(other, "id", "cross")` work. Where the column is missing or there twice, the
+  error has Spark's condition, and `spark.sql.analyzer.strictDataFrameColumnResolution` is followed.
 - `log` takes one argument, for the natural logarithm, and is NULL if the base is not positive.
   `factorial` is NULL out of 0 to 20 instead of an error, and takes other numbers and strings.
   `sign` and `signum` keep the sign of a zero.

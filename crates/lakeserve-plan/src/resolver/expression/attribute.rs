@@ -20,7 +20,8 @@ use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::lambda::LAMBDA_VARIABLE;
 use crate::resolver::expression::unresolved::{
-    ambiguous_reference, no_such_field, unresolved_column,
+    ambiguous_dataframe_column, ambiguous_reference, no_such_field, quoted_sql, unresolved_column,
+    unresolved_dataframe_column,
 };
 use crate::resolver::state::{FieldInfo, PlanResolverState, SessionVariableUse};
 use crate::session_variable::{ReadSessionVariable, session_variable_value};
@@ -43,6 +44,7 @@ enum Roots {
 }
 
 impl PlanResolver<'_> {
+    /// Resolves a name, which is that of a column of a DataFrame if it has a `plan_id`.
     pub(super) fn resolve_expression_attribute(
         &self,
         name: spec::ObjectName,
@@ -58,6 +60,31 @@ impl PlanResolver<'_> {
             };
             return Ok(field);
         }
+        if let Some(field) = self.find_attribute(&name, plan_id, schema, state)? {
+            return Ok(field);
+        }
+        let Some(plan_id) = plan_id else {
+            return Err(self.missing_column(&name, None, schema, state));
+        };
+        // The name alone stands for a column that the DataFrame has, but the input no more, in the
+        // operators that find the columns of deeper inputs, such as sorts and filters.
+        let has_name =
+            state.missing_input(schema).is_some() || !self.config.strict_dataframe_columns;
+        if state.get_plan_schema(plan_id).is_none() || !has_name {
+            return Err(unresolved_dataframe_column(&quoted_sql(&name)));
+        }
+        self.find_attribute(&name, None, schema, state)?
+            .ok_or_else(|| self.missing_column(&name, None, schema, state))
+    }
+
+    /// Returns `None` if nothing in reach has the name.
+    fn find_attribute(
+        &self,
+        name: &spec::ObjectName,
+        plan_id: Option<i64>,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Option<NamedExpr>> {
         // Lambda parameters shadow columns inside a lambda function body. SQL lambda
         // bodies reference parameters as plain attributes, so the lambda scope stack
         // is consulted first. A `plan_id` indicates an explicit DataFrame column
@@ -80,7 +107,9 @@ impl PlanResolver<'_> {
                 && let Some(expr) =
                     self.resolve_potentially_nested_field(expr.clone(), &data_type, rest)?
             {
-                return Ok(NamedExpr::new(vec![display], expr).with_written(written));
+                return Ok(Some(
+                    NamedExpr::new(vec![display], expr).with_written(written),
+                ));
             }
             for part in rest {
                 expr = expr::Expr::ScalarFunction(ScalarFunction::new_udf(
@@ -88,10 +117,12 @@ impl PlanResolver<'_> {
                     vec![expr, lit(part.as_ref().to_string())],
                 ));
             }
-            return Ok(NamedExpr::new(vec![display], expr).with_written(written));
+            return Ok(Some(
+                NamedExpr::new(vec![display], expr).with_written(written),
+            ));
         }
         if let Some((name, expr)) = self.resolve_aggregate_field(
-            &name,
+            name,
             &state
                 .get_grouping_for_having()
                 .iter()
@@ -99,22 +130,22 @@ impl PlanResolver<'_> {
                 .cloned()
                 .collect::<Vec<_>>(),
         )? {
-            return Ok(NamedExpr::new(vec![name], expr));
+            return Ok(Some(NamedExpr::new(vec![name], expr)));
         }
         if let Some((name, expr)) =
-            self.resolve_aggregate_field(&name, state.get_projections_for_having())?
+            self.resolve_aggregate_field(name, state.get_projections_for_having())?
         {
-            return Ok(NamedExpr::new(vec![name], expr));
+            return Ok(Some(NamedExpr::new(vec![name], expr)));
         }
         if let Some(Some(field)) =
-            self.resolve_field_of_alias(&name, state.get_projections_for_having(), schema)?
+            self.resolve_field_of_alias(name, state.get_projections_for_having(), schema)?
         {
-            return Ok(field);
+            return Ok(Some(field));
         }
         if let Some(plan_id) = plan_id
             && state.missing_input(schema).is_some()
         {
-            self.verify_plan_attribute_root(&name, plan_id, state)?;
+            self.verify_plan_attribute_root(name, plan_id, state)?;
         }
         // Sort resolution can discard even the operator's own output when a
         // nested field or root is invalid. Filters and repartitions reject that
@@ -130,39 +161,42 @@ impl PlanResolver<'_> {
             },
         );
         let local = self
-            .resolve_field_or_nested_field(&name, plan_id, local_schema, state)
-            .map_err(|error| Self::discard_failed_output(&name, schema, 0, error, state))?;
+            .resolve_field_or_nested_field(name, plan_id, local_schema, state)
+            .map_err(|error| Self::discard_failed_output(name, schema, 0, error, state))?;
         if let FieldResolution::Resolved(field) = local {
-            return Ok(field);
+            return Ok(Some(field));
         }
         if plan_id.is_none()
             && matches!(local, FieldResolution::Missing)
             && let Some(field) =
-                self.resolve_field_of_alias(&name, state.get_lateral_projections(), schema)?
+                self.resolve_field_of_alias(name, state.get_lateral_projections(), schema)?
         {
-            return field.ok_or_else(|| {
-                PlanError::analysis(format!("cannot resolve lateral alias: {name:?}"))
-            });
+            return match field {
+                Some(field) => Ok(Some(field)),
+                None => Err(PlanError::analysis(format!(
+                    "cannot resolve lateral alias: {name:?}"
+                ))),
+            };
         }
         if self.config.group_by_aliases
             && let Some((name, expr)) =
-                self.resolve_aggregate_field(&name, state.get_projections_for_grouping())?
+                self.resolve_aggregate_field(name, state.get_projections_for_grouping())?
         {
-            return Ok(NamedExpr::new(vec![name], expr));
+            return Ok(Some(NamedExpr::new(vec![name], expr)));
         }
         if let Some(field) = self
-            .resolve_hidden_field(&name, plan_id, local_schema, state)
-            .map_err(|error| Self::discard_failed_output(&name, schema, 0, error, state))?
+            .resolve_hidden_field(name, plan_id, local_schema, state)
+            .map_err(|error| Self::discard_failed_output(name, schema, 0, error, state))?
         {
-            return Ok(field);
+            return Ok(Some(field));
         }
         // Spark resolves literal function names (e.g. `current_date`) that the output does
         // not have to the functions, before missing attributes and outer references.
-        if plan_id.is_none() && Self::is_literal_function_name(&name) {
+        if plan_id.is_none() && Self::is_literal_function_name(name) {
             let function_name = name.parts()[0].as_ref().to_ascii_lowercase();
             if function_name == "grouping__id" {
                 // TODO: Resolve the Hive grouping ID name to Spark's grouping aggregate.
-                return Err(unresolved_column(&name, schema, state));
+                return Err(unresolved_column(name, schema, state));
             }
             let function_name = match function_name.as_str() {
                 "user" | "session_user" => "current_user",
@@ -181,7 +215,7 @@ impl PlanResolver<'_> {
                 "current_time" => "current_time(6)".to_string(),
                 name => format!("{name}()"),
             };
-            return Ok(NamedExpr::new(vec![name], expr));
+            return Ok(Some(NamedExpr::new(vec![name], expr)));
         }
         let missing_input_schemas = state
             .missing_input(schema)
@@ -190,7 +224,7 @@ impl PlanResolver<'_> {
         // A projected struct with an invalid nested path shadows any older struct
         // of the same name. Only an absent root can be recovered from a descendant.
         if !missing_input_schemas.is_empty() && matches!(local, FieldResolution::Unsupported) {
-            return Err(self.missing_column(&name, plan_id, schema, state));
+            return Err(self.missing_column(name, plan_id, schema, state));
         }
         // Spark discards all tentative bindings to a descendant output where resolution
         // fails and continues with deeper outputs, then outer references.
@@ -198,37 +232,37 @@ impl PlanResolver<'_> {
         // a discarded output can still bind there once the failing name resolves deeper.
         // DataFrame column references (plan IDs) are never discarded in Spark either.
         for (index, input_schema) in missing_input_schemas.iter().enumerate().skip(1) {
-            match self.resolve_field_or_nested_field(&name, plan_id, input_schema, state) {
-                Ok(FieldResolution::Resolved(field)) => return Ok(field),
+            match self.resolve_field_or_nested_field(name, plan_id, input_schema, state) {
+                Ok(FieldResolution::Resolved(field)) => return Ok(Some(field)),
                 Ok(FieldResolution::Missing) => {}
                 Ok(FieldResolution::Unsupported) => {
                     // An array item that Spark can extract keeps this
                     // output's bindings. Do not fall back to an older attribute.
-                    return Err(self.missing_column(&name, plan_id, schema, state));
+                    return Err(self.missing_column(name, plan_id, schema, state));
                 }
                 Err(error) => {
                     return Err(Self::discard_failed_output(
-                        &name, schema, index, error, state,
+                        name, schema, index, error, state,
                     ));
                 }
             }
-            match self.resolve_hidden_field(&name, plan_id, input_schema, state) {
-                Ok(Some(field)) => return Ok(field),
+            match self.resolve_hidden_field(name, plan_id, input_schema, state) {
+                Ok(Some(field)) => return Ok(Some(field)),
                 Ok(None) => {}
                 Err(error) => {
                     return Err(Self::discard_failed_output(
-                        &name, schema, index, error, state,
+                        name, schema, index, error, state,
                     ));
                 }
             }
         }
         let Some(outer_schema) = state.get_outer_query_schema().cloned() else {
             if plan_id.is_none()
-                && let Some(variable) = self.resolve_session_variable(&name, state)?
+                && let Some(variable) = self.resolve_session_variable(name, state)?
             {
-                return Ok(variable);
+                return Ok(Some(variable));
             }
-            return Err(self.missing_column(&name, plan_id, schema, state));
+            return Ok(None);
         };
         // An outer attribute may also belong to a query that encloses the outer query.
         let enclosing = state
@@ -236,16 +270,16 @@ impl PlanResolver<'_> {
             .cloned()
             .collect::<Vec<_>>();
         for schema in std::iter::once(&outer_schema).chain(&enclosing) {
-            if let Some(field) = self.resolve_outer_field(&name, schema, state)? {
-                return Ok(field);
+            if let Some(field) = self.resolve_outer_field(name, schema, state)? {
+                return Ok(Some(field));
             }
         }
         if plan_id.is_none()
-            && let Some(variable) = self.resolve_session_variable(&name, state)?
+            && let Some(variable) = self.resolve_session_variable(name, state)?
         {
-            return Ok(variable);
+            return Ok(Some(variable));
         }
-        Err(self.missing_column(&name, plan_id, schema, state))
+        Ok(None)
     }
 
     /// Resolves a name that no column has to a variable of the session or a field of its value.
@@ -453,6 +487,9 @@ impl PlanResolver<'_> {
                     return None;
                 }
                 let info = state.get_field_info(field.name()).ok()?;
+                if plan_id.is_some_and(|id| state.is_of_other_join_input(schema, position, id)) {
+                    return None;
+                }
                 let is_root = match roots {
                     Roots::Output => {
                         !info.is_metadata() && (!info.is_hidden() || qualifier.is_some())
@@ -504,6 +541,12 @@ impl PlanResolver<'_> {
             if fields.any(|(other_qualifier, _, other)| {
                 other_qualifier != qualifier || other.origin() != info.origin()
             }) {
+                if let Some(plan_id) = plan_id {
+                    // The DataFrame itself can have the name twice, or else the input has the
+                    // DataFrame twice.
+                    self.verify_plan_attribute_root(name, plan_id, state)?;
+                    return Err(ambiguous_dataframe_column(&quoted_sql(name)));
+                }
                 let fields = self.matching_root_fields(
                     schema,
                     q.as_ref(),
@@ -559,8 +602,9 @@ impl PlanResolver<'_> {
                     .next()?;
                 Some((Arc::clone(field), root.as_ref().to_string(), inner))
             });
+        let unresolved = || unresolved_column(name, &Self::local_schema(schema, state), state);
         let Some((field, mut base, inner)) = found else {
-            return unresolved_column(name, schema, state);
+            return unresolved();
         };
         let mut data_type = field.data_type();
         for part in inner {
@@ -594,7 +638,7 @@ impl PlanResolver<'_> {
                 }
             }
         }
-        unresolved_column(name, schema, state)
+        unresolved()
     }
 
     fn resolve_aggregate_field(

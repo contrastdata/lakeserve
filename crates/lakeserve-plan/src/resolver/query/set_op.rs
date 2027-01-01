@@ -146,8 +146,12 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let (left, right, operator) = SetOperator::of(op);
+        let resolved_plans = state.resolved_plans();
         let left = self.resolve_query_plan(left, state).await?;
         let right = self.resolve_query_plan(right, state).await?;
+        if operator.set_op_type == spec::SetOpType::Union {
+            state.forget_plans(resolved_plans);
+        }
         self.combine_query_set_operation(left, right, operator, state)
     }
 
@@ -261,7 +265,7 @@ impl PlanResolver<'_> {
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
-                    state.clear_field_plan_ids(field.name())?;
+                    state.clear_plan_columns(field.name())?;
                 }
                 if is_all {
                     Ok(LogicalPlanBuilder::new(left).union(right)?.build()?)
@@ -439,17 +443,19 @@ impl PlanResolver<'_> {
                     .zip(right)
                     .all(|(left, right)| same_type(left, right))
         };
+        let resolved_plans = state.resolved_plans();
         // Resolves to one plan at least, as the first input does.
         let mut open: Vec<Arc<LogicalPlan>> = vec![];
         let mut levels = 0;
         for input in inputs {
             let input = self.resolve_query_plan(input, state).await?;
+            state.forget_plans(resolved_plans);
             let Some(first) = open.first() else {
                 open.push(Arc::new(input));
                 continue;
             };
             for field in first.schema().fields() {
-                state.clear_field_plan_ids(field.name())?;
+                state.clear_plan_columns(field.name())?;
             }
             if same_types(first, &input) {
                 open.push(Arc::new(input));
