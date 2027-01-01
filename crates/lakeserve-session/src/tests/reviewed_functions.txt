@@ -462,7 +462,6 @@ scalar upper
 scalar url_decode
 scalar url_encode
 scalar variant_get
-scalar variant_to_json
 scalar vector_cosine_similarity
 scalar vector_inner_product
 scalar vector_l2_distance

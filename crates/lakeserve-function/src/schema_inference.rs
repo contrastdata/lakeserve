@@ -19,25 +19,28 @@ pub(crate) enum InferredType {
     Variant,
 }
 
-/// Defines how format-specific incompatible scalar types are merged.
-pub(crate) trait TypeMerger {
-    fn merge_atomic(&self, left: InferredType, right: InferredType) -> InferredType;
-}
-
 impl InferredType {
-    /// Recursively merges two inferred types while delegating format-specific
-    /// scalar coercion and incompatible-type handling to the merger.
-    pub(crate) fn merge_with(self, other: InferredType, merger: &impl TypeMerger) -> InferredType {
+    /// The most specific type that values of both types can have, as Spark's
+    /// `JsonInferSchema.compatibleType`, or `incompatible` for types that have none in common.
+    pub(crate) fn merge_with(
+        self,
+        other: InferredType,
+        incompatible: &InferredType,
+    ) -> InferredType {
+        use InferredType::*;
         match (self, other) {
-            (InferredType::Null, other) | (other, InferredType::Null) => other,
+            (Null, other) | (other, Null) => other,
             (left, right) if left == right => left,
-            (InferredType::Array(left), InferredType::Array(right)) => {
-                InferredType::Array(Box::new(left.merge_with(*right, merger)))
-            }
-            (InferredType::Struct(left), InferredType::Struct(right)) => {
-                InferredType::Struct(merge_fields(left, right, merger))
-            }
-            (left, right) => merger.merge_atomic(left, right),
+            (Array(left), Array(right)) => Array(Box::new(left.merge_with(*right, incompatible))),
+            (Struct(left), Struct(right)) => Struct(merge_fields(left, right, incompatible)),
+            (Long, Float) | (Float, Long) => Float,
+            (Long | Float | Decimal(..), Double) | (Double, Long | Float | Decimal(..)) => Double,
+            // A long is at most `DECIMAL(20, 0)` when promoted to a decimal.
+            (Long, Decimal(p, s)) | (Decimal(p, s), Long) => merge_decimals(p, s, 20, 0),
+            (Decimal(p1, s1), Decimal(p2, s2)) => merge_decimals(p1, s1, p2, s2),
+            (Date | TimestampNtz, Timestamp) | (Timestamp, Date | TimestampNtz) => Timestamp,
+            (Date, TimestampNtz) | (TimestampNtz, Date) => TimestampNtz,
+            _ => incompatible.clone(),
         }
     }
 
@@ -92,7 +95,7 @@ impl InferredType {
 fn merge_fields(
     left: Vec<(String, InferredType)>,
     right: Vec<(String, InferredType)>,
-    merger: &impl TypeMerger,
+    incompatible: &InferredType,
 ) -> Vec<(String, InferredType)> {
     let mut fields = left;
     fields.extend(right);
@@ -103,7 +106,7 @@ fn merge_fields(
         match merged.last_mut() {
             Some((last_name, last_type)) if *last_name == name => {
                 let previous = std::mem::replace(last_type, InferredType::Null);
-                *last_type = previous.merge_with(ty, merger);
+                *last_type = previous.merge_with(ty, incompatible);
             }
             _ => merged.push((name, ty)),
         }

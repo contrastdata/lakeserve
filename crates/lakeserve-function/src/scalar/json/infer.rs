@@ -7,7 +7,7 @@ use crate::scalar::json::json_reader::{Malformed, Scanner, Token, is_blank, malf
 use crate::scalar::text_format::{
     MAX_DECIMAL_PRECISION, ReadMode, TextFormats, TextOptions, decimal_digits,
 };
-use crate::schema_inference::{InferredType, TypeMerger, merge_decimals};
+use crate::schema_inference::InferredType;
 
 /// The options that say which type a value has.
 pub(super) struct InferOptions {
@@ -198,24 +198,7 @@ fn infer_integer(text: &str) -> InferredType {
     }
 }
 
-/// Returns the most specific type that both types can be promoted to,
-/// mirroring Spark's `JsonInferSchema.compatibleType`.
+/// The type of values that have one of both types: a string can have the text of any.
 pub(super) fn merge_types(left: InferredType, right: InferredType) -> InferredType {
-    left.merge_with(right, &JsonTypeMerger)
-}
-
-struct JsonTypeMerger;
-
-impl TypeMerger for JsonTypeMerger {
-    fn merge_atomic(&self, left: InferredType, right: InferredType) -> InferredType {
-        use InferredType::*;
-        match (left, right) {
-            (Long, Double) | (Double, Long) => Double,
-            // A long is at most `DECIMAL(20, 0)` when promoted to a decimal.
-            (Long, Decimal(p, s)) | (Decimal(p, s), Long) => merge_decimals(p.max(20), s, 20, 0),
-            (Double, Decimal(_, _)) | (Decimal(_, _), Double) => Double,
-            (Decimal(p1, s1), Decimal(p2, s2)) => merge_decimals(p1, s1, p2, s2),
-            _ => String,
-        }
-    }
+    left.merge_with(right, &InferredType::String)
 }

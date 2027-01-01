@@ -15,7 +15,7 @@ use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::variant::utils::helper::{
     strip_trailing_zeros, try_field_as_variant_array, try_parse_variant_scalar,
 };
-use crate::schema_inference::{InferredType, TypeMerger};
+use crate::schema_inference::InferredType;
 
 /// Returns the schema (type string) of a variant value using Spark type names.
 ///
@@ -161,15 +161,7 @@ pub(crate) fn variant_to_inferred_type(variant: &Variant) -> InferredType {
 }
 
 pub(crate) fn merge_variant_types(left: InferredType, right: InferredType) -> InferredType {
-    left.merge_with(right, &VariantTypeMerger)
-}
-
-struct VariantTypeMerger;
-
-impl TypeMerger for VariantTypeMerger {
-    fn merge_atomic(&self, _left: InferredType, _right: InferredType) -> InferredType {
-        InferredType::Variant
-    }
+    left.merge_with(right, &InferredType::Variant)
 }
 
 pub(crate) fn variant_type_to_spark_type(inferred: &InferredType) -> String {

@@ -130,6 +130,7 @@ mod tests {
 
     mod missing_paths;
     mod nested_nullability;
+    mod nested_variant_casts;
     mod nullable_query_columns;
     mod overlay;
     mod pandas_functions;
@@ -196,6 +197,7 @@ mod tests {
     mod variant_casts;
 
     mod unordered_types;
+    mod variant_values;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;

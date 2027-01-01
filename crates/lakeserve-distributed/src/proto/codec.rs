@@ -289,7 +289,6 @@ use lakeserve_function::scalar::variant::spark_schema_of_variant::SparkSchemaOfV
 use lakeserve_function::scalar::variant::spark_to_variant_object::SparkToVariantObjectUdf;
 use lakeserve_function::scalar::variant::spark_variant_explode::SparkVariantExplodeUdf;
 use lakeserve_function::scalar::variant::spark_variant_get::SparkVariantGet;
-use lakeserve_function::scalar::variant::spark_variant_to_json::SparkVariantToJsonUdf;
 use lakeserve_function::scalar::vector::cosine_similarity::VectorCosineSimilarity;
 use lakeserve_function::scalar::vector::inner_product::VectorInnerProduct;
 use lakeserve_function::scalar::vector::l2_distance::VectorL2Distance;

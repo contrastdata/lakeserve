@@ -410,6 +410,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `commit.retry.*` properties when another writer commits first, and wait between their attempts.
   They tried five times without waiting, which a busy table could refuse every time.
 
+- `CAST` converts a VARIANT inside arrays, maps and structs, as `CAST(array(1, 2) AS
+  ARRAY<VARIANT>)`. A VARIANT that does not convert is an error without ANSI mode too, as in Spark.
+
 - The types of CSV files read with `inferSchema`, and of JSON files, come from all files. Only 10 of
   them were read, and a type that did not fit the others failed the read.
 - `df.repartitionByRange` and the hint `REPARTITION_BY_RANGE` put rows in partitions by consecutive
@@ -710,6 +713,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `WHERE` sees the columns of a `LATERAL VIEW`, as in `SELECT x FROM t LATERAL VIEW explode(a) v AS x
   WHERE x > 1`. It failed because the filter ran before the view.
 
+- A VARIANT in an array, struct or map stays one when `to_variant_object` or `CAST(... AS VARIANT)`
+  makes a VARIANT of the whole, and NULL fields stay in it. Map keys that are not strings,
+  intervals and two fields of the same name are refused, as in Spark. `schema_of_variant` finds the
+  common type of numbers and of times.
+
 - `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
   not implemented.
 
@@ -745,6 +753,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
+
+- The timestamps in the JSON and the text of a VARIANT are in the time zone of the session, or that
+  of the `timeZone` option, and written as `2024-01-01 00:00:00-05:00`. They were in UTC.
 
 - Functions of strings take `BINARY` columns of tables: `regexp_extract`, `instr`, `replace`, `split`,
   `url_encode` and others. Sketch and bitmap aggregates of such columns can be merged and estimated.
