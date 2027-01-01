@@ -596,10 +596,15 @@ impl RemoteExecutionCodec {
             "try_url_decode" => Ok(Arc::new(ScalarUDF::from(TryUrlDecode::new()))),
             "url_decode" => Ok(Arc::new(ScalarUDF::from(UrlDecode::new()))),
             "url_encode" => Ok(Arc::new(ScalarUDF::from(UrlEncode::new()))),
-            _ => match TupleSketchFunction::try_from_name(name) {
-                Some(f) => Ok(Arc::new(ScalarUDF::from(f))),
-                None => plan_err!("could not find scalar function: {name}"),
-            },
+            _ => {
+                if let Some(function) = TupleSketchFunction::try_from_name(name) {
+                    Ok(Arc::new(ScalarUDF::from(function)))
+                } else if let Some(function) = ArrayItem::try_from_name(name) {
+                    Ok(Arc::new(ScalarUDF::from(function)))
+                } else {
+                    plan_err!("could not find scalar function: {name}")
+                }
+            }
         }
     }
 
@@ -617,6 +622,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkArrayCompact>()
             || node_inner.is::<SparkCast>()
             || node_inner.is::<TupleSketchFunction>()
+            || node_inner.is::<ArrayItem>()
             || node_inner.is::<VectorCosineSimilarity>()
             || node_inner.is::<VectorInnerProduct>()
             || node_inner.is::<VectorL2Distance>()

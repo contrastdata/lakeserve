@@ -24,7 +24,10 @@ mod tuple_sketch;
 mod window;
 
 pub(crate) use aggregate::get_built_in_aggregate_function;
-pub(crate) use scalar::{cast_function_type, get_lambda_parameters, is_higher_order_function};
+pub(crate) use scalar::{
+    array_item, array_item_type, cast_function_type, get_lambda_parameters,
+    is_higher_order_function,
+};
 pub(crate) use window::{filter_window_aggregate, get_built_in_window_function};
 
 lazy_static! {

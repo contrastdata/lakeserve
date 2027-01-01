@@ -88,6 +88,10 @@ As in Spark, these are analysis errors with `OVER`:
 |---|---|---|
 | `array_contains_all` | Stable | Lakeserve extension: whether an array contains every element of another. |
 
+`a[i]` and `get(a, i)` count from 0, `element_at(a, i)` and `try_element_at(a, i)` from 1, or from the
+end if `i` is negative. Beyond the array, `a[i]` and `element_at` fail with ANSI mode, and the others
+give NULL.
+
 ## Collection functions
 
 `cardinality`, `concat`, `element_at`, `size`, `try_element_at`, `||`

@@ -424,7 +424,11 @@ impl From<CommonErrorCause> for SparkThrowable {
                     SparkThrowable::ArithmeticException(x)
                 } else if matches!(
                     error_condition(&x),
-                    Some("NOT_NULL_ASSERT_VIOLATION" | "MERGE_CARDINALITY_VIOLATION")
+                    Some(
+                        "NOT_NULL_ASSERT_VIOLATION"
+                            | "MERGE_CARDINALITY_VIOLATION"
+                            | "INVALID_INDEX_OF_ZERO"
+                    )
                 ) {
                     SparkThrowable::SparkRuntimeException(x)
                 } else if is_timestamp_parse_error(&x) {
@@ -445,6 +449,7 @@ fn is_timestamp_parse_error(message: &str) -> bool {
 
 fn is_array_index_out_of_bounds_error(message: &str) -> bool {
     message.contains("[INVALID_ARRAY_INDEX]")
+        || message.contains("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT]")
 }
 
 fn cast_error_to_throwable(message: String) -> SparkThrowable {

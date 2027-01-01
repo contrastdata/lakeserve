@@ -312,6 +312,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `try_sum` and `try_avg` of intervals.
 
+- `a[i]` reads the item of an array at any integer index, such as `a[size(a) - 1]`, a column, or the
+  index of a lambda. It only took constants. `element_at` and `get` compute their arguments once, so
+  they work with `rand()`, and `a['x']` of an array of structs gives the array of their field `x`.
+  The errors of all these have Spark's conditions, such as `INVALID_ARRAY_INDEX_IN_ELEMENT_AT`.
+
 - A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
   outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
   ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
@@ -806,8 +811,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   followed those estimates on a statement's first run, before history corrected them.
 
 ### Added
-
-
 
 - Iceberg writes take `snapshot-property.<key>` as an option or, for a whole session, as
   `spark.sql.iceberg.snapshot-property.<key>`, and add it to the snapshot's summary. The session

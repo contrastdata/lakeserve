@@ -37,6 +37,7 @@ mod tests {
 
     mod aggregate_arguments;
     mod arguments_by_name;
+    mod array_items;
 
     mod altered_views;
     mod batch_shapes;

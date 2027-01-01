@@ -20,7 +20,11 @@ const REVIEWED: &str = include_str!("reviewed_functions.txt");
 
 /// Calls of the scalar functions that plans can name and that a session does not list, which
 /// have no examples of their own.
-const UNLISTED: [(&str, &str); 21] = [
+const UNLISTED: [(&str, &str); 22] = [
+    (
+        "array",
+        "SELECT array(a, b)[a] FROM VALUES (1, 2) AS t(a, b)",
+    ),
     (
         "approx_top_k_estimate",
         "SELECT approx_top_k_estimate(approx_top_k_accumulate(v)) FROM VALUES (1), (2) AS t(v)",

@@ -1,16 +1,16 @@
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
+use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit};
 use datafusion_functions::core::expr_fn::coalesce;
-use datafusion_functions::math::expr_fn::abs;
 use datafusion_functions_nested::expr_fn;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
+use lakeserve_function::scalar::array::array_item::ArrayIndexing;
 use lakeserve_function::scalar::collection::spark_concat::SparkConcat;
 use lakeserve_function::scalar::collection::spark_reverse::SparkReverse;
-use lakeserve_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::scalar::array::array_item;
 use crate::resolver::{Unified, with_units_of, with_units_of_value};
 
 fn concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -58,39 +58,18 @@ fn size(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 }
 
 fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanResult<expr::Expr> {
+    let context = input.function_context;
     let (collection, element) = input.arguments.two()?;
-    let name = if is_try {
-        "try_element_at"
-    } else {
-        "element_at"
+    if let DataType::Map(entries, _) = collection.get_type(context.schema)? {
+        let value = expr_fn::array_element(expr_fn::map_extract(collection, element), lit(1));
+        return Ok(with_units_of_value(value, &entries));
+    }
+    let (name, indexing) = match (is_try, context.plan_config.ansi_mode) {
+        (true, _) => ("try_element_at", ArrayIndexing::TryElementAt),
+        (false, true) => ("element_at", ArrayIndexing::ElementAt),
+        (false, false) => ("element_at", ArrayIndexing::TryElementAt),
     };
-    let null_or_out_of_bounds = if is_try || !input.function_context.plan_config.ansi_mode {
-        lit(ScalarValue::Null)
-    } else {
-        ScalarUDF::from(RaiseError::new()).call(vec![lit("element_at: the index is out of bounds")])
-    };
-
-    Ok(match collection.get_type(input.function_context.schema)? {
-        DataType::List(_)
-        | DataType::ListView(_)
-        | DataType::FixedSizeList(..)
-        | DataType::LargeList(_)
-        | DataType::LargeListView(_) => {
-            when(element.clone().eq(lit(0)), ScalarUDF::from(RaiseError::new()).call(
-            vec![lit(format!("{name}: the index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1)"))]
-                )).when( abs(element.clone()).not_between(lit(1), expr_fn::array_length(collection.clone())),
-                null_or_out_of_bounds
-                )
-                .when(lit(true), expr_fn::array_element(collection, element)).end()?
-        }
-        DataType::Map(entries, _) => {
-            let value = expr_fn::array_element(expr_fn::map_extract(collection, element), lit(1));
-            with_units_of_value(value, &entries)
-        }
-        wrong_type => ScalarUDF::from(RaiseError::new()).call(vec![lit(format!(
-            "{name} expects List or Map type as first argument, got {wrong_type:?}",
-        ))]),
-    })
+    array_item(name, indexing, collection, element, context.schema)
 }
 
 pub(super) fn list_built_in_collection_functions() -> Vec<(&'static str, ScalarFunction)> {

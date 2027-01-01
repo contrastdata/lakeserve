@@ -4,23 +4,23 @@ use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{Column, DFSchemaRef, ScalarValue, plan_datafusion_err};
 use datafusion_expr::expr::FieldMetadata;
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
+use datafusion_expr::{ExprSchemable, ScalarUDF, expr, lit};
 use datafusion_functions::core::expr_ext::FieldAccessor;
-use datafusion_functions::expr_fn as datafusion_fn;
-use datafusion_functions_nested::expr_fn::{array_element, array_length, map_extract};
+use datafusion_functions_nested::expr_fn::{array_element, map_extract};
 use lakeserve_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
-use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
-use lakeserve_common_datafusion::session::plan::PlanService;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
+use lakeserve_common_datafusion::variant::is_variant_storage_type;
+use lakeserve_function::scalar::array::array_item::ArrayIndexing;
 use lakeserve_function::scalar::drop_struct_field::DropStructField;
-use lakeserve_function::scalar::misc::raise_error::RaiseError;
 use lakeserve_function::scalar::update_struct_field::UpdateStructField;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::{array_item, array_item_type};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::attribute::find_struct_field;
-use crate::resolver::expression::{NamedExpr, with_units_of, with_units_of_value};
+use crate::resolver::expression::{NamedExpr, with_units_of_value};
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -243,6 +243,12 @@ impl PlanResolver<'_> {
             }
         }
 
+        fn missing_field(field: &str) -> PlanError {
+            PlanError::analysis(format!(
+                "[FIELD_NOT_FOUND] missing or ambiguous field: {field}"
+            ))
+        }
+
         let child_is_attribute_path = is_attribute_path(&child);
         let NamedExpr { name, expr, .. } =
             self.resolve_named_expression(child, schema, state).await?;
@@ -265,118 +271,69 @@ impl PlanResolver<'_> {
             return Ok(NamedExpr::new(vec![result_name], result_expr));
         }
 
-        // For other types (List, Struct), extraction must be a literal.
-        // SQL dot selectors are represented as literals; an attribute selector
-        // is a column expression and cannot select a struct field.
-        let extraction = match extraction {
-            spec::Expr::Literal(lit) => lit,
-            spec::Expr::UnresolvedAttribute { name, .. } => {
-                if matches!(data_type, DataType::Struct(_)) {
-                    // A column cannot select a struct field, even if it is named like one.
+        if let Some(item_type) = array_item_type(&data_type) {
+            // Arrays of structs have the fields of their items too.
+            if let spec::Expr::Literal(spec::Literal::Utf8 { value: Some(field) }) = &extraction
+                && matches!(item_type, DataType::Struct(_))
+            {
+                let values = self
+                    .resolve_potentially_nested_field(expr.clone(), &data_type, &[field])?
+                    .ok_or_else(|| missing_field(field));
+                if values.is_err() {
                     discard_failed_missing_input(&expr, child_is_attribute_path, schema, state);
-                    return Err(PlanError::AnalysisError(
-                        "extraction must be a literal".to_string(),
-                    ));
                 }
-                let name: Vec<String> = name.into();
-                spec::Literal::Utf8 {
-                    value: Some(name.one()?),
-                }
+                let name = format!("{}.{field}", name.one()?);
+                return Ok(NamedExpr::new(vec![name], values?));
             }
+            let NamedExpr {
+                name: index_name,
+                expr: index,
+                ..
+            } = self
+                .resolve_named_expression(extraction, schema, state)
+                .await?;
+            let name = format!("{}[{}]", name.one()?, index_name.one()?);
+            let indexing = match self.config.ansi_mode {
+                true => ArrayIndexing::Item,
+                false => ArrayIndexing::Get,
+            };
+            let item = array_item(&name, indexing, expr, index, schema)?;
+            return Ok(NamedExpr::new(vec![name], item));
+        }
+
+        // A field of a struct is known when the query is planned: a column cannot select it, even
+        // if it is named like one.
+        let is_variant = is_variant_storage_type(&data_type);
+        let field = match (&data_type, &extraction) {
+            (
+                DataType::Struct(fields),
+                spec::Expr::Literal(spec::Literal::Utf8 { value: Some(field) }),
+            ) => match find_struct_field(fields, field, self.config.case_sensitive) {
+                Ok(Some(found)) => Ok((field, found.name().to_string())),
+                _ => Err(missing_field(field)),
+            },
+            (DataType::Struct(_), _) if !is_variant => Err(PlanError::analysis(
+                "[INVALID_EXTRACT_FIELD_TYPE] Field name should be a non-null string literal.",
+            )),
             _ => {
-                // Array-index validation preserves the resolved array binding in Spark.
-                if !matches!(
-                    data_type,
-                    DataType::List(_)
-                        | DataType::LargeList(_)
-                        | DataType::FixedSizeList(_, _)
-                        | DataType::ListView(_)
-                        | DataType::LargeListView(_)
-                ) {
-                    discard_failed_missing_input(&expr, child_is_attribute_path, schema, state);
-                }
-                return Err(PlanError::invalid("extraction must be a literal"));
+                let base = expr.to_field(schema.as_ref())?.1;
+                Err(PlanError::analysis(format!(
+                    "[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"{}\". Need a complex type [STRUCT, ARRAY, MAP] but got \"{}\".",
+                    name.join("."),
+                    spark_sql_type(&base)
+                )))
             }
         };
-        let extraction = self.resolve_literal(extraction, state)?;
-        let service = self.ctx.extension::<PlanService>()?;
-        let extraction_name = service
-            .plan_formatter()
-            .literal_to_string(&extraction, &self.config.session_timezone)?;
-        let name = match data_type {
-            DataType::Struct(_) => {
-                format!("{}.{}", name.one()?, extraction_name)
+        match field {
+            Ok((field, found)) => {
+                let name = format!("{}.{field}", name.one()?);
+                Ok(NamedExpr::new(vec![name], expr.field(found)))
             }
-            _ => {
-                format!("{}[{}]", name.one()?, extraction_name)
-            }
-        };
-        let expr = match data_type {
-            DataType::List(field)
-            | DataType::LargeList(field)
-            | DataType::FixedSizeList(field, _)
-            | DataType::ListView(field)
-            | DataType::LargeListView(field) => {
-                let ScalarValue::Int64(index) = extraction.cast_to(&DataType::Int64)? else {
-                    return Err(PlanError::AnalysisError(format!(
-                        "invalid extraction value for array: {extraction}"
-                    )));
-                };
-                let index_expr = lit(ScalarValue::Int64(index));
-                let element = array_element(
-                    expr.clone(),
-                    lit(ScalarValue::Int64(index.map(|x| x.saturating_add(1)))),
-                );
-                let units = field.as_ref().clone().with_nullable(true);
-                if self.config.ansi_mode {
-                    let length = cast(array_length(expr.clone()), DataType::Int64);
-                    let message = datafusion_fn::concat(vec![
-                        lit("[INVALID_ARRAY_INDEX] The index "),
-                        cast(index_expr, DataType::Utf8),
-                        lit(" is out of bounds. The array has "),
-                        cast(length.clone(), DataType::Utf8),
-                        lit(
-                            " elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.",
-                        ),
-                    ]);
-                    let error = cast(
-                        ScalarUDF::from(RaiseError::new()).call(vec![message]),
-                        field.data_type().clone(),
-                    );
-                    let out_of_bounds = match index {
-                        Some(index) if index < 0 => expr.is_not_null(),
-                        Some(index) => expr.is_not_null().and(length.lt_eq(lit(index))),
-                        None => lit(false),
-                    };
-                    with_units_of(when(out_of_bounds, error).otherwise(element)?, units)
-                } else {
-                    with_units_of(element, units)
-                }
-            }
-            DataType::Struct(fields) => {
-                let ScalarValue::Utf8(Some(name)) = extraction else {
-                    discard_failed_missing_input(&expr, child_is_attribute_path, schema, state);
-                    return Err(PlanError::AnalysisError(format!(
-                        "invalid extraction value for struct: {extraction}"
-                    )));
-                };
-                let Ok(Some(field)) = find_struct_field(&fields, &name, self.config.case_sensitive)
-                else {
-                    discard_failed_missing_input(&expr, child_is_attribute_path, schema, state);
-                    return Err(PlanError::AnalysisError(format!(
-                        "missing or ambiguous field: {name}"
-                    )));
-                };
-                expr.field(field.name().to_string())
-            }
-            _ => {
+            Err(error) => {
                 discard_failed_missing_input(&expr, child_is_attribute_path, schema, state);
-                return Err(PlanError::AnalysisError(format!(
-                    "cannot extract value from data type: {data_type}"
-                )));
+                Err(error)
             }
-        };
-        Ok(NamedExpr::new(vec![name], expr))
+        }
     }
 
     pub(super) async fn resolve_expression_update_fields(

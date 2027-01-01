@@ -150,6 +150,7 @@ use lakeserve_function::aggregate::tuple_sketch::TupleSketchAggregate;
 use lakeserve_function::aggregate::vector::avg::VectorAvg;
 use lakeserve_function::aggregate::vector_sum::VectorSum;
 use lakeserve_function::scalar::array::array_intersect::ArrayIntersect;
+use lakeserve_function::scalar::array::array_item::ArrayItem;
 use lakeserve_function::scalar::array::array_position::SparkArrayPosition;
 use lakeserve_function::scalar::array::arrays_zip::ArraysZip;
 use lakeserve_function::scalar::array::spark_array::SparkArray;

@@ -17,6 +17,7 @@ use lakeserve_common_datafusion::type_coercion::common_type::CommonType;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::array::array_intersect::ArrayIntersect;
+use lakeserve_function::scalar::array::array_item::{ArrayIndexing, ArrayItem};
 use lakeserve_function::scalar::array::array_position::SparkArrayPosition;
 use lakeserve_function::scalar::array::arrays_zip::ArraysZip;
 use lakeserve_function::scalar::array::spark_array::SparkArray;
@@ -160,8 +161,55 @@ fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     .end()?)
 }
 
-fn array_element(array: expr::Expr, element: expr::Expr) -> expr::Expr {
-    expr_fn::array_element(array, element + lit(1_i64))
+/// The item of `array` at `index`, whose types are checked as those of the function or operator
+/// with the name `name`.
+pub(crate) fn array_item(
+    name: &str,
+    indexing: ArrayIndexing,
+    array: expr::Expr,
+    index: expr::Expr,
+    schema: &datafusion_common::DFSchemaRef,
+) -> PlanResult<expr::Expr> {
+    let wrong_type = |position: &str, expected: &str, value: &expr::Expr| {
+        let field = value.to_field(schema.as_ref())?.1;
+        Err(PlanError::analysis(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}\" due to data type mismatch: The {position} parameter requires the \"{expected}\" type, but it has the type \"{}\".",
+            spark_sql_type(&field)
+        )))
+    };
+    if array_item_type(&array.get_type(schema.as_ref())?).is_none() {
+        return wrong_type("first", "ARRAY", &array);
+    }
+    let index_type = index.get_type(schema.as_ref())?;
+    if !index_type.is_integer() && !index_type.is_null() {
+        return wrong_type("second", "INTEGRAL", &index);
+    }
+    Ok(ScalarUDF::from(ArrayItem::new(indexing)).call(vec![array, index]))
+}
+
+/// The type of the items of an array.
+pub(crate) fn array_item_type(data_type: &DataType) -> Option<&DataType> {
+    match data_type {
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item) => Some(item.data_type()),
+        _ => None,
+    }
+}
+
+fn get(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let context = input.function_context;
+    let (array, index) = input.arguments.two()?;
+    let from = index.to_field(context.schema.as_ref())?.1;
+    let index = if from.data_type().is_integer() {
+        index
+    } else {
+        let to = Field::new("index", DataType::Int32, true);
+        cast_implicitly(index, &from, &to, context.schema, context.plan_config)?
+    };
+    array_item("get", ArrayIndexing::Get, array, index, context.schema)
 }
 
 fn array_contains(array: expr::Expr, element: expr::Expr) -> PlanResult<expr::Expr> {
@@ -671,7 +719,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ("arrays_overlap", F::custom(arrays_overlap)),
         ("arrays_zip", F::custom(arrays_zip)),
         ("flatten", F::custom(flatten)),
-        ("get", F::binary(array_element)),
+        ("get", F::custom(get)),
         ("sequence", F::custom(sequence)),
         ("shuffle", F::unary(array_fn::shuffle)),
         ("slice", F::custom(slice)),
