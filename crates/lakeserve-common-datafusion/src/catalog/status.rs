@@ -8,13 +8,16 @@ use crate::catalog::{
     CatalogPartitionField, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort, ViewPlan,
 };
 use crate::column_features::ColumnFeaturesBuilder;
-use crate::session::plan::PlanFormatter;
+use crate::type_name::schema_tree;
 
 /// Metadata key used by Spark Connect's column protocol for generation
 /// expressions. This is an input/output boundary value translated to the
 /// engine's canonical [`crate::column_features::ColumnFeatureKey`] at the
 /// protocol layer.
 pub const SPARK_GENERATION_EXPRESSION_METADATA_KEY: &str = "GENERATION_EXPRESSION";
+
+/// The table property in which a catalog may keep the comment of the table.
+const COMMENT_PROPERTY: &str = "comment";
 
 #[derive(Debug, Clone)]
 pub struct DatabaseStatus {
@@ -188,6 +191,13 @@ impl TableKind {
             | TableKind::TemporaryView { comment, .. }
             | TableKind::GlobalTemporaryView { comment, .. } => comment.clone(),
         }
+        .or_else(|| {
+            let property = self
+                .properties()
+                .iter()
+                .find(|(key, _)| key == COMMENT_PROPERTY);
+            property.map(|(_, comment)| comment.clone())
+        })
     }
 
     pub fn type_name(&self) -> &str {
@@ -220,14 +230,11 @@ impl TableKind {
         }
     }
 
-    pub fn partition_columns(&self) -> Vec<&TableColumnStatus> {
+    /// What the table is partitioned by.
+    pub fn partition_by(&self) -> &[CatalogPartitionField] {
         match self {
-            TableKind::Table {
-                columns,
-                partition_by,
-                ..
-            } if !partition_by.is_empty() => columns.iter().filter(|c| c.is_partition).collect(),
-            _ => vec![],
+            TableKind::Table { partition_by, .. } => partition_by,
+            _ => &[],
         }
     }
 
@@ -262,6 +269,9 @@ impl TableStatus {
     pub fn describe_extended_metadata(&self) -> Vec<(String, String)> {
         let mut rows = Vec::new();
 
+        if let Some(catalog) = &self.catalog {
+            rows.push(("Catalog".to_string(), catalog.clone()));
+        }
         rows.push(("Database".to_string(), self.database.join(".")));
         rows.push(("Table".to_string(), self.name.clone()));
         rows.push(("Type".to_string(), self.kind.type_name().to_string()));
@@ -278,14 +288,14 @@ impl TableStatus {
             rows.push(("View Text".to_string(), definition.to_string()));
         }
 
-        let properties = self.kind.properties();
+        // Some catalogs keep the comment as a property.
+        let properties = (self.kind.properties().iter())
+            .filter(|(key, _)| key != COMMENT_PROPERTY)
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>();
         if !properties.is_empty() {
-            let props_str = properties
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            rows.push(("Table Properties".to_string(), format!("[{props_str}]")));
+            let properties = format!("[{}]", properties.join(", "));
+            rows.push(("Table Properties".to_string(), properties));
         }
 
         if let Some(loc) = self.kind.location() {
@@ -295,26 +305,16 @@ impl TableStatus {
         rows
     }
 
-    pub fn show_table_extended_information(&self, formatter: &dyn PlanFormatter) -> Result<String> {
-        let mut output = String::new();
-
+    /// What `SHOW TABLE EXTENDED` tells of the table in its `information`, which ends in an empty
+    /// line. Tools such as dbt read the columns from it.
+    pub fn show_table_extended_information(&self) -> Result<String> {
+        let mut information = String::new();
         for (key, value) in self.describe_extended_metadata() {
-            output.push_str(&format!("{key}: {value}\n"));
+            information.push_str(&format!("{key}: {value}\n"));
         }
-
-        output.push_str("Schema: root\n");
-        for column in self.kind.columns() {
-            let data_type = formatter
-                .data_type_to_simple_string(&column.data_type)
-                .unwrap_or_else(|_| "invalid".to_string());
-            let nullable = if column.nullable { "true" } else { "false" };
-            output.push_str(&format!(
-                " |-- {}: {} (nullable = {})\n",
-                column.name, data_type, nullable
-            ));
-        }
-
-        Ok(output)
+        let fields = self.kind.columns().into_iter().map(|column| column.field());
+        information.push_str(&format!("Schema: {}\n", schema_tree(fields.collect())?));
+        Ok(information)
     }
 }
 

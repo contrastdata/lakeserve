@@ -144,7 +144,11 @@ impl CommandPlan {
                 | CommandNode::DescribeQuery { .. }
                 | CommandNode::DescribeTable { .. }
                 | CommandNode::ShowCreateTable { .. }
+                | CommandNode::ShowDatabases { .. }
+                | CommandNode::ShowCatalogs { .. }
                 | CommandNode::ShowTables { .. }
+                | CommandNode::ShowViews { .. }
+                | CommandNode::ShowColumns { .. }
                 | CommandNode::ShowPartitions { .. }
         )
     }
@@ -490,9 +494,23 @@ pub enum CommandNode {
         table: ObjectName,
         property: Option<String>,
     },
+    ShowDatabases {
+        qualifier: Option<ObjectName>,
+        pattern: Option<String>,
+    },
+    ShowCatalogs {
+        pattern: Option<String>,
+    },
     ShowTables {
         database: Option<ObjectName>,
         pattern: Option<String>,
+    },
+    ShowViews {
+        database: Option<ObjectName>,
+        pattern: Option<String>,
+    },
+    ShowColumns {
+        table: ObjectName,
     },
     ShowTableExtended {
         database: Option<ObjectName>,

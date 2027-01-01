@@ -5,7 +5,7 @@
       "output": {
         "success": {
           "command": {
-            "listViews": {
+            "showViews": {
               "database": null,
               "pattern": null
             },
@@ -19,7 +19,7 @@
       "output": {
         "success": {
           "command": {
-            "listViews": {
+            "showViews": {
               "database": null,
               "pattern": "*test*"
             },
@@ -33,7 +33,7 @@
       "output": {
         "success": {
           "command": {
-            "listViews": {
+            "showViews": {
               "database": [
                 "testcat",
                 "ns1",
@@ -52,7 +52,7 @@
       "output": {
         "success": {
           "command": {
-            "listViews": {
+            "showViews": {
               "database": [
                 "ns1"
               ],
@@ -68,7 +68,7 @@
       "output": {
         "success": {
           "command": {
-            "listViews": {
+            "showViews": {
               "database": [
                 "ns1"
               ],
@@ -84,7 +84,7 @@
       "output": {
         "success": {
           "command": {
-            "listViews": {
+            "showViews": {
               "database": [
                 "testcat",
                 "ns1",
@@ -103,7 +103,7 @@
       "output": {
         "success": {
           "command": {
-            "listViews": {
+            "showViews": {
               "database": null,
               "pattern": "*test*"
             },

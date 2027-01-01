@@ -336,6 +336,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The default of `lag` and `lead` is cast to the type of the values as `CAST` does, and a DATE for
   numbers is refused, where its days since 1970 were returned.
 
+- `SHOW DATABASES`, `SHOW VIEWS`, `SHOW COLUMNS` and `SHOW CATALOGS` have the columns that they have in
+  Spark: `namespace`; `namespace`, `viewName` and `isTemporary`; `col_name`; and `catalog`. They had
+  those of `spark.catalog.listDatabases()` and its like, so that programs that read the columns by name
+  failed.
+- `DESCRIBE TABLE` tells how a table is partitioned without `EXTENDED` too, and shows the transforms of
+  an Iceberg table, such as `days(ts)`, where it listed `ts` as a partition column.
+- `SHOW TABLE EXTENDED` shows the schema as the tree that Spark makes, with its type names and nested
+  fields. The comment of a table that a query created is its `Comment` and no longer one of its
+  properties, there and in `DESCRIBE TABLE EXTENDED`.
+- Without `spark.sql.warehouse.dir`, tables are in the absolute path of `spark-warehouse`. An Iceberg
+  table could not be created there, as its location has to be absolute.
+
 - A temporary view shows what its tables have now, as in Spark. A view of an Iceberg table, or of its
   metadata such as `t.snapshots`, kept showing the snapshot of when the view was created, and a view
   of any dropped table could still be read. A view keeps its columns when a table gets more; if one

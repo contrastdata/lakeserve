@@ -171,7 +171,8 @@ fn column_comment(column: &TableColumnStatus) -> String {
     comment.map_or_else(String::new, |comment| format!(" COMMENT {comment}"))
 }
 
-fn partition_field(field: &CatalogPartitionField) -> String {
+/// What a table is partitioned by, as `PARTITIONED BY` has it.
+pub(crate) fn partition_field(field: &CatalogPartitionField) -> String {
     let column = quote_name_if_needed(&field.column);
     match field.transform {
         None | Some(PartitionTransform::Identity) => column,

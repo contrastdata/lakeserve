@@ -346,6 +346,7 @@ impl PlanResolver<'_> {
             .get_database_by_qualifier(qualifier)
             .await?
             .location;
+        let warehouse = absolute_location(&self.config.default_warehouse_directory)?;
         // FIXME: Avoid reusing a renamed table's directory when recreating its
         // old name, while preserving the default location naming scheme.
         let (base, suffix) = match &location {
@@ -354,9 +355,7 @@ impl PlanResolver<'_> {
                 String::new(),
             ),
             None => (
-                self.config
-                    .default_warehouse_directory
-                    .trim_end_matches(object_store::path::DELIMITER),
+                warehouse.trim_end_matches(object_store::path::DELIMITER),
                 format!("-{}", uuid::Uuid::new_v4()),
             ),
         };
@@ -848,4 +847,14 @@ fn check_collation(properties: &[(String, String)]) -> PlanResult<()> {
         }
     }
     Ok(())
+}
+
+/// A location as it stays valid in another working directory. That of a URL does already.
+fn absolute_location(location: &str) -> PlanResult<String> {
+    if location.contains("://") || location.starts_with("file:") {
+        return Ok(location.to_string());
+    }
+    let path = std::path::absolute(location)
+        .map_err(|error| PlanError::invalid(format!("warehouse directory {location}: {error}")))?;
+    Ok(path.to_string_lossy().into_owned())
 }

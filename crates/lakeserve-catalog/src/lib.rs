@@ -11,6 +11,7 @@ pub mod manager;
 pub mod provider;
 pub mod publication;
 pub mod session_variable;
+mod statement_rows;
 pub mod table_state;
 pub mod temp_view;
 pub mod utils;

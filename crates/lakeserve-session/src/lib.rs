@@ -49,6 +49,7 @@ mod tests {
     mod case_nullability;
     mod cast_functions;
     mod casts_of_nested_values;
+    mod catalog_statements;
     mod changelog_view;
     mod column_groups;
     mod column_names;

@@ -49,6 +49,66 @@ pub fn spark_sql_type(field: &Field) -> String {
     }
 }
 
+/// Columns as the tree that Spark's `printSchema` shows.
+pub fn schema_tree(columns: Fields) -> Result<String> {
+    let mut tree = "root\n".to_string();
+    push_children(&mut tree, &DataType::Struct(columns), 0)?;
+    Ok(tree)
+}
+
+/// Adds a line to `tree` for each part of a nested type, and below it those of its own parts.
+fn push_children(tree: &mut String, parent: &DataType, depth: usize) -> Result<()> {
+    let mut push = |name: &str, child: &Field, null: Option<&str>| {
+        let indent = " |   ".repeat(depth);
+        let null = null.map(|label| format!(" ({label} = {})", child.is_nullable()));
+        let (type_name, null) = (tree_type_name(child)?, null.unwrap_or_default());
+        tree.push_str(&format!("{indent} |-- {name}: {type_name}{null}\n"));
+        push_children(tree, child.data_type(), depth + 1)
+    };
+    match parent {
+        data_type if is_marked_variant_storage_type(data_type) => {}
+        DataType::Struct(fields) => {
+            for field in fields {
+                push(field.name(), field, Some("nullable"))?;
+            }
+        }
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _) => push("element", element, Some("containsNull"))?,
+        DataType::Map(entries, _) => {
+            if let DataType::Struct(entry) = entries.data_type()
+                && let [key, value] = entry.as_ref()
+            {
+                push("key", key, None)?;
+                push("value", value, Some("valueContainsNull"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Spark's name of a type where it is not that of SQL, as `DataType.typeName` has it.
+fn tree_type_name(field: &Field) -> Result<String> {
+    let name = match field.data_type() {
+        data_type if is_marked_variant_storage_type(data_type) => "variant",
+        DataType::Struct(_) => "struct",
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => "array",
+        DataType::Map(..) => "map",
+        _ => {
+            let name = spark_field_type_to_string(field)?;
+            return Ok(match name.as_str() {
+                "tinyint" => "byte".to_string(),
+                "smallint" => "short".to_string(),
+                "int" => "integer".to_string(),
+                "bigint" => "long".to_string(),
+                _ => name,
+            });
+        }
+    };
+    Ok(name.to_string())
+}
+
 /// Whether Spark's types of two fields are the same, apart from what in them can be NULL.
 pub fn is_same_spark_type(left: &Field, right: &Field) -> bool {
     use DataType::*;

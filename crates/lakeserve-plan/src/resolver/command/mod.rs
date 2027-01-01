@@ -100,6 +100,26 @@ impl PlanResolver<'_> {
                 )
                 .await
             }
+            CommandNode::ShowDatabases { qualifier, pattern } => {
+                self.resolve_catalog_command(CatalogCommand::ShowDatabases {
+                    qualifier: qualifier.map(|x| x.into()).unwrap_or_default(),
+                    pattern,
+                })
+            }
+            CommandNode::ShowCatalogs { pattern } => {
+                self.resolve_catalog_command(CatalogCommand::ShowCatalogs { pattern })
+            }
+            CommandNode::ShowViews { database, pattern } => {
+                self.resolve_catalog_command(CatalogCommand::ShowViews {
+                    database: database.map(|x| x.into()).unwrap_or_default(),
+                    pattern,
+                })
+            }
+            CommandNode::ShowColumns { table } => {
+                self.resolve_catalog_command(CatalogCommand::ShowColumns {
+                    table: table.into(),
+                })
+            }
             CommandNode::ShowTables { database, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ShowTables {
                     database: database.map(|x| x.into()).unwrap_or_default(),

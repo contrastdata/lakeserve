@@ -373,7 +373,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let pattern = like
                 .map(|(_, pattern)| from_ast_string(pattern))
                 .transpose()?;
-            let node = spec::CommandNode::ListDatabases { qualifier, pattern };
+            let node = spec::CommandNode::ShowDatabases { qualifier, pattern };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::ShowCurrentNamespace { .. } => {
@@ -388,7 +388,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let pattern = like
                 .map(|(_, pattern)| from_ast_string(pattern))
                 .transpose()?;
-            let node = spec::CommandNode::ListCatalogs { pattern };
+            let node = spec::CommandNode::ShowCatalogs { pattern };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::CreateTable {
@@ -818,7 +818,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             } else {
                 table
             };
-            let node = spec::CommandNode::ListColumns { table };
+            let node = spec::CommandNode::ShowColumns { table };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::CreateView {
@@ -1011,7 +1011,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let pattern = like
                 .map(|(_, pattern)| from_ast_string(pattern))
                 .transpose()?;
-            let node = spec::CommandNode::ListViews { database, pattern };
+            let node = spec::CommandNode::ShowViews { database, pattern };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::RefreshFunction {

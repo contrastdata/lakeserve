@@ -5,7 +5,9 @@ use datafusion::execution::TaskContext;
 use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec::StorageLevel;
 use lakeserve_common_datafusion::array::serde::ArrowSerializer;
-use lakeserve_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
+use lakeserve_common_datafusion::catalog::{
+    DatabaseStatus, FunctionStatus, LakehouseOperation, TableKind,
+};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_source::datasource::{DataSourceRegistry, is_lakehouse_format};
@@ -14,6 +16,7 @@ use lakeserve_source::lakesource::{
     LakeSourceCreateTableResult, LakeSourcePurgeTableInfo, StagedTableMetadata, delete_files,
     is_text_index_property,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -28,6 +31,11 @@ use crate::provider::{
     CreateTemporaryViewOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
     DropTemporaryViewOptions, DropViewOptions,
 };
+use crate::statement_rows::{
+    DescribeDatabaseRow, DescribeFunctionRow, DescribeTableRow, ShowCatalogsRow, ShowColumnsRow,
+    ShowCurrentNamespaceRow, ShowDatabasesRow, ShowFunctionsRow, ShowTableExtendedRow,
+    ShowTablesRow, ShowViewsRow,
+};
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
@@ -37,6 +45,9 @@ pub enum CatalogCommand {
         catalog: String,
     },
     ListCatalogs {
+        pattern: Option<String>,
+    },
+    ShowCatalogs {
         pattern: Option<String>,
     },
     CurrentDatabase,
@@ -63,6 +74,10 @@ pub enum CatalogCommand {
         qualifier: Vec<String>,
         pattern: Option<String>,
     },
+    ShowDatabases {
+        qualifier: Vec<String>,
+        pattern: Option<String>,
+    },
     DropDatabase {
         database: Vec<String>,
         options: DropDatabaseOptions,
@@ -78,6 +93,10 @@ pub enum CatalogCommand {
         table: Vec<String>,
     },
     ShowTables {
+        database: Vec<String>,
+        pattern: Option<String>,
+    },
+    ShowViews {
         database: Vec<String>,
         pattern: Option<String>,
     },
@@ -136,6 +155,9 @@ pub enum CatalogCommand {
         options: AlterTableOptions,
     },
     ListColumns {
+        table: Vec<String>,
+    },
+    ShowColumns {
         table: Vec<String>,
     },
     FunctionExists {
@@ -240,6 +262,7 @@ impl CatalogCommand {
             CatalogCommand::CurrentCatalog => "CurrentCatalog",
             CatalogCommand::SetCurrentCatalog { .. } => "SetCurrentCatalog",
             CatalogCommand::ListCatalogs { .. } => "ListCatalogs",
+            CatalogCommand::ShowCatalogs { .. } => "ShowCatalogs",
             CatalogCommand::CurrentDatabase => "CurrentDatabase",
             CatalogCommand::ShowCurrentNamespace => "ShowCurrentNamespace",
             CatalogCommand::SetCurrentDatabase { .. } => "SetCurrentDatabase",
@@ -248,6 +271,7 @@ impl CatalogCommand {
             CatalogCommand::DatabaseExists { .. } => "DatabaseExists",
             CatalogCommand::GetDatabase { .. } => "GetDatabase",
             CatalogCommand::ListDatabases { .. } => "ListDatabases",
+            CatalogCommand::ShowDatabases { .. } => "ShowDatabases",
             CatalogCommand::DropDatabase { .. } => "DropDatabase",
             CatalogCommand::CreateTable { .. } => "CreateTable",
             CatalogCommand::TableExists { .. } => "TableExists",
@@ -257,6 +281,7 @@ impl CatalogCommand {
             CatalogCommand::ShowFunctions { .. } => "ShowFunctions",
             CatalogCommand::ListTables { .. } => "ListTables",
             CatalogCommand::ListViews { .. } => "ListViews",
+            CatalogCommand::ShowViews { .. } => "ShowViews",
             CatalogCommand::DropTable { .. } => "DropTable",
             CatalogCommand::RefreshTable { .. } => "RefreshTable",
             CatalogCommand::RefreshByPath { .. } => "RefreshByPath",
@@ -267,6 +292,7 @@ impl CatalogCommand {
             CatalogCommand::AlterTable { .. } => "AlterTable",
             CatalogCommand::RenameTable { .. } => "RenameTable",
             CatalogCommand::ListColumns { .. } => "ListColumns",
+            CatalogCommand::ShowColumns { .. } => "ShowColumns",
             CatalogCommand::FunctionExists { .. } => "FunctionExists",
             CatalogCommand::GetFunction { .. } => "GetFunction",
             CatalogCommand::ListFunctions { .. } => "ListFunctions",
@@ -297,6 +323,18 @@ impl CatalogCommand {
             CatalogCommand::GetTable { .. }
             | CatalogCommand::ListTables { .. }
             | CatalogCommand::ListViews { .. } => display.tables().schema()?,
+            CatalogCommand::ShowCatalogs { .. } => {
+                ArrowSerializer::default().schema::<ShowCatalogsRow>()?
+            }
+            CatalogCommand::ShowDatabases { .. } => {
+                ArrowSerializer::default().schema::<ShowDatabasesRow>()?
+            }
+            CatalogCommand::ShowViews { .. } => {
+                ArrowSerializer::default().schema::<ShowViewsRow>()?
+            }
+            CatalogCommand::ShowColumns { .. } => {
+                ArrowSerializer::default().schema::<ShowColumnsRow>()?
+            }
             CatalogCommand::ShowTables { .. } => {
                 ArrowSerializer::default().schema::<ShowTablesRow>()?
             }
@@ -374,6 +412,15 @@ impl CatalogCommand {
                 manager.set_default_catalog(catalog)?;
                 display.empty().to_record_batch(vec![])?
             }
+            CatalogCommand::ShowCatalogs { pattern } => {
+                let catalogs = manager.list_catalogs(pattern.as_deref())?.into_iter();
+                let rows = catalogs
+                    .map(|catalog| ShowCatalogsRow {
+                        catalog: catalog.to_string(),
+                    })
+                    .collect::<Vec<_>>();
+                ArrowSerializer::default().build_record_batch(&rows)?
+            }
             CatalogCommand::ListCatalogs { pattern } => {
                 let rows = manager
                     .list_catalogs(pattern.as_deref())?
@@ -423,12 +470,12 @@ impl CatalogCommand {
                 display.databases().to_record_batch(rows)?
             }
             CatalogCommand::ListDatabases { qualifier, pattern } => {
-                let rows = match manager.list_databases(&qualifier, pattern.as_deref()).await {
-                    Ok(rows) => rows,
-                    Err(CatalogError::NotFound(_, _)) => vec![],
-                    Err(e) => return Err(e),
-                };
+                let rows = list_databases(manager, &qualifier, pattern.as_deref()).await?;
                 display.databases().to_record_batch(rows)?
+            }
+            CatalogCommand::ShowDatabases { qualifier, pattern } => {
+                let rows = list_databases(manager, &qualifier, pattern.as_deref()).await?;
+                show_rows::<ShowDatabasesRow, _>(rows)?
             }
             CatalogCommand::DropDatabase { database, options } => {
                 manager.drop_database(&database, options).await?;
@@ -491,32 +538,21 @@ impl CatalogCommand {
                 let rows = manager
                     .list_tables_and_views(&database, pattern.as_deref())
                     .await?;
-                let rows = rows
-                    .into_iter()
-                    .map(|row| ShowTablesRow {
-                        namespace: quote_names_if_needed(&row.database),
-                        table_name: row.name,
-                        is_temporary: row.kind.is_temporary(),
-                    })
-                    .collect::<Vec<_>>();
-                ArrowSerializer::default().build_record_batch(&rows)?
+                show_rows::<ShowTablesRow, _>(rows)?
+            }
+            CatalogCommand::ShowViews { database, pattern } => {
+                let rows = manager
+                    .list_views_and_temporary_views(&database, pattern.as_deref())
+                    .await?;
+                show_rows::<ShowViewsRow, _>(rows)?
             }
             CatalogCommand::ShowTableExtended { database, pattern } => {
                 let rows = manager
                     .list_tables_and_views(&database, Some(pattern.as_str()))
                     .await?;
-                let formatter = service.plan_formatter();
-                let rows = rows
-                    .into_iter()
-                    .map(|row| {
-                        Ok(ShowTableExtendedRow {
-                            namespace: quote_names_if_needed(&row.database),
-                            table_name: row.name.clone(),
-                            is_temporary: row.kind.is_temporary(),
-                            information: row.show_table_extended_information(formatter)?,
-                        })
-                    })
-                    .collect::<CatalogResult<Vec<_>>>()?;
+                let rows = (rows.into_iter())
+                    .map(ShowTableExtendedRow::try_from)
+                    .collect::<Result<Vec<_>, _>>()?;
                 ArrowSerializer::default().build_record_batch(&rows)?
             }
             CatalogCommand::ShowFunctions {
@@ -823,68 +859,14 @@ impl CatalogCommand {
                 let rows = manager.get_table_or_view(&table).await?.kind.columns();
                 display.table_columns().to_record_batch(rows)?
             }
+            CatalogCommand::ShowColumns { table } => {
+                let rows = manager.get_table_or_view(&table).await?.kind.columns();
+                show_rows::<ShowColumnsRow, _>(rows)?
+            }
             CatalogCommand::DescribeTable { table, extended } => {
-                let table_status = manager.get_table_or_view(&table).await?;
-                let formatter = service.plan_formatter();
-                let serializer = ArrowSerializer::default();
-
-                let mut rows: Vec<DescribeTableRow> = Vec::new();
-
-                for col in &table_status.kind.columns() {
-                    rows.push(DescribeTableRow {
-                        col_name: col.name.clone(),
-                        data_type: formatter
-                            .data_type_to_simple_string(&col.data_type)
-                            .unwrap_or_else(|_| "invalid".to_string()),
-                        comment: col.comment.clone(),
-                    });
-                }
-
-                if extended {
-                    let partition_cols = table_status.kind.partition_columns();
-                    if !partition_cols.is_empty() {
-                        rows.push(DescribeTableRow {
-                            col_name: "# Partition Information".to_string(),
-                            data_type: String::new(),
-                            comment: None,
-                        });
-                        rows.push(DescribeTableRow {
-                            col_name: "# col_name".to_string(),
-                            data_type: "data_type".to_string(),
-                            comment: Some("comment".to_string()),
-                        });
-                        for col in &partition_cols {
-                            rows.push(DescribeTableRow {
-                                col_name: col.name.clone(),
-                                data_type: formatter
-                                    .data_type_to_simple_string(&col.data_type)
-                                    .unwrap_or_else(|_| "invalid".to_string()),
-                                comment: col.comment.clone(),
-                            });
-                        }
-                    }
-
-                    rows.push(DescribeTableRow {
-                        col_name: String::new(),
-                        data_type: String::new(),
-                        comment: None,
-                    });
-                    rows.push(DescribeTableRow {
-                        col_name: "# Detailed Table Information".to_string(),
-                        data_type: String::new(),
-                        comment: None,
-                    });
-
-                    for (key, value) in table_status.describe_extended_metadata() {
-                        rows.push(DescribeTableRow {
-                            col_name: key,
-                            data_type: value,
-                            comment: None,
-                        });
-                    }
-                }
-
-                serializer.build_record_batch(&rows)?
+                let status = manager.get_table_or_view(&table).await?;
+                let rows = DescribeTableRow::of_table(&status, extended, service.plan_formatter())?;
+                ArrowSerializer::default().build_record_batch(&rows)?
             }
             CatalogCommand::FunctionExists {
                 function,
@@ -1143,6 +1125,27 @@ impl CatalogCommand {
         };
         Ok(batch)
     }
+}
+
+/// The databases in `qualifier`, of which there are none if it does not exist.
+async fn list_databases(
+    manager: &CatalogManager,
+    qualifier: &[String],
+    pattern: Option<&str>,
+) -> CatalogResult<Vec<DatabaseStatus>> {
+    match manager.list_databases(qualifier, pattern).await {
+        Err(CatalogError::NotFound(_, _)) => Ok(vec![]),
+        databases => databases,
+    }
+}
+
+/// The rows `R` that a `SHOW` statement has for `items`.
+fn show_rows<R, T>(items: Vec<T>) -> CatalogResult<RecordBatch>
+where
+    R: From<T> + Serialize + DeserializeOwned,
+{
+    let rows = items.into_iter().map(R::from).collect::<Vec<_>>();
+    Ok(ArrowSerializer::default().build_record_batch(&rows)?)
 }
 
 /// The result `dropped` of the `operation` that drops the table or view `name`: if there is none of
@@ -1703,25 +1706,6 @@ fn catalog_sync_alter_options(options: &AlterTableOptions) -> AlterTableOptions 
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct DescribeTableRow {
-    col_name: String,
-    data_type: String,
-    comment: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ShowCurrentNamespaceRow {
-    catalog: String,
-    namespace: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct DescribeDatabaseRow {
-    info_name: String,
-    info_value: String,
-}
-
 /// Forgets which files were found in and above `path`, so that the next read lists them.
 fn forget_listings(ctx: &TaskContext, path: &str) -> CatalogResult<()> {
     let Some(listings) = ctx.runtime_env().cache_manager.get_list_files_cache() else {
@@ -1735,35 +1719,6 @@ fn forget_listings(ctx: &TaskContext, path: &str) -> CatalogResult<()> {
         }
     }
     Ok(())
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ShowTablesRow {
-    namespace: String,
-    #[serde(rename = "tableName")]
-    table_name: String,
-    is_temporary: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ShowTableExtendedRow {
-    namespace: String,
-    #[serde(rename = "tableName")]
-    table_name: String,
-    is_temporary: bool,
-    information: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ShowFunctionsRow {
-    function: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct DescribeFunctionRow {
-    function_desc: String,
 }
 
 #[cfg(test)]

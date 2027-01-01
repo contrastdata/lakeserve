@@ -105,13 +105,13 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `SHOW CATALOGS` | Experimental | With `LIKE`. |
 | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW NAMESPACES` | Stable | With `FROM`/`IN` and `LIKE`. |
 | `SHOW TABLES` | Stable | With `FROM`/`IN` and `LIKE`. Lists views too. |
-| `SHOW TABLE EXTENDED` | Experimental | With `LIKE`. |
-| `SHOW VIEWS` | Experimental | Persistent views depend on the catalog, as for `CREATE VIEW`. |
+| `SHOW TABLE EXTENDED` | Experimental | With `LIKE`. Not for a `PARTITION`. |
+| `SHOW VIEWS` | Experimental | With `FROM`/`IN` and `LIKE`. Persistent views depend on the catalog, as for `CREATE VIEW`. |
 | `SHOW COLUMNS` | Experimental | A qualified table name together with a different `IN` database is rejected. |
 | `SHOW TBLPROPERTIES` | Experimental | One property or all. |
 | `SHOW FUNCTIONS` | Stable | `USER`, `SYSTEM` or `ALL`, with `FROM`/`IN` and `LIKE`. Lists functions that have Spark metadata ([functions](sql-functions.md)). |
 | `SHOW CREATE TABLE` | Stable | The statement that creates a table or a persistent view, with its location. `AS SERDE` is rejected. |
-| `DESCRIBE TABLE`, `DESCRIBE TABLE ... column` | Stable | With `EXTENDED`. The statistics of a column are always `NULL`. |
+| `DESCRIBE TABLE`, `DESCRIBE TABLE ... column` | Stable | With `EXTENDED`. Tells the partition columns, or the transforms of an Iceberg table. The statistics of a column are always `NULL`. |
 | `DESCRIBE TABLE ... PARTITION (...)` | Not implemented | |
 | `DESCRIBE DATABASE`, `DESCRIBE SCHEMA`, `DESCRIBE NAMESPACE` | Experimental | With `EXTENDED`. |
 | `DESCRIBE FUNCTION` | Stable | With `EXTENDED`. |
