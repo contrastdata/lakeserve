@@ -139,3 +139,19 @@ async fn reverse_keeps_bytes_as_bytes() -> Result<()> {
     );
     Ok(())
 }
+
+/// An empty string is found at the start, wherever the search starts. Without a start nothing is.
+#[tokio::test]
+async fn locate_finds_an_empty_string_at_the_start() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT locate(x, 'xyx', n) FROM VALUES ('x', 1), ('', 2), ('x', NULL), (NULL, 2), \
+               ('', 0), ('x', 2), ('q', 1), (NULL, 0), (NULL, NULL), ('', 9), ('x', -1) AS t(x, n)";
+    assert_eq!(
+        rows_of(&tables.sql(sql).await?)?,
+        ["1", "1", "0", "", "0", "3", "0", "", "0", "1", "0"]
+    );
+    let sql = "SELECT locate('', '', 2), position('', 'abc', 3), locate('', NULL, 2), \
+               locate('é', 'aéb', 2), position('' IN ''), instr('abc', '')";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["1|1||2|1|1"]);
+    Ok(())
+}
