@@ -331,6 +331,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.
 
+- A condition guards those after it, as in Spark: `WHERE b <> 0 AND a / b > 1`, `b = 0 OR a / b > 1`
+  and `s <> 'x' AND CAST(s AS INT) > 1` no longer fail for the rows that the first condition already
+  decides. They failed with a division by zero or an invalid cast unless it left few rows.
+
+- `INSERT` of rows with a NULL in a partition column works for Parquet, CSV and JSON tables. It
+  failed.
+
 - `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
   refuses `DISTINCT`, as Spark does, which it ignored.
 

@@ -70,6 +70,39 @@ fn partition_columns_have_the_type_of_their_values() -> Result<()> {
     })
 }
 
+#[test]
+fn null_partition_values_are_written_and_read() -> Result<()> {
+    on_server_stack(|| async {
+        for format in ["parquet", "csv", "json"] {
+            let tables = Tables::new()?;
+            let create = format!(
+                "CREATE TABLE t (v INT, p INT, q STRING) USING {format} PARTITIONED BY (p, q)"
+            );
+            tables.sql(&create).await?;
+            let insert =
+                "INSERT INTO t VALUES (1, 1, 'a'), (2, 1, NULL), (3, NULL, 'a'), (4, NULL, NULL)";
+            tables.sql(insert).await?;
+            let rows = async |sql: &str| rows_of(&tables.sql(sql).await?);
+            assert_eq!(
+                rows("SELECT v, p IS NULL AS no_p, q IS NULL AS no_q FROM t ORDER BY v").await?,
+                [
+                    "1|false|false",
+                    "2|false|true",
+                    "3|true|false",
+                    "4|true|true"
+                ],
+                "{format}"
+            );
+            assert_eq!(
+                rows("SELECT v FROM t WHERE p IS NULL ORDER BY v").await?,
+                ["3", "4"],
+                "{format}"
+            );
+        }
+        Ok(())
+    })
+}
+
 /// A schema is inferred from a few files, but any of the others can have a value of another type.
 #[test]
 fn every_value_counts() -> Result<()> {

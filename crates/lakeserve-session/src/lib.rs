@@ -84,6 +84,7 @@ mod tests {
     mod iceberg_changes;
     mod incremental_reads;
 
+    mod guarded_conditions;
     mod having_conditions;
     mod insert;
     mod insert_into_several_tables;
