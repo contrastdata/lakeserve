@@ -494,29 +494,21 @@ impl PlanResolver<'_> {
         }
 
         fn expand_outer_wildcard(
-            qualifier_filter: Option<&TableReference>,
+            expected: &TableReference,
             input_schema: &DFSchemaRef,
             state: &PlanResolverState,
             projected: &mut Vec<NamedExpr>,
         ) -> PlanResult<()> {
-            if qualifier_filter.is_none() && !input_schema.fields().is_empty() {
+            let qualifier_in_input = input_schema
+                .iter()
+                .any(|(q, _)| q.is_some_and(|q| *q == *expected));
+            if qualifier_in_input {
                 return Ok(());
-            }
-
-            if let Some(expected) = qualifier_filter {
-                let qualifier_in_input = input_schema
-                    .iter()
-                    .any(|(q, _)| q.is_some_and(|q| *q == *expected));
-                if qualifier_in_input {
-                    return Ok(());
-                }
             }
 
             if let Some(outer_schema) = state.get_outer_query_schema() {
                 for (qualifier, field) in outer_schema.iter() {
-                    if let Some(expected) = qualifier_filter
-                        && qualifier.is_none_or(|q| expected != q)
-                    {
+                    if qualifier.is_none_or(|q| expected != q) {
                         continue;
                     }
                     let info = state.get_field_info(field.name())?;
@@ -554,7 +546,6 @@ impl PlanResolver<'_> {
                     if let Some(replace) = options.replace {
                         self.replace_star_columns(&input, &mut projected[first..], replace)?;
                     }
-                    expand_outer_wildcard(None, schema, state, &mut projected)?;
                 }
                 #[expect(deprecated)]
                 Expr::Wildcard {
@@ -601,7 +592,7 @@ impl PlanResolver<'_> {
                         }
                     } else {
                         let before = projected.len();
-                        expand_outer_wildcard(Some(&qualifier), schema, state, &mut projected)?;
+                        expand_outer_wildcard(&qualifier, schema, state, &mut projected)?;
                         if projected.len() == before {
                             return Err(PlanError::analysis(format!(
                                 "cannot resolve wildcard: {qualifier}.*"
