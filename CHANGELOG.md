@@ -380,6 +380,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Spark: `namespace`; `namespace`, `viewName` and `isTemporary`; `col_name`; and `catalog`. They had
   those of `spark.catalog.listDatabases()` and its like, so that programs that read the columns by name
   failed.
+- A window can be ordered by a struct. `locate('', s, n)` is 1 and `locate(x, s, NULL)` is 0, as in
+  Spark.
+
 - `DESCRIBE TABLE` tells how a table is partitioned without `EXTENDED` too, and shows the transforms of
   an Iceberg table, such as `days(ts)`, where it listed `ts` as a partition column.
 - `SHOW TABLE EXTENDED` shows the schema as the tree that Spark makes, with its type names and nested

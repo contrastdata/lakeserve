@@ -1,4 +1,4 @@
-//! RANGE frames over dates, and floating-point keys of windows. The rows are those of Spark 4.1.1.
+//! RANGE frames over dates, and floating-point numbers and structs as the keys of windows. The rows are those of Spark 4.1.1.
 
 use super::tables::{Result, Tables, rows_of};
 
@@ -81,5 +81,50 @@ async fn windows_take_zeros_and_nans_of_either_sign_for_equal() -> Result<()> {
             "1|3|1|3", "2|3|1|3", "3|3|1|3", "4|1|4|4", "5|2|5|6", "6|2|5|6"
         ]
     );
+    Ok(())
+}
+
+/// Structs are ordered by their fields, a NULL before any other value, as in a sort.
+#[tokio::test]
+async fn windows_are_ordered_by_structs() -> Result<()> {
+    let tables = Tables::with_server_rules()?;
+    let rows = "VALUES (1, 'x', named_struct('a', 1, 'b', 'x')), \
+                (2, 'y', named_struct('a', 1, 'b', NULL)), \
+                (3, 'y', named_struct('a', 1, 'b', 'x')), (4, 'z', NULL), \
+                (5, 'x', named_struct('a', NULL, 'b', 'q')), \
+                (6, 'x', named_struct('a', 2, 'b', 'a')) AS t(id, s, r)";
+    for (columns, expected) in [
+        (
+            "row_number() OVER (ORDER BY r, id), rank() OVER (ORDER BY r), \
+             dense_rank() OVER (ORDER BY r DESC)",
+            [
+                "1|4|4|2", "2|3|3|3", "3|5|4|2", "4|1|1|5", "5|2|2|4", "6|6|6|1",
+            ],
+        ),
+        (
+            "sum(id) OVER (ORDER BY r), count(*) OVER (ORDER BY r DESC), \
+             first_value(id) OVER (ORDER BY r RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
+            [
+                "1|15|3|1", "2|11|4|2", "3|15|3|1", "4|4|6|4", "5|9|5|5", "6|21|1|6",
+            ],
+        ),
+        (
+            "sum(id) OVER (ORDER BY array(r)), sum(id) OVER (ORDER BY struct(r, 1)), \
+             sum(id) OVER (ORDER BY s, r)",
+            [
+                "1|15|15|6",
+                "2|11|11|14",
+                "3|15|15|17",
+                "4|4|4|21",
+                "5|9|9|5",
+                "6|21|21|12",
+            ],
+        ),
+    ] {
+        let sql = format!("SELECT id, {columns} FROM {rows}");
+        let mut actual = rows_of(&tables.sql(&sql).await?)?;
+        actual.sort();
+        assert_eq!(actual, expected, "{columns}");
+    }
     Ok(())
 }

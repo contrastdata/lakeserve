@@ -392,11 +392,16 @@ fn position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     Ok(match start_opt {
         Some(start) => {
             let str_from_pos = expr_fn::substr(str, start.clone());
-            let pos = expr_fn::strpos(str_from_pos, substr);
-            when(start.clone().lt_eq(lit(0)), lit(0))
-                .when(pos.clone().eq(lit(0)), lit(0))
-                .when(pos.clone().gt(lit(0)), start + pos - lit(1))
-                .end()?
+            let pos = expr_fn::strpos(str_from_pos, substr.clone());
+            when(start.clone().is_null(), lit(0))
+                .when(pos.clone().is_null(), lit(ScalarValue::Int32(None)))
+                .when(
+                    start.clone().lt_eq(lit(0)).or(pos.clone().eq(lit(0))),
+                    lit(0),
+                )
+                // An empty string is found at the start, wherever the search starts.
+                .when(substr.eq(lit("")), lit(1))
+                .otherwise(start + pos - lit(1))?
         }
         None => expr_fn::strpos(str, substr),
     })
