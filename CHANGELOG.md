@@ -419,6 +419,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `write.manifest.compression-codec` makes other engines write them, can be read. Every query of one
   failed with `Codec 'zstandard' is not supported/enabled`.
 
+- Columns of tables and views keep the units of an interval: `INTERVAL DAY` was described and
+  shown as `INTERVAL DAY TO SECOND`. As in Spark, an `INSERT` into a column of other units is
+  refused in ANSI mode, and cast with the other store assignment policies.
+
 - Parquet, CSV and JSON tables partitioned by a DOUBLE, DECIMAL or TIMESTAMP column have Spark's
   names for the directories, such as `x=1.0`.
 

@@ -11,10 +11,8 @@ use lakeserve_common_datafusion::catalog::display::CatalogObjectDisplay;
 use lakeserve_common_datafusion::catalog::{
     DatabaseStatus, FunctionStatus, TableColumnStatus, TableStatus,
 };
-use lakeserve_common_datafusion::session::plan::PlanFormatter;
+use lakeserve_common_datafusion::type_name::spark_field_type_to_string;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-
-use crate::formatter::SparkPlanFormatter;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
 #[educe(PartialOrd)]
@@ -165,9 +163,8 @@ impl CatalogObjectDisplay for SparkCatalogObjectDisplay {
     }
 
     fn table_column(status: TableColumnStatus) -> Self::TableColumn {
-        let data_type = SparkPlanFormatter
-            .data_type_to_simple_string(&status.data_type)
-            .unwrap_or("invalid".to_string());
+        let data_type =
+            spark_field_type_to_string(&status.field()).unwrap_or("invalid".to_string());
         Self::TableColumn {
             name: status.name,
             description: status.comment,

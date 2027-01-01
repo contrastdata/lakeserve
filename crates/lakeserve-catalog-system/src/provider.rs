@@ -44,6 +44,7 @@ impl SystemCatalogProvider {
             .map(|col| TableColumnStatus {
                 name: col.name.to_string(),
                 data_type: col.arrow_type.clone(),
+                type_metadata: Default::default(),
                 nullable: col.nullable,
                 comment: Some(col.description.to_string()),
                 default: None,

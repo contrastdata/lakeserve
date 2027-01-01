@@ -30,6 +30,7 @@ pub mod schema_evolution;
 pub mod session;
 pub mod statistics;
 pub mod type_coercion;
+pub mod type_metadata;
 pub mod type_name;
 pub mod unresolved_column;
 pub mod utils;
