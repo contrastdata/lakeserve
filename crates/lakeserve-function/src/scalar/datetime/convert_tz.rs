@@ -404,6 +404,24 @@ impl ConvertTz {
             .to_array(local.len())
     }
 
+    /// Casts TIMESTAMP values to the wall-clock times that a clock in `timezone` shows for them.
+    pub(crate) fn cast_to_local(
+        self,
+        instants: &ArrayRef,
+        timezone: &Arc<str>,
+    ) -> Result<ArrayRef> {
+        let zone = |name: &str| ColumnarValue::Scalar(ScalarValue::from(name));
+        // The wall-clock times in UTC, whatever zone labels the instants.
+        let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let value = cast::cast(
+            &cast::cast(instants, &utc)?,
+            &DataType::Timestamp(TimeUnit::Microsecond, None),
+        )?;
+        let value = ColumnarValue::Array(value);
+        self.invoke_cast(&[zone("UTC"), zone(timezone), value])?
+            .to_array(instants.len())
+    }
+
     fn invoke_cast(&self, args: &[ColumnarValue]) -> Result<ColumnarValue> {
         let [from, to, value] = args else {
             return exec_err!("`convert_tz` takes 3 arguments: from, to, timestamp");

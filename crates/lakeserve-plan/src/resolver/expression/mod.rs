@@ -444,6 +444,28 @@ impl PlanResolver<'_> {
         Ok(results)
     }
 
+    /// The values of a list, such as the arguments of a function, with their display names. A
+    /// star in the list stands for its columns, as if each of them had been written there.
+    pub(super) async fn resolve_expression_list(
+        &self,
+        expressions: Vec<spec::Expr>,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(Vec<String>, Vec<expr::Expr>)> {
+        let mut names: Vec<String> = Vec::with_capacity(expressions.len());
+        let mut exprs: Vec<expr::Expr> = Vec::with_capacity(expressions.len());
+        for expression in expressions {
+            let named = self
+                .resolve_named_expression(expression, schema, state)
+                .await?;
+            for NamedExpr { name, expr, .. } in self.expand_star(named, schema, state)? {
+                names.push(name.one()?);
+                exprs.push(expr);
+            }
+        }
+        Ok((names, exprs))
+    }
+
     pub(super) async fn resolve_expressions_and_names(
         &self,
         expressions: Vec<spec::Expr>,

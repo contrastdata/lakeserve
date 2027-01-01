@@ -10,7 +10,7 @@ use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::utils::quote_namespace_if_needed;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::input_file::{InputFileBlockLengthFunc, InputFileBlockStartFunc};
-use lakeserve_common_datafusion::session::plan::PlanService;
+use lakeserve_common_datafusion::type_name::spark_field_type_to_string;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::aggregate::approx_top_k::SparkApproxTopKEstimate;
 use lakeserve_function::aggregate::kll_sketch::{KllOperation, KllType, SparkKllFunction};
@@ -127,14 +127,8 @@ fn type_of(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     // is a TIMESTAMP, whose first branch is a DATE.
     let mut rewriter = TypeCoercionRewriter::new(function_context.schema);
     let expr = arguments.one()?.transform_up(|e| rewriter.f_up(e)).data()?;
-    let data_type = expr.get_type(function_context.schema)?;
-    let service = function_context
-        .session_context
-        .extension::<PlanService>()?;
-    let type_of = service
-        .plan_formatter()
-        .data_type_to_simple_string(&data_type)?;
-    Ok(lit(type_of))
+    let field = expr.to_field(function_context.schema)?.1;
+    Ok(lit(spark_field_type_to_string(&field)?))
 }
 
 fn bitmap_bit_position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {

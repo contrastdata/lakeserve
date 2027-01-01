@@ -1035,7 +1035,7 @@
                         "nonTerminal": "Operator(Asterisk)"
                       },
                       {
-                        "nonTerminal": "Option(Tuple(Keyword(Except), Operator(LeftParenthesis), Sequence(Identifier, Operator(Comma)), Operator(RightParenthesis)))"
+                        "nonTerminal": "Option(WildcardExcept)"
                       }
                     ]
                   },
@@ -3401,6 +3401,9 @@
                       },
                       {
                         "nonTerminal": "Operator(Asterisk)"
+                      },
+                      {
+                        "nonTerminal": "Option(WildcardExcept)"
                       }
                     ]
                   },
@@ -8894,14 +8897,6 @@
               }
             },
             {
-              "name": "Option(Tuple(Keyword(Except), Operator(LeftParenthesis), Sequence(Identifier, Operator(Comma)), Operator(RightParenthesis)))",
-              "node": {
-                "optional": {
-                  "nonTerminal": "Tuple(Keyword(Except), Operator(LeftParenthesis), Sequence(Identifier, Operator(Comma)), Operator(RightParenthesis))"
-                }
-              }
-            },
-            {
               "name": "Option(Tuple(Keyword(Extended), Option(Keyword(Verify))))",
               "node": {
                 "optional": {
@@ -9210,6 +9205,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "WhereClause"
+                }
+              }
+            },
+            {
+              "name": "Option(WildcardExcept)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "WildcardExcept"
                 }
               }
             },
@@ -13319,25 +13322,6 @@
               }
             },
             {
-              "name": "Tuple(Keyword(Except), Operator(LeftParenthesis), Sequence(Identifier, Operator(Comma)), Operator(RightParenthesis))",
-              "node": {
-                "sequence": [
-                  {
-                    "nonTerminal": "Keyword(Except)"
-                  },
-                  {
-                    "nonTerminal": "Operator(LeftParenthesis)"
-                  },
-                  {
-                    "nonTerminal": "Sequence(Identifier, Operator(Comma))"
-                  },
-                  {
-                    "nonTerminal": "Operator(RightParenthesis)"
-                  }
-                ]
-              }
-            },
-            {
               "name": "Tuple(Keyword(Extended), Option(Keyword(Verify)))",
               "node": {
                 "sequence": [
@@ -14539,6 +14523,25 @@
                   },
                   {
                     "nonTerminal": "Expression"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "WildcardExcept",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Except)"
+                  },
+                  {
+                    "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Sequence(Identifier, Operator(Comma))"
+                  },
+                  {
+                    "nonTerminal": "Operator(RightParenthesis)"
                   }
                 ]
               }
