@@ -17,7 +17,7 @@ use lakeserve_sql_parser::ast::keywords::{By, Cascade, Exists, If, Into, Name, N
 use lakeserve_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use lakeserve_sql_parser::ast::operator::{Minus, Plus};
 use lakeserve_sql_parser::ast::query::{
-    IdentList, NamedExpr, Query, QueryBody, QueryTerm, TableOptionsClause, WhereClause,
+    AliasClause, IdentList, NamedExpr, Query, QueryBody, QueryTerm, TableOptionsClause, WhereClause,
 };
 use lakeserve_sql_parser::ast::source::SourceQuery;
 use lakeserve_sql_parser::ast::statement::{
@@ -25,7 +25,7 @@ use lakeserve_sql_parser::ast::statement::{
     AnalyzeTableModifier, AsQueryClause, Assignment, AssignmentList, ColumnAlteration,
     ColumnAlterationList, ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList,
     ColumnDefinitionOption, ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
-    CreateDatabaseClause, CreateTableClause, CreateViewClause, CreateViewDefinition,
+    ConfigKey, CreateDatabaseClause, CreateTableClause, CreateViewClause, CreateViewDefinition,
     DeleteTableAlias, DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, FunctionBody,
     FunctionClause, FunctionDefinition, FunctionParameter, FunctionReturns, InsertBranch,
     InsertDirectoryDestination, MergeMatchClause, MergeMatchedAction,
@@ -37,6 +37,7 @@ use lakeserve_sql_parser::ast::statement::{
     SortColumnList, Statement, TableColumnIdentityOption, TableColumnIdentityOptions,
     TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
 };
+use lakeserve_sql_parser::common::Sequence;
 use lakeserve_sql_parser::tree::TreeText;
 
 use crate::data_type::from_ast_data_type;
@@ -50,7 +51,9 @@ use crate::expression::{
 };
 use crate::literal::interval::{IntervalValue, from_ast_signed_interval, multi_unit_interval_days};
 use crate::literal::utils::Signed;
-use crate::query::{from_ast_named_expression, from_ast_query, from_ast_with_clause};
+use crate::query::{
+    from_ast_alias, from_ast_named_expression, from_ast_query, from_ast_with_clause,
+};
 use crate::value::from_ast_string;
 
 fn from_ast_show_function_scope(scope: Option<ShowFunctionScope>) -> (bool, bool) {
@@ -406,18 +409,23 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             clauses,
             r#as,
         } => {
-            // Lakeserve has no temporary tables, and every form below would otherwise create a
-            // permanent table. Spark reads `CREATE TEMPORARY TABLE ... USING` as
+            // There are no temporary tables. Spark reads `CREATE TEMPORARY TABLE ... USING` as
             // `CREATE TEMPORARY VIEW ... USING` and rejects the other forms.
             if temporary.is_some() {
-                return Err(if r#as.is_some() {
+                return Err(if if_not_exists.is_some() {
+                    SqlError::invalid(
+                        "[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: CREATE TEMPORARY TABLE ... IF NOT EXISTS is not valid.",
+                    )
+                } else if r#as.is_some() {
                     SqlError::invalid(
                         "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TEMPORARY TABLE ... AS ..., use CREATE TEMPORARY VIEW instead.",
                     )
-                } else if using.is_some() {
-                    SqlError::unsupported(
-                        "CREATE TEMPORARY TABLE ... USING, use CREATE TEMPORARY VIEW ... USING instead",
-                    )
+                } else if let Some((_, format)) = using
+                    && like.is_none()
+                    && external.is_none()
+                {
+                    let replace = or_replace.is_some();
+                    return from_ast_temporary_table(name, replace, columns, format, clauses);
                 } else {
                     SqlError::invalid(
                         "CREATE TEMPORARY TABLE without a provider is not allowed, use CREATE TEMPORARY VIEW instead",
@@ -836,15 +844,6 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                      }| columns.into_items().collect::<Vec<_>>(),
                 )
             };
-            let temporary_view_name = |name: spec::ObjectName| {
-                let mut name: Vec<String> = name.into();
-                match (name.pop(), name.is_empty()) {
-                    (Some(x), true) => Ok(spec::Identifier::from(x)),
-                    _ => Err(SqlError::invalid(
-                        "expected a single identifier for temporary view name",
-                    )),
-                }
-            };
             let node = match definition {
                 CreateViewDefinition::Query {
                     temporary,
@@ -939,29 +938,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                         .map(|(_, x)| from_ast_property_list(x))
                         .transpose()?
                         .unwrap_or_default();
-                    // The path is also kept in the options, since data sources such as
-                    // Python data sources read the path from the options.
-                    // Only the `path` option is a path source; `location` is forwarded
-                    // as an ordinary option and never used as the path in Spark.
-                    let paths = options
-                        .iter()
-                        .rfind(|(key, _)| key.eq_ignore_ascii_case("path"))
-                        .map(|(_, value)| vec![value.clone()])
-                        .ok_or_else(|| {
-                            SqlError::invalid(
-                                "the data source path must be specified for CREATE TEMPORARY VIEW ... USING",
-                            )
-                        })?;
-                    let input = spec::QueryPlan::new(spec::QueryNode::Read {
-                        read_type: spec::ReadType::DataSource(Box::new(spec::ReadDataSource {
-                            format: Some(format.value),
-                            schema,
-                            options,
-                            paths,
-                            predicates: vec![],
-                        })),
-                        is_streaming: false,
-                    });
+                    let input = from_ast_data_source(format.value, schema, options)?;
                     spec::CommandNode::CreateTemporaryView {
                         view: temporary_view_name(name)?,
                         is_global: temporary.global.is_some(),
@@ -1246,49 +1223,27 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
         } => {
             let (_, source) = *using;
             let (_, on_expr) = *on;
-            if target_alias
-                .as_ref()
-                .is_some_and(|alias| alias.columns.is_some())
-            {
-                return Err(SqlError::invalid(
-                    "column aliases are not allowed for target table in MERGE",
-                ));
-            }
             if r#match.is_empty() {
                 return Err(SqlError::invalid(
                     "expected at least one WHEN ... MATCHED ... clause for MERGE",
                 ));
             }
 
-            let target_alias = target_alias.map(|alias| alias.table.value.into());
+            let target_alias = from_ast_merge_alias(target_alias, "target")?;
             let source = match source {
-                MergeSource::Table { name, alias } => {
-                    if alias.as_ref().is_some_and(|alias| alias.columns.is_some()) {
-                        return Err(SqlError::invalid(
-                            "column aliases are not allowed for source table in MERGE",
-                        ));
-                    }
-                    spec::MergeSource::Table {
-                        name: from_ast_object_name(name)?,
-                        alias: alias.map(|alias| alias.table.value.into()),
-                    }
-                }
+                MergeSource::Table { name, alias } => spec::MergeSource::Table {
+                    name: from_ast_object_name(name)?,
+                    alias: from_ast_merge_alias(alias, "source")?,
+                },
                 MergeSource::Query {
                     query,
                     alias,
                     left: _,
                     right: _,
-                } => {
-                    if alias.as_ref().is_some_and(|alias| alias.columns.is_some()) {
-                        return Err(SqlError::invalid(
-                            "column aliases are not allowed for source table in MERGE",
-                        ));
-                    }
-                    spec::MergeSource::Query {
-                        input: Box::new(from_ast_query(query)?),
-                        alias: alias.map(|alias| alias.table.value.into()),
-                    }
-                }
+                } => spec::MergeSource::Query {
+                    input: Box::new(from_ast_query(query)?),
+                    alias: from_ast_merge_alias(alias, "source")?,
+                },
             };
             let clauses = r#match
                 .into_iter()
@@ -1718,8 +1673,8 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             // Spark takes the key as it is written, so a string literal is not a key and the parts of a
             // dotted key are not separated by spaces.
             let key_is_plain = key.as_ref().is_none_or(is_plain_config_key);
-            let malformed = rest.is_some() || matches!(key, Some(PropertyKey::Literal(_)));
-            let variable = key.map(from_ast_property_key).transpose()?;
+            let malformed = rest.is_some() || matches!(key, Some(ConfigKey::Literal(_)));
+            let variable = key.map(from_ast_config_key).transpose()?;
             if malformed || (!key_is_plain && variable.as_deref() == Some(SESSION_TIME_ZONE_KEY)) {
                 return Err(SqlError::invalid(INVALID_RESET_COMMAND_FORMAT));
             }
@@ -2258,6 +2213,114 @@ fn from_ast_view_columns(columns: Vec<ViewColumn>) -> SqlResult<Vec<spec::ViewCo
             })
         })
         .collect::<SqlResult<Vec<_>>>()
+}
+
+/// What a data source reads, for a temporary view `USING` it.
+fn from_ast_data_source(
+    format: String,
+    schema: Option<spec::Schema>,
+    options: Vec<(String, String)>,
+) -> SqlResult<spec::QueryPlan> {
+    const FILE_FORMATS: [&str; 6] = ["avro", "csv", "json", "orc", "parquet", "text"];
+    // The path is also kept in the options, since data sources such as
+    // Python data sources read the path from the options.
+    // Only the `path` option is a path source; `location` is forwarded
+    // as an ordinary option and never used as the path in Spark.
+    let path = options
+        .iter()
+        .rfind(|(key, _)| key.eq_ignore_ascii_case("path"))
+        .map(|(_, path)| path.clone());
+    let node = match (path, schema) {
+        (Some(path), schema) => spec::QueryNode::Read {
+            read_type: spec::ReadType::DataSource(Box::new(spec::ReadDataSource {
+                format: Some(format),
+                schema,
+                options,
+                paths: vec![path],
+                predicates: vec![],
+            })),
+            is_streaming: false,
+        },
+        // No files have no rows.
+        (None, Some(schema))
+            if FILE_FORMATS
+                .iter()
+                .any(|name| format.eq_ignore_ascii_case(name)) =>
+        {
+            spec::QueryNode::LocalRelation {
+                data: None,
+                schema: Some(schema),
+            }
+        }
+        (None, _) => {
+            return Err(SqlError::invalid(
+                "the data source path must be specified for CREATE TEMPORARY VIEW ... USING",
+            ));
+        }
+    };
+    Ok(spec::QueryPlan::new(node))
+}
+
+/// `CREATE TEMPORARY TABLE ... USING`, which creates a temporary view. Like Spark, it ignores the
+/// layout, the comment and the properties of the table.
+fn from_ast_temporary_table(
+    name: ObjectName,
+    replace: bool,
+    columns: Option<ColumnDefinitionList>,
+    format: Ident,
+    clauses: Vec<CreateTableClause>,
+) -> SqlResult<spec::Plan> {
+    let (definition, _) = from_ast_table_definition(TableDefinition {
+        external: false,
+        replace: false,
+        or_replace: false,
+        if_not_exists: false,
+        using: Some(format.clone()),
+        columns,
+        clauses: clauses.try_into()?,
+        query: None,
+    })?;
+    let (fields, columns): (Vec<_>, Vec<_>) = (definition.columns.into_iter())
+        .map(|column| {
+            let comment = column.comment.iter();
+            let field = spec::Field {
+                name: column.name.clone(),
+                data_type: column.data_type,
+                nullable: column.nullable,
+                metadata: comment
+                    .map(|comment| ("comment".to_string(), comment.clone()))
+                    .collect(),
+            };
+            let column = spec::ViewColumnDefinition {
+                name: column.name,
+                comment: column.comment,
+            };
+            (field, column)
+        })
+        .unzip();
+    let has_columns = !columns.is_empty();
+    let mut options = definition.options;
+    options.extend(definition.location.map(|path| ("path".to_string(), path)));
+    let input = from_ast_data_source(
+        format.value,
+        has_columns.then(|| spec::Schema {
+            fields: fields.into(),
+        }),
+        options,
+    )?;
+    let node = spec::CommandNode::CreateTemporaryView {
+        view: temporary_view_name(from_ast_object_name(name)?)?,
+        is_global: false,
+        definition: spec::TemporaryViewDefinition {
+            input: Box::new(input),
+            columns: has_columns.then_some(columns),
+            if_not_exists: false,
+            replace,
+            comment: None,
+            properties: vec![],
+        },
+    };
+    Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
 }
 
 fn from_ast_view_using_columns(
@@ -2844,8 +2907,8 @@ fn format_zone_offset(total_seconds: i64) -> String {
 
 /// Whether a key is written as one word, like Spark requires: a dotted name has no spaces and no quoted part.
 /// A key quoted as a whole, or a single name, is fine.
-fn is_plain_config_key(key: &PropertyKey) -> bool {
-    let PropertyKey::Name(ObjectName(parts)) = key else {
+fn is_plain_config_key(key: &ConfigKey) -> bool {
+    let ConfigKey::Name(parts) = key else {
         return true;
     };
     if parts.tail.is_empty() {
@@ -2855,11 +2918,32 @@ fn is_plain_config_key(key: &PropertyKey) -> bool {
         |ident: &Ident| ident.span.end - ident.span.start == ident.value.chars().count();
     let mut end = parts.head.span.end;
     is_unquoted(&parts.head)
-        && parts.tail.iter().all(|(period, ident)| {
-            let adjacent = period.span.start == end && ident.span.start == period.span.end;
+        && parts.tail.iter().all(|(separator, ident)| {
+            let separator = match separator {
+                Either::Left(period) => period.span,
+                Either::Right(colon) => colon.span,
+            };
+            let adjacent = separator.start == end && ident.span.start == separator.end;
             end = ident.span.end;
             adjacent && is_unquoted(ident)
         })
+}
+
+fn from_ast_config_key(key: ConfigKey) -> SqlResult<String> {
+    match key {
+        ConfigKey::Name(Sequence { head, tail }) => {
+            let mut name = head.value;
+            for (separator, part) in tail {
+                name.push(match separator {
+                    Either::Left(_) => '.',
+                    Either::Right(_) => ':',
+                });
+                name.push_str(&part.value);
+            }
+            Ok(name)
+        }
+        ConfigKey::Literal(x) => from_ast_string(x),
+    }
 }
 
 fn from_ast_property_key(key: PropertyKey) -> SqlResult<String> {
@@ -2911,9 +2995,9 @@ fn from_ast_property(property: PropertyKeyValue) -> SqlResult<(String, Option<St
 
 fn from_ast_set_property(property: SetPropertyKeyValue) -> SqlResult<(String, Option<String>)> {
     let SetPropertyKeyValue { key, value, rest } = property;
-    let key_is_string = matches!(key, PropertyKey::Literal(_));
+    let key_is_string = matches!(key, ConfigKey::Literal(_));
     let key_is_plain = is_plain_config_key(&key);
-    let key = from_ast_property_key(key)?;
+    let key = from_ast_config_key(key)?;
     // A missing time zone is not a property named `time`.
     if value.is_none()
         && key.eq_ignore_ascii_case("time")
@@ -3141,6 +3225,19 @@ fn from_ast_column_alteration_list(
             })
         })
         .collect()
+}
+
+/// The name of a table in MERGE, which cannot name its columns.
+fn from_ast_merge_alias(
+    alias: Option<AliasClause>,
+    table: &str,
+) -> SqlResult<Option<spec::Identifier>> {
+    match alias.map(from_ast_alias).transpose()? {
+        Some((_, Some(_))) => Err(SqlError::invalid(format!(
+            "column aliases are not allowed for {table} table in MERGE"
+        ))),
+        alias => Ok(alias.map(|(name, _)| name)),
+    }
 }
 
 /// Spark allows only the last clause of each kind to omit its condition.
@@ -3547,6 +3644,55 @@ fn from_ast_alter_table_operation(
                 changes: vec![change],
             })
         }
+        AlterTableOperation::ChangeColumn {
+            name,
+            new_name,
+            data_type,
+            options,
+            ..
+        } => {
+            let path: Vec<String> = from_ast_object_name(name)?.into();
+            let data_type = from_ast_data_type(data_type)?;
+            let options: ColumnAlterationOptions = options.try_into()?;
+            if path.last() != Some(&new_name.value) {
+                return Err(SqlError::invalid(
+                    "Renaming column is not supported in Hive-style ALTER COLUMN, please run RENAME COLUMN instead.",
+                ));
+            }
+            if options.not_null {
+                return Err(SqlError::invalid(
+                    "NOT NULL is not supported in Hive-style ALTER COLUMN, please run ALTER COLUMN ... SET/DROP NOT NULL instead.",
+                ));
+            }
+            if options.default.is_some() {
+                return Err(SqlError::invalid(
+                    "DEFAULT is not supported in Hive-style ALTER COLUMN, please run ALTER COLUMN ... SET DEFAULT instead.",
+                ));
+            }
+            if options.comment.is_none() && options.position.is_none() {
+                return Ok(spec::AlterTableOperation::AlterColumnType {
+                    name: path.into(),
+                    data_type,
+                });
+            }
+            let mut changes = vec![spec::ColumnChange::Type {
+                path: path.clone(),
+                data_type,
+            }];
+            if let Some(comment) = options.comment {
+                changes.push(spec::ColumnChange::Comment {
+                    path: path.clone(),
+                    comment: Some(from_ast_string(comment)?),
+                });
+            }
+            if let Some(position) = options.position {
+                changes.push(spec::ColumnChange::Position {
+                    path,
+                    position: from_ast_column_position(position)?,
+                });
+            }
+            Ok(spec::AlterTableOperation::AlterColumns { changes })
+        }
         AlterTableOperation::AddColumns { items, .. } => {
             Ok(spec::AlterTableOperation::AlterColumns {
                 changes: from_ast_column_alteration_list(items)?,
@@ -3647,4 +3793,14 @@ fn from_ast_alter_view_operation(
             input: Box::new(from_ast_query(query)?),
         },
     })
+}
+
+fn temporary_view_name(name: spec::ObjectName) -> SqlResult<spec::Identifier> {
+    let mut name: Vec<String> = name.into();
+    match (name.pop(), name.is_empty()) {
+        (Some(x), true) => Ok(spec::Identifier::from(x)),
+        _ => Err(SqlError::invalid(
+            "expected a single identifier for temporary view name",
+        )),
+    }
 }

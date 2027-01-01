@@ -681,8 +681,8 @@ mod tests {
 
         const AS_QUERY: &str = "invalid argument: [_LEGACY_ERROR_TEMP_0035] Operation not allowed: \
             CREATE TEMPORARY TABLE ... AS ..., use CREATE TEMPORARY VIEW instead.";
-        const USING: &str = "not supported: CREATE TEMPORARY TABLE ... USING, \
-            use CREATE TEMPORARY VIEW ... USING instead";
+        const IF_NOT_EXISTS: &str = "invalid argument: [INVALID_STATEMENT_OR_CLAUSE] The statement \
+            or clause: CREATE TEMPORARY TABLE ... IF NOT EXISTS is not valid.";
         const NO_PROVIDER: &str = "invalid argument: CREATE TEMPORARY TABLE without a provider \
             is not allowed, use CREATE TEMPORARY VIEW instead";
         for (sql, expected) in [
@@ -690,7 +690,7 @@ mod tests {
             ("CREATE TEMP TABLE t (a INT)", NO_PROVIDER),
             (
                 "CREATE TEMPORARY TABLE IF NOT EXISTS t (a INT)",
-                NO_PROVIDER,
+                IF_NOT_EXISTS,
             ),
             ("CREATE OR REPLACE TEMPORARY TABLE t (a INT)", NO_PROVIDER),
             (
@@ -698,15 +698,6 @@ mod tests {
                 NO_PROVIDER,
             ),
             ("CREATE TEMPORARY TABLE t LIKE s", NO_PROVIDER),
-            ("CREATE TEMPORARY TABLE t (a INT) USING parquet", USING),
-            (
-                "CREATE TEMPORARY TABLE t USING parquet OPTIONS (path '/tmp/t')",
-                USING,
-            ),
-            (
-                "CREATE OR REPLACE TEMPORARY TABLE t USING parquet OPTIONS (path '/tmp/t')",
-                USING,
-            ),
             ("CREATE TEMPORARY TABLE t AS SELECT 1 AS a", AS_QUERY),
             (
                 "CREATE TEMP TABLE t USING parquet AS SELECT 1 AS a",
@@ -764,6 +755,22 @@ mod tests {
                 ),
                 "{sql}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_key_of_a_setting_has_colons() -> SqlResult<()> {
+        use crate::statement::from_ast_statement;
+
+        for (sql, key, value) in [
+            ("SET hiveconf:some.var = 5", "hiveconf:some.var", Some("5")),
+            ("SET a:b:c", "a:b:c", None),
+        ] {
+            let statement = from_ast_statement(parse_one_statement(sql)?)?;
+            let text = format!("{statement:?}");
+            assert!(text.contains(key), "{text}");
+            assert!(value.is_none_or(|value| text.contains(value)), "{text}");
         }
         Ok(())
     }

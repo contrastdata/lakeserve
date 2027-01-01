@@ -36,7 +36,7 @@ use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
     Ampersand, Asterisk, Caret, Colon, Comma, DoubleEquals, DoubleGreaterThan, DoubleLessThan,
     DoubleVerticalBar, Equals, ExclamationMark, GreaterThan, GreaterThanEquals, LeftParenthesis,
-    LessThan, LessThanEquals, LessThanGreaterThan, Minus, NotEquals, Percent, Plus,
+    LessThan, LessThanEquals, LessThanGreaterThan, Minus, NotEquals, Percent, Period, Plus,
     RightParenthesis, Semicolon, Slash, Spaceship, Tilde, TripleGreaterThan, VerticalBar,
 };
 use crate::ast::query::{
@@ -510,7 +510,7 @@ pub enum Statement {
     },
     ResetProperty {
         reset: Reset,
-        key: Option<PropertyKey>,
+        key: Option<ConfigKey>,
         // Anything after the key is kept only to report the statement as malformed like Spark.
         rest: Option<ConfigValue>,
     },
@@ -605,11 +605,19 @@ pub enum TimeZoneValue {
 /// Unlike a table property, the value is raw text or a backtick-quoted string.
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 pub struct SetPropertyKeyValue {
-    pub key: PropertyKey,
+    pub key: ConfigKey,
     #[parser(function = |_, o| config_assignment(o).or_not())]
     pub value: Option<(Equals, ConfigValue)>,
     // Preserve malformed tails so the analyzer can return Spark's SET syntax error.
     pub rest: Option<ConfigValue>,
+}
+
+/// The key of `SET` and `RESET`, whose parts are separated by periods and colons, such as
+/// `hiveconf:my.key`.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum ConfigKey {
+    Name(Sequence<Ident, Either<Period, Colon>>),
+    Literal(StringLiteral),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
@@ -1218,10 +1226,21 @@ pub enum AlterTableOperation {
     },
     AlterColumn {
         alter: Either<Alter, Change>,
-        column: Column,
+        column: Option<Column>,
         name: ObjectName,
         #[parser(function = |(e, d), o| compose((e, d), o))]
         operation: AlterColumnOperation,
+    },
+    /// Hive's form, which repeats the name of the column and describes all of it.
+    ChangeColumn {
+        change: Change,
+        column: Option<Column>,
+        name: ObjectName,
+        new_name: Ident,
+        #[parser(function = |(_, d), _| d)]
+        data_type: DataType,
+        #[parser(function = |(e, _), o| compose(e, o))]
+        options: Vec<ColumnAlterationOption>,
     },
     ReplaceColumns {
         replace: Replace,

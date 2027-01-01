@@ -350,23 +350,35 @@ fn from_ast_query_term(term: QueryTerm) -> SqlResult<spec::QueryPlan> {
             ))
         }
         QueryTerm::FromFirst(query) => {
-            let QueryFromFirst { from, body } = *query;
+            let QueryFromFirst {
+                from,
+                mut lateral_views,
+                body,
+            } = *query;
             match body {
                 Some(FromFirstBody {
                     select,
-                    lateral_views,
+                    lateral_views: more_lateral_views,
                     r#where,
                     group_by,
                     having,
-                }) => from_ast_query_select(QuerySelect {
-                    select,
-                    from: Some(from),
-                    lateral_views,
-                    r#where,
-                    group_by,
-                    having,
-                }),
-                None => from_ast_tables(from.tables.into_items().collect()),
+                }) => {
+                    lateral_views.extend(more_lateral_views);
+                    from_ast_query_select(QuerySelect {
+                        select,
+                        from: Some(from),
+                        lateral_views,
+                        r#where,
+                        group_by,
+                        having,
+                    })
+                }
+                None => {
+                    let plan = below(lateral_views.len(), || {
+                        from_ast_tables(from.tables.into_items().collect())
+                    })?;
+                    query_plan_with_lateral_views(plan, lateral_views)
+                }
             }
         }
     }
@@ -1547,25 +1559,32 @@ pub fn query_plan_with_filter(
     }))
 }
 
+/// The name of a table and of its columns. Spark's grammar takes the `AS` of `AS (a, b)` as the name.
+pub(crate) fn from_ast_alias(
+    alias: AliasClause,
+) -> SqlResult<(spec::Identifier, Option<Vec<spec::Identifier>>)> {
+    let (table, columns) = match alias {
+        AliasClause::Table { table, columns, .. } => (table.value, columns),
+        AliasClause::Columns { columns, .. } => ("AS".to_string(), Some(columns)),
+    };
+    Ok((
+        table.into(),
+        columns.map(from_ast_identifier_list).transpose()?,
+    ))
+}
+
 fn query_plan_with_table_alias(
     plan: spec::QueryPlan,
     alias: Option<AliasClause>,
 ) -> SqlResult<spec::QueryPlan> {
     match alias {
         None => Ok(plan),
-        Some(AliasClause {
-            r#as: _,
-            table,
-            columns,
-        }) => {
-            let columns = columns
-                .map(from_ast_identifier_list)
-                .transpose()?
-                .unwrap_or_default();
+        Some(alias) => {
+            let (name, columns) = from_ast_alias(alias)?;
             Ok(spec::QueryPlan::new(spec::QueryNode::TableAlias {
                 input: Box::new(plan),
-                name: spec::Identifier::from(table.value),
-                columns,
+                name,
+                columns: columns.unwrap_or_default(),
             }))
         }
     }
@@ -1731,14 +1750,8 @@ fn query_plan_with_lateral_table_factor(
         .transpose()?
         .unwrap_or_default();
     let (table_alias, column_aliases) = if let Some(alias) = alias {
-        let AliasClause {
-            r#as: _,
-            table,
-            columns,
-        } = alias;
-        let table_alias = Some(vec![table.value].into());
-        let column_aliases = columns.map(from_ast_identifier_list).transpose()?;
-        (table_alias, column_aliases)
+        let (table, columns) = from_ast_alias(alias)?;
+        (Some(vec![table].into()), columns)
     } else {
         (None, None)
     };

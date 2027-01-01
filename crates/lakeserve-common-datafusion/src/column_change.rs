@@ -182,6 +182,9 @@ fn alter_fields(
             }
             fields[i] = Arc::new(fields[i].as_ref().clone().with_name(name));
         }
+        ColumnChange::Type { data_type, .. } => {
+            fields[i] = Arc::new(fields[i].as_ref().clone().with_data_type(data_type.clone()));
+        }
         ColumnChange::Comment { comment, .. } => {
             let field = Arc::make_mut(&mut fields[i]);
             // Iceberg also stores column documentation under "doc".
@@ -265,7 +268,7 @@ fn alter_collection_field(
     }
     if !matches!(
         change,
-        ColumnChange::Comment { .. } | ColumnChange::Nullability { .. }
+        ColumnChange::Type { .. } | ColumnChange::Comment { .. } | ColumnChange::Nullability { .. }
     ) {
         return plan_err!("Cannot add, drop, rename or reorder a collection element");
     }

@@ -305,6 +305,8 @@ pub enum TransformOutput {
 pub struct QueryFromFirst {
     #[parser(function = |(_, _, t), o| compose(t, o))]
     pub from: FromClause,
+    #[parser(function = |(_, e, _), o| compose(e, o))]
+    pub lateral_views: Vec<LateralViewClause>,
     #[parser(function = |(_, e, _), o| compose(e, o).or_not())]
     pub body: Option<FromFirstBody>,
 }
@@ -351,11 +353,15 @@ pub struct ValuesClause {
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
-pub struct AliasClause {
-    pub r#as: Option<As>,
-    #[parser(function = |(), o| table_ident(o))]
-    pub table: Ident,
-    pub columns: Option<IdentList>,
+pub enum AliasClause {
+    Table {
+        r#as: Option<As>,
+        #[parser(function = |(), o| table_ident(o))]
+        table: Ident,
+        columns: Option<IdentList>,
+    },
+    /// Only names for the columns, as in `VALUES (1, 2) AS (a, b)`.
+    Columns { r#as: As, columns: IdentList },
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

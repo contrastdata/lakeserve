@@ -453,6 +453,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
 
+- More of Spark's statements are read:
+  - Hive's `ALTER TABLE t CHANGE [COLUMN] a a BIGINT [COMMENT 'text'] [FIRST | AFTER b]`, which
+    changes the type, the comment and the position of a column together. `COLUMN` is optional in
+    `ALTER TABLE t ALTER a TYPE BIGINT` too.
+  - Names for only the columns of a table: `FROM VALUES (1, 2) AS (a, b)`,
+    `FROM explode(list) AS (x)` and `FROM (SELECT 1, 2) AS (a, b)`.
+  - `FROM t LATERAL VIEW explode(list) e AS x SELECT ...`, and the same before several `INSERT`s.
+  - `CREATE TEMPORARY TABLE t (a INT) USING parquet`, which creates a temporary view. A temporary
+    view `USING` a file format can have columns and no path, and is then empty.
+  - Keys with colons, as in `SET hiveconf:name = 5`, and the type `STRING COLLATE UTF8_BINARY`.
 - `regexp_replace` with a start position. It was refused.
 
 - Text files with `\r\n` line ends could get an empty line more where a line end fell between two

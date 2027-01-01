@@ -125,6 +125,7 @@ mod tests {
     mod pandas_functions;
     mod partition_types;
     mod partitions;
+    mod spark_syntax;
 
     mod modes;
 

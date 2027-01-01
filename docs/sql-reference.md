@@ -17,10 +17,10 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `CREATE TABLE` | Stable | `USING`, `PARTITIONED BY` (columns or Iceberg transforms), `LOCATION`, `COMMENT`, `OPTIONS`, `TBLPROPERTIES`, `IF NOT EXISTS` and `OR REPLACE` work. `iceberg_rest`, `iceberg_local` and `glue` catalogs create only Iceberg tables. Only `UTF8_BINARY` collation. Iceberg tables reject `DEFAULT`, `GENERATED` and `IDENTITY` columns. |
 | `CREATE TABLE ... AS SELECT` | Stable | As `CREATE TABLE`. A column list, `SORTED BY`, bucketing and constraints are rejected. |
 | `REPLACE TABLE`, `CREATE OR REPLACE TABLE` | Stable | With or without `AS SELECT`. |
-| `CREATE TEMPORARY TABLE` | Not implemented | Rejected with an error that suggests `CREATE TEMPORARY VIEW`, which Lakeserve runs. |
+| `CREATE TEMPORARY TABLE ... USING` | Stable | Creates a temporary view, like Spark. Without `USING` or with `AS`, it is rejected with an error that suggests `CREATE TEMPORARY VIEW`. |
 | `CREATE TABLE ... LIKE` | Stable | Copies the columns, partitioning and format of a table, or the columns of a view. Takes `USING`, `LOCATION` and `TBLPROPERTIES`. |
 | `CREATE TABLE ... ROW FORMAT`, `CREATE TABLE ... CLUSTER BY` | Not implemented | |
-| `ALTER TABLE ... ADD`, `DROP`, `RENAME`, `ALTER COLUMN`, `REPLACE COLUMNS` | Stable | Column type, comment, nullability, position and default (Iceberg tables reject a default). `CHANGE COLUMN` means `ALTER COLUMN`. Hive's `CHANGE COLUMN old new type` is not parsed. Renaming needs a format with column IDs (Iceberg). CSV tables cannot add, drop, reorder or replace columns. |
+| `ALTER TABLE ... ADD`, `DROP`, `RENAME`, `ALTER COLUMN`, `REPLACE COLUMNS` | Stable | Column type, comment, nullability, position and default (Iceberg tables reject a default). `CHANGE COLUMN` means `ALTER COLUMN`, and Hive's `CHANGE COLUMN name name type [COMMENT ...] [FIRST or AFTER ...]` changes all of a column but its name. Renaming needs a format with column IDs (Iceberg). CSV tables cannot add, drop, reorder or replace columns. |
 | `ALTER TABLE ... SET TBLPROPERTIES`, `UNSET TBLPROPERTIES` | Stable | |
 | `ALTER TABLE ... DEFAULT COLLATION` | Stable | `UTF8_BINARY` only. |
 | `ALTER TABLE ... RENAME TO` | Stable | Works in `glue`, in `iceberg_rest` catalogs whose server implements it (not the Glue Iceberg REST endpoint), and within one database in `memory`. Not in `iceberg_local`. |

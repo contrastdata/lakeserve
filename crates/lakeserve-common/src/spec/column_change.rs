@@ -26,6 +26,10 @@ pub enum ColumnChange<T = DataType> {
         path: Vec<String>,
         name: String,
     },
+    Type {
+        path: Vec<String>,
+        data_type: T,
+    },
     Comment {
         path: Vec<String>,
         comment: Option<String>,
@@ -46,6 +50,7 @@ impl<T> ColumnChange<T> {
             Self::Add { path, .. }
             | Self::Drop { path, .. }
             | Self::Rename { path, .. }
+            | Self::Type { path, .. }
             | Self::Comment { path, .. }
             | Self::Nullability { path, .. }
             | Self::Position { path, .. } => path,
@@ -74,6 +79,10 @@ impl<T> ColumnChange<T> {
             },
             Self::Drop { path, if_exists } => ColumnChange::Drop { path, if_exists },
             Self::Rename { path, name } => ColumnChange::Rename { path, name },
+            Self::Type { path, data_type } => ColumnChange::Type {
+                path,
+                data_type: f(data_type)?,
+            },
             Self::Comment { path, comment } => ColumnChange::Comment { path, comment },
             Self::Nullability { path, nullable } => ColumnChange::Nullability { path, nullable },
             Self::Position { path, position } => ColumnChange::Position { path, position },

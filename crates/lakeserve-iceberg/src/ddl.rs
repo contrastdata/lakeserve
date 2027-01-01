@@ -6,6 +6,7 @@ use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::AlterTableOptions;
+use lakeserve_common::spec::ColumnChange;
 use lakeserve_common_datafusion::catalog::{
     CommitAuthority, LakehouseExecutionContext, PublishDeadline, TableKind,
 };
@@ -382,39 +383,7 @@ pub(crate) fn apply_operation(
             column_path,
             data_type,
             case_sensitive,
-        } => {
-            let target = arrow_type_to_iceberg(data_type)?;
-            let format_version = metadata.format_version;
-            update_column(metadata, column_path, *case_sensitive, |field| {
-                // Spark's byte and short columns are Iceberg ints: changing an int to them
-                // narrows it.
-                if matches!(data_type, DataType::Int8 | DataType::Int16) {
-                    return plan_err!(
-                        "[NOT_SUPPORTED_CHANGE_COLUMN] Cannot change column type: {}: {} -> {data_type}",
-                        column_path.join("."),
-                        field.field_type
-                    );
-                }
-                if *field.field_type == target {
-                    return Ok(());
-                }
-                let to =
-                    validate_type_promotion(format_version, field, &column_path.join("."), &target)
-                        .map_err(|error| {
-                            if spark_can_up_cast(&field.field_type, &target) {
-                                error
-                            } else {
-                                DataFusionError::Plan(format!(
-                                    "[NOT_SUPPORTED_CHANGE_COLUMN] {error}"
-                                ))
-                            }
-                        })?
-                        .clone();
-                promote_field_defaults(field, &to)?;
-                *field.field_type = target;
-                Ok(())
-            })
-        }
+        } => alter_column_type(metadata, column_path, data_type, *case_sensitive),
         // Spark's Iceberg catalog rejects default value changes; tables keep the defaults
         // other engines set.
         LakeSourceAlterTableOperation::AlterColumnDefault { column_path, .. } => {
@@ -884,19 +853,73 @@ fn alter_identifier_fields(
     Ok(())
 }
 
+fn alter_column_type(
+    metadata: &mut TableMetadata,
+    column_path: &[String],
+    data_type: &DataType,
+    case_sensitive: bool,
+) -> Result<()> {
+    let target = arrow_type_to_iceberg(data_type)?;
+    let format_version = metadata.format_version;
+    update_column(metadata, column_path, case_sensitive, |field| {
+        // Spark's byte and short columns are Iceberg ints: changing an int to them
+        // narrows it.
+        if matches!(data_type, DataType::Int8 | DataType::Int16) {
+            return plan_err!(
+                "[NOT_SUPPORTED_CHANGE_COLUMN] Cannot change column type: {}: {} -> {data_type}",
+                column_path.join("."),
+                field.field_type
+            );
+        }
+        if *field.field_type == target {
+            return Ok(());
+        }
+        let to = validate_type_promotion(format_version, field, &column_path.join("."), &target)
+            .map_err(|error| {
+                if spark_can_up_cast(&field.field_type, &target) {
+                    error
+                } else {
+                    DataFusionError::Plan(format!("[NOT_SUPPORTED_CHANGE_COLUMN] {error}"))
+                }
+            })?
+            .clone();
+        promote_field_defaults(field, &to)?;
+        *field.field_type = target;
+        Ok(())
+    })
+}
+
+/// Applies the changes in order, as one new schema.
 fn alter_columns(
     metadata: &mut TableMetadata,
-    changes: &[lakeserve_common::spec::ColumnChange<datafusion::arrow::datatypes::DataType>],
+    changes: &[ColumnChange<DataType>],
     case_sensitive: bool,
 ) -> Result<()> {
     use crate::datasource::type_converter::iceberg_schema_to_arrow;
-    let current = metadata
-        .current_schema()
-        .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
-    let arrow = iceberg_schema_to_arrow(current)?;
-    let updated =
-        lakeserve_common_datafusion::column_change::alter_schema(&arrow, changes, case_sensitive)?;
-    commit_schema(metadata, &updated)
+    let schemas = metadata.schemas.len();
+    let is_type = |change: &ColumnChange<DataType>| matches!(change, ColumnChange::Type { .. });
+    for changes in changes.chunk_by(|left, right| !is_type(left) && !is_type(right)) {
+        if let [ColumnChange::Type { path, data_type }] = changes {
+            alter_column_type(metadata, path, data_type, case_sensitive)?;
+            continue;
+        }
+        let current = metadata
+            .current_schema()
+            .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+        let arrow = iceberg_schema_to_arrow(current)?;
+        let updated = lakeserve_common_datafusion::column_change::alter_schema(
+            &arrow,
+            changes,
+            case_sensitive,
+        )?;
+        commit_schema(metadata, &updated)?;
+    }
+    // The table never had the schemas between the first change and the last.
+    let last = metadata.schemas.len().saturating_sub(1);
+    if last > schemas {
+        metadata.schemas.drain(schemas..last);
+    }
+    Ok(())
 }
 
 fn commit_schema(

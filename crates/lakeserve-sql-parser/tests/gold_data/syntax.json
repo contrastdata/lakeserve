@@ -21,15 +21,29 @@
             {
               "name": "AliasClause",
               "node": {
-                "sequence": [
+                "choice": [
                   {
-                    "nonTerminal": "Option(Keyword(As))"
+                    "sequence": [
+                      {
+                        "nonTerminal": "Option(Keyword(As))"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      },
+                      {
+                        "nonTerminal": "Option(IdentList)"
+                      }
+                    ]
                   },
                   {
-                    "nonTerminal": "Identifier"
-                  },
-                  {
-                    "nonTerminal": "Option(IdentList)"
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(As)"
+                      },
+                      {
+                        "nonTerminal": "IdentList"
+                      }
+                    ]
                   }
                 ]
               }
@@ -434,13 +448,35 @@
                         "nonTerminal": "Either(Keyword(Alter), Keyword(Change))"
                       },
                       {
-                        "nonTerminal": "Keyword(Column)"
+                        "nonTerminal": "Option(Keyword(Column))"
                       },
                       {
                         "nonTerminal": "ObjectName"
                       },
                       {
                         "nonTerminal": "AlterColumnOperation"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Change)"
+                      },
+                      {
+                        "nonTerminal": "Option(Keyword(Column))"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      },
+                      {
+                        "nonTerminal": "DataType"
+                      },
+                      {
+                        "nonTerminal": "Vector(ColumnAlterationOption)"
                       }
                     ]
                   },
@@ -1962,6 +1998,27 @@
               }
             },
             {
+              "name": "ConfigKey",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Sequence(Identifier, Either(Operator(Period), Operator(Colon)))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "StringLiteral"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
               "name": "ConfigValue",
               "node": {
                 "terminal": "configValue"
@@ -2498,6 +2555,9 @@
                     "sequence": [
                       {
                         "nonTerminal": "Keyword(String)"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Collate), Identifier))"
                       }
                     ]
                   },
@@ -3367,6 +3427,19 @@
                   },
                   {
                     "nonTerminal": "Keyword(Var)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Either(Operator(Period), Operator(Colon))",
+              "node": {
+                "choice": [
+                  {
+                    "nonTerminal": "Operator(Period)"
+                  },
+                  {
+                    "nonTerminal": "Operator(Colon)"
                   }
                 ]
               }
@@ -8610,6 +8683,14 @@
               }
             },
             {
+              "name": "Option(ConfigKey)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "ConfigKey"
+                }
+              }
+            },
+            {
               "name": "Option(ConfigValue)",
               "node": {
                 "optional": {
@@ -8814,6 +8895,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Keyword(Both)"
+                }
+              }
+            },
+            {
+              "name": "Option(Keyword(Column))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Keyword(Column)"
                 }
               }
             },
@@ -9106,14 +9195,6 @@
               }
             },
             {
-              "name": "Option(PropertyKey)",
-              "node": {
-                "optional": {
-                  "nonTerminal": "PropertyKey"
-                }
-              }
-            },
-            {
               "name": "Option(ReferenceDuration)",
               "node": {
                 "optional": {
@@ -9334,6 +9415,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(By), Keyword(Target))"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Keyword(Collate), Identifier))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Collate), Identifier)"
                 }
               }
             },
@@ -10342,6 +10431,9 @@
                     "nonTerminal": "FromClause"
                   },
                   {
+                    "nonTerminal": "Vector(LateralViewClause)"
+                  },
+                  {
                     "nonTerminal": "Option(FromFirstBody)"
                   }
                 ]
@@ -11000,6 +11092,28 @@
               }
             },
             {
+              "name": "Sequence(Identifier, Either(Operator(Period), Operator(Colon)))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Identifier"
+                  },
+                  {
+                    "zeroOrMore": {
+                      "sequence": [
+                        {
+                          "nonTerminal": "Either(Operator(Period), Operator(Colon))"
+                        },
+                        {
+                          "nonTerminal": "Identifier"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
               "name": "Sequence(Identifier, Operator(Comma))",
               "node": {
                 "sequence": [
@@ -11492,7 +11606,7 @@
               "node": {
                 "sequence": [
                   {
-                    "nonTerminal": "PropertyKey"
+                    "nonTerminal": "ConfigKey"
                   },
                   {
                     "nonTerminal": "Option(Tuple(Operator(Equals), ConfigValue))"
@@ -12821,7 +12935,7 @@
                         "nonTerminal": "Keyword(Reset)"
                       },
                       {
-                        "nonTerminal": "Option(PropertyKey)"
+                        "nonTerminal": "Option(ConfigKey)"
                       },
                       {
                         "nonTerminal": "Option(ConfigValue)"
@@ -14031,6 +14145,19 @@
                   },
                   {
                     "nonTerminal": "Keyword(By)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Collate), Identifier)",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Collate)"
+                  },
+                  {
+                    "nonTerminal": "Identifier"
                   }
                 ]
               }

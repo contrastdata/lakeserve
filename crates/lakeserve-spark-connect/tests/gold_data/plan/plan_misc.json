@@ -1115,7 +1115,241 @@
     {
       "input": "from t1\nlateral view explode(x) expl as x\ninsert into t2\nselect *\nlateral view json_tuple(x, y) jtup q, z\ninsert into t3\nselect *\nwhere s < 10\n      ",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'lateral': expected '.', '(', 'FOR', 'SYSTEM_VERSION', 'VERSION', 'SYSTEM_TIME', 'TIMESTAMP', 'WITH', 'TABLESAMPLE', 'PIVOT', 'UNPIVOT', 'WATERMARK', 'AS', identifier, 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'SELECT', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', 'INSERT', ';', or end of input. SQLSTATE: 42601 (line 2, pos 0)"
+        "success": {
+          "command": {
+            "multiInsert": {
+              "inserts": [
+                {
+                  "insertInto": {
+                    "input": {
+                      "project": {
+                        "input": {
+                          "lateralView": {
+                            "input": {
+                              "lateralView": {
+                                "input": {
+                                  "read": {
+                                    "namedTable": {
+                                      "name": [
+                                        "t1"
+                                      ],
+                                      "temporal": null,
+                                      "sample": null,
+                                      "options": []
+                                    },
+                                    "isStreaming": false
+                                  },
+                                  "planId": null
+                                },
+                                "function": [
+                                  "explode"
+                                ],
+                                "arguments": [
+                                  {
+                                    "unresolvedAttribute": {
+                                      "name": [
+                                        "x"
+                                      ],
+                                      "planId": null,
+                                      "isMetadataColumn": false
+                                    }
+                                  }
+                                ],
+                                "namedArguments": [],
+                                "tableAlias": [
+                                  "expl"
+                                ],
+                                "columnAliases": [
+                                  "x"
+                                ],
+                                "outer": false
+                              },
+                              "planId": null
+                            },
+                            "function": [
+                              "json_tuple"
+                            ],
+                            "arguments": [
+                              {
+                                "unresolvedAttribute": {
+                                  "name": [
+                                    "x"
+                                  ],
+                                  "planId": null,
+                                  "isMetadataColumn": false
+                                }
+                              },
+                              {
+                                "unresolvedAttribute": {
+                                  "name": [
+                                    "y"
+                                  ],
+                                  "planId": null,
+                                  "isMetadataColumn": false
+                                }
+                              }
+                            ],
+                            "namedArguments": [],
+                            "tableAlias": [
+                              "jtup"
+                            ],
+                            "columnAliases": [
+                              "q",
+                              "z"
+                            ],
+                            "outer": false
+                          },
+                          "planId": null
+                        },
+                        "expressions": [
+                          {
+                            "unresolvedStar": {
+                              "target": null,
+                              "planId": null,
+                              "wildcardOptions": {
+                                "ilikePattern": null,
+                                "excludeColumns": null,
+                                "exceptColumns": null,
+                                "replaceColumns": null,
+                                "renameColumns": null
+                              }
+                            }
+                          }
+                        ],
+                        "pipe": null
+                      },
+                      "planId": null
+                    },
+                    "table": [
+                      "t2"
+                    ],
+                    "mode": {
+                      "insertByPosition": {
+                        "overwrite": false
+                      }
+                    },
+                    "partition": [],
+                    "ifNotExists": false
+                  }
+                },
+                {
+                  "insertInto": {
+                    "input": {
+                      "project": {
+                        "input": {
+                          "filter": {
+                            "input": {
+                              "lateralView": {
+                                "input": {
+                                  "read": {
+                                    "namedTable": {
+                                      "name": [
+                                        "t1"
+                                      ],
+                                      "temporal": null,
+                                      "sample": null,
+                                      "options": []
+                                    },
+                                    "isStreaming": false
+                                  },
+                                  "planId": null
+                                },
+                                "function": [
+                                  "explode"
+                                ],
+                                "arguments": [
+                                  {
+                                    "unresolvedAttribute": {
+                                      "name": [
+                                        "x"
+                                      ],
+                                      "planId": null,
+                                      "isMetadataColumn": false
+                                    }
+                                  }
+                                ],
+                                "namedArguments": [],
+                                "tableAlias": [
+                                  "expl"
+                                ],
+                                "columnAliases": [
+                                  "x"
+                                ],
+                                "outer": false
+                              },
+                              "planId": null
+                            },
+                            "condition": {
+                              "unresolvedFunction": {
+                                "functionName": [
+                                  "<"
+                                ],
+                                "arguments": [
+                                  {
+                                    "unresolvedAttribute": {
+                                      "name": [
+                                        "s"
+                                      ],
+                                      "planId": null,
+                                      "isMetadataColumn": false
+                                    }
+                                  },
+                                  {
+                                    "literal": {
+                                      "int32": {
+                                        "value": 10
+                                      }
+                                    }
+                                  }
+                                ],
+                                "namedArguments": [],
+                                "isDistinct": false,
+                                "isUserDefinedFunction": false,
+                                "isInternal": null,
+                                "ignoreNulls": null,
+                                "filter": null,
+                                "orderBy": null
+                              }
+                            }
+                          },
+                          "planId": null
+                        },
+                        "expressions": [
+                          {
+                            "unresolvedStar": {
+                              "target": null,
+                              "planId": null,
+                              "wildcardOptions": {
+                                "ilikePattern": null,
+                                "excludeColumns": null,
+                                "exceptColumns": null,
+                                "replaceColumns": null,
+                                "renameColumns": null
+                              }
+                            }
+                          }
+                        ],
+                        "pipe": null
+                      },
+                      "planId": null
+                    },
+                    "table": [
+                      "t3"
+                    ],
+                    "mode": {
+                      "insertByPosition": {
+                        "overwrite": false
+                      }
+                    },
+                    "partition": [],
+                    "ifNotExists": false
+                  }
+                }
+              ]
+            },
+            "planId": null
+          }
+        }
       }
     },
     {

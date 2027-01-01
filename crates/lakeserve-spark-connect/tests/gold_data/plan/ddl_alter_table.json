@@ -1878,26 +1878,120 @@
     {
       "input": "ALTER TABLE table_name CHANGE COLUMN a.b.c c INT",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c': expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'. SQLSTATE: 42601 (line 1, pos 43)"
+        "success": {
+          "command": {
+            "alterTable": {
+              "table": [
+                "table_name"
+              ],
+              "ifExists": false,
+              "operation": {
+                "alterColumnType": {
+                  "name": [
+                    "a",
+                    "b",
+                    "c"
+                  ],
+                  "data_type": "int32"
+                }
+              }
+            },
+            "planId": null
+          }
+        }
       }
     },
     {
       "input": "ALTER TABLE table_name CHANGE COLUMN a.b.c c INT AFTER other_col",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c': expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'. SQLSTATE: 42601 (line 1, pos 43)"
+        "success": {
+          "command": {
+            "alterTable": {
+              "table": [
+                "table_name"
+              ],
+              "ifExists": false,
+              "operation": {
+                "alterColumns": {
+                  "changes": [
+                    {
+                      "Type": {
+                        "path": [
+                          "a",
+                          "b",
+                          "c"
+                        ],
+                        "data_type": "int32"
+                      }
+                    },
+                    {
+                      "Position": {
+                        "path": [
+                          "a",
+                          "b",
+                          "c"
+                        ],
+                        "position": {
+                          "After": "other_col"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "planId": null
+          }
+        }
       }
     },
     {
       "input": "ALTER TABLE table_name CHANGE COLUMN a.b.c c INT COMMENT 'new_comment'",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c': expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'. SQLSTATE: 42601 (line 1, pos 43)"
+        "success": {
+          "command": {
+            "alterTable": {
+              "table": [
+                "table_name"
+              ],
+              "ifExists": false,
+              "operation": {
+                "alterColumns": {
+                  "changes": [
+                    {
+                      "Type": {
+                        "path": [
+                          "a",
+                          "b",
+                          "c"
+                        ],
+                        "data_type": "int32"
+                      }
+                    },
+                    {
+                      "Comment": {
+                        "path": [
+                          "a",
+                          "b",
+                          "c"
+                        ],
+                        "comment": "new_comment"
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "planId": null
+          }
+        }
       }
     },
     {
       "input": "ALTER TABLE table_name CHANGE COLUMN a.b.c new_name INT",
       "exception": "\nRenaming column is not supported in Hive-style ALTER COLUMN, please run RENAME COLUMN instead.\n== SQL (line 1, position 1) ==\nALTER TABLE table_name CHANGE COLUMN a.b.c new_name INT\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'new_name': expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'. SQLSTATE: 42601 (line 1, pos 43)"
+        "failure": "invalid argument: Renaming column is not supported in Hive-style ALTER COLUMN, please run RENAME COLUMN instead."
       }
     },
     {

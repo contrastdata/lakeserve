@@ -2,10 +2,10 @@ use lakeserve_sql_macro::{TreeParser, TreeSyntax, TreeText};
 
 use crate::ast::identifier::Ident;
 use crate::ast::keywords::{
-    Any, Array, Bigint, Binary, Bool, Boolean, Byte, Bytea, Char, Character, Comment, Date, Date32,
-    Date64, Day, Dec, Decimal, Double, Float, Float32, Float64, Geography, Geometry, Hour, Int,
-    Int8, Int16, Int32, Int64, Integer, Interval, Local, Long, Map, Minute, Month, Not, Null,
-    Numeric, Real, Second, Short, Smallint, Struct, Text, Time, Timestamp, TimestampLtz,
+    Any, Array, Bigint, Binary, Bool, Boolean, Byte, Bytea, Char, Character, Collate, Comment,
+    Date, Date32, Date64, Day, Dec, Decimal, Double, Float, Float32, Float64, Geography, Geometry,
+    Hour, Int, Int8, Int16, Int32, Int64, Integer, Interval, Local, Long, Map, Minute, Month, Not,
+    Null, Numeric, Real, Second, Short, Smallint, Struct, Text, Time, Timestamp, TimestampLtz,
     TimestampNtz, Tinyint, To, Uint8, Uint16, Uint32, Uint64, Unsigned, Varchar, Variant, Void,
     With, Without, Year, Zone,
 };
@@ -66,7 +66,7 @@ pub enum DataType {
         Option<(LeftParenthesis, IntegerLiteral, RightParenthesis)>,
     ),
     Varchar(Varchar, LeftParenthesis, IntegerLiteral, RightParenthesis),
-    String(crate::ast::keywords::String),
+    String(crate::ast::keywords::String, Option<(Collate, Ident)>),
     Text(Text),
     Timestamp(
         Timestamp,
