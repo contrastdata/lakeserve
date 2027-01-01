@@ -104,6 +104,7 @@ mod tests {
     mod listing_reads;
     mod live_views;
     mod local_drop;
+    mod long_expressions;
     mod manifest_settings;
     mod map_fields;
     mod materialize_index;
