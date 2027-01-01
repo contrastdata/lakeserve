@@ -11,7 +11,8 @@ before its rows are in the table.
 An insert is buffered when all of these hold:
 
 - it appends to an existing Iceberg table of a catalog, or to a table of a source that
-  [takes appends](architecture.md#sources-that-take-appends);
+  [takes appends](architecture.md#sources-that-take-appends). A `memory` catalog does not count, as
+  each session has its own;
 - its rows come with the statement: `VALUES`, or a Spark Connect client's local relation
   (`spark.createDataFrame(...).writeTo(...).append()`), not a query over tables;
 - it has no write options of its own and its table does not use session-scoped storage credentials;

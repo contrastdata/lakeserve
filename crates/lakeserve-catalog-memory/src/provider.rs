@@ -29,6 +29,7 @@ pub struct MemoryCatalogProvider {
     name: String,
     default_namespace: Namespace,
     databases: DashMap<Namespace, MemoryDatabase>,
+    is_of_one_session: bool,
 }
 
 impl MemoryCatalogProvider {
@@ -56,7 +57,14 @@ impl MemoryCatalogProvider {
             name,
             databases,
             default_namespace: initial_database,
+            is_of_one_session: false,
         }
+    }
+
+    /// The catalog of one session, which no other session gets.
+    pub fn of_one_session(mut self) -> Self {
+        self.is_of_one_session = true;
+        self
     }
 
     fn apply_table_alterations(
@@ -283,6 +291,10 @@ fn validate_create_table_options(
 impl CatalogProvider for MemoryCatalogProvider {
     fn get_name(&self) -> &str {
         &self.name
+    }
+
+    fn is_of_one_session(&self) -> bool {
+        self.is_of_one_session
     }
 
     fn default_namespace(&self) -> Namespace {

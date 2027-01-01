@@ -207,7 +207,7 @@ fn catalog_provider(
                 initial_database.clone().try_into()?,
                 initial_database_comment.clone(),
             );
-            Ok((name.clone(), Arc::new(provider)))
+            Ok((name.clone(), Arc::new(provider.of_one_session())))
         }
         CatalogType::IcebergRest {
             name,

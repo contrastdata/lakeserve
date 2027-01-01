@@ -37,6 +37,11 @@ pub trait CatalogProvider: Send + Sync {
         Ok(())
     }
 
+    /// Whether the catalog belongs to one session, so that no other session has its tables.
+    fn is_of_one_session(&self) -> bool {
+        false
+    }
+
     /// The namespace used for unqualified objects when this is not the current catalog.
     fn default_namespace(&self) -> Namespace {
         Namespace {

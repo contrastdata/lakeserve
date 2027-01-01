@@ -886,6 +886,42 @@ fn inserts_from_every_client_land_in_one_commit() {
     });
 }
 
+/// A server without a configured catalog gives each session one of its own, in memory. The
+/// buffer's session has none of its tables.
+#[test]
+fn tables_of_one_session_do_not_use_the_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(AppConfig::load(None).unwrap());
+    let location = dir.path().join("t").display().to_string();
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE t (id BIGINT) USING iceberg LOCATION '{location}'"
+                ))
+                .await
+                .unwrap();
+            for insert in [
+                "INSERT INTO t VALUES (1), (2)",
+                "INSERT INTO t VALUES (3), (4)",
+            ] {
+                assert_eq!(affected(&client, insert).await.unwrap(), 2);
+            }
+            assert_eq!(value(&client, "SELECT sum(id) FROM t").await, "10");
+
+            let session = uuid::Uuid::new_v4().to_string();
+            let other = dir.path().join("u").display().to_string();
+            for sql in [
+                &format!("CREATE TABLE u (id BIGINT) USING iceberg LOCATION '{other}'"),
+                "INSERT INTO u VALUES (1)",
+            ] {
+                spark_sql(at.spark, &session, sql).await.unwrap();
+            }
+        })
+    });
+}
+
 #[test]
 fn a_session_reads_its_insert_at_once() {
     let dir = tempfile::tempdir().unwrap();

@@ -160,6 +160,14 @@ impl CatalogManager {
         Ok((state.get_catalog(&catalog)?, database, table))
     }
 
+    /// The catalog of `object`.
+    pub fn catalog_of<T: AsRef<str>>(
+        &self,
+        object: &[T],
+    ) -> CatalogResult<Arc<dyn CatalogProvider>> {
+        Ok(self.resolve_object(object)?.0)
+    }
+
     pub fn resolve_fully_qualified_object_name<T: AsRef<str>>(
         &self,
         object: &[T],

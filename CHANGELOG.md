@@ -280,6 +280,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `INSERT INTO t VALUES ...` into an Iceberg table works on a server without a configured catalog. It
+  failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
+  each session has a catalog in memory of its own.
+
 - `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
   refuses `DISTINCT`, as Spark does, which it ignored.
 

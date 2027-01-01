@@ -500,6 +500,14 @@ fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prepared>>
     let Some(append) = bufferable_append(plan) else {
         return Ok(None);
     };
+    // The buffer commits in a session of its own, which has to have the table.
+    let catalog = ctx
+        .extension::<CatalogManager>()?
+        .catalog_of(append.table)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if catalog.is_of_one_session() {
+        return Ok(None);
+    }
     let policy = inserts
         .buffer
         .options()
