@@ -1,5 +1,6 @@
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
 use lakeserve_common_datafusion::array::serde::ArrowSerializer;
 use lakeserve_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
@@ -20,9 +21,9 @@ use crate::lakehouse::{
 use crate::manager::CatalogManager;
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
 use crate::provider::{
-    AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateTemporaryViewOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions,
-    DropViewOptions,
+    AlterDatabaseOptions, AlterTableOptions, CreateDatabaseOptions, CreateTableOptions,
+    CreateTemporaryViewOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropTemporaryViewOptions, DropViewOptions,
 };
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
@@ -36,12 +37,18 @@ pub enum CatalogCommand {
         pattern: Option<String>,
     },
     CurrentDatabase,
+    /// The catalog and the database that names refer to.
+    ShowCurrentNamespace,
     SetCurrentDatabase {
         database: Vec<String>,
     },
     CreateDatabase {
         database: Vec<String>,
         options: CreateDatabaseOptions,
+    },
+    AlterDatabase {
+        database: Vec<String>,
+        options: AlterDatabaseOptions,
     },
     DatabaseExists {
         database: Vec<String>,
@@ -96,6 +103,10 @@ pub enum CatalogCommand {
     },
     RefreshTable {
         table: Vec<String>,
+    },
+    /// Forgets which files are in a directory.
+    RefreshByPath {
+        path: String,
     },
     CacheTable {
         table: Vec<String>,
@@ -222,8 +233,10 @@ impl CatalogCommand {
             CatalogCommand::SetCurrentCatalog { .. } => "SetCurrentCatalog",
             CatalogCommand::ListCatalogs { .. } => "ListCatalogs",
             CatalogCommand::CurrentDatabase => "CurrentDatabase",
+            CatalogCommand::ShowCurrentNamespace => "ShowCurrentNamespace",
             CatalogCommand::SetCurrentDatabase { .. } => "SetCurrentDatabase",
             CatalogCommand::CreateDatabase { .. } => "CreateDatabase",
+            CatalogCommand::AlterDatabase { .. } => "AlterDatabase",
             CatalogCommand::DatabaseExists { .. } => "DatabaseExists",
             CatalogCommand::GetDatabase { .. } => "GetDatabase",
             CatalogCommand::ListDatabases { .. } => "ListDatabases",
@@ -238,6 +251,7 @@ impl CatalogCommand {
             CatalogCommand::ListViews { .. } => "ListViews",
             CatalogCommand::DropTable { .. } => "DropTable",
             CatalogCommand::RefreshTable { .. } => "RefreshTable",
+            CatalogCommand::RefreshByPath { .. } => "RefreshByPath",
             CatalogCommand::CacheTable { .. } => "CacheTable",
             CatalogCommand::UncacheTable { .. } => "UncacheTable",
             CatalogCommand::ClearCache => "ClearCache",
@@ -304,7 +318,12 @@ impl CatalogCommand {
             CatalogCommand::DescribeDatabase { .. } => {
                 ArrowSerializer::default().schema::<DescribeDatabaseRow>()?
             }
+            CatalogCommand::ShowCurrentNamespace => {
+                ArrowSerializer::default().schema::<ShowCurrentNamespaceRow>()?
+            }
             CatalogCommand::DatabaseExists { .. }
+            | CatalogCommand::AlterDatabase { .. }
+            | CatalogCommand::RefreshByPath { .. }
             | CatalogCommand::TableExists { .. }
             | CatalogCommand::FunctionExists { .. }
             | CatalogCommand::CreateDatabase { .. }
@@ -358,12 +377,23 @@ impl CatalogCommand {
                 let value = quote_namespace_if_needed(&value);
                 display.strings().to_record_batch(vec![value])?
             }
+            CatalogCommand::ShowCurrentNamespace => {
+                let row = ShowCurrentNamespaceRow {
+                    catalog: manager.default_catalog()?.to_string(),
+                    namespace: quote_namespace_if_needed(&manager.default_database()?),
+                };
+                ArrowSerializer::default().build_record_batch(&[row])?
+            }
             CatalogCommand::SetCurrentDatabase { database } => {
                 manager.set_default_database(database).await?;
                 display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::CreateDatabase { database, options } => {
                 manager.create_database(&database, options).await?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::AlterDatabase { database, options } => {
+                manager.alter_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::DatabaseExists { database } => {
@@ -518,6 +548,20 @@ impl CatalogCommand {
                 // Spark drops what it holds of the table and fails if the table does not exist.
                 manager.refresh_table(&table).await?;
                 manager.get_table_or_view(&table).await?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::RefreshByPath { path } => {
+                if let Some(listings) = ctx.runtime_env().cache_manager.get_list_files_cache() {
+                    let url = ListingTableUrl::parse(&path)
+                        .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
+                    for listing in listings.list_entries().into_keys() {
+                        if listing.path.prefix_matches(url.prefix())
+                            || url.prefix().prefix_matches(&listing.path)
+                        {
+                            listings.remove(&listing);
+                        }
+                    }
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CacheTable { table, view } => {
@@ -1044,6 +1088,10 @@ impl CatalogCommand {
                 let serializer = ArrowSerializer::default();
 
                 let mut rows: Vec<DescribeDatabaseRow> = vec![
+                    DescribeDatabaseRow {
+                        info_name: "Catalog Name".to_string(),
+                        info_value: status.catalog,
+                    },
                     DescribeDatabaseRow {
                         info_name: "Namespace Name".to_string(),
                         info_value: quote_names_if_needed(&status.database),
@@ -1612,6 +1660,12 @@ struct DescribeTableRow {
     col_name: String,
     data_type: String,
     comment: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShowCurrentNamespaceRow {
+    catalog: String,
+    namespace: String,
 }
 
 #[derive(Serialize, Deserialize)]

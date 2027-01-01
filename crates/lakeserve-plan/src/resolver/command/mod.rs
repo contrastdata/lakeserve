@@ -3,7 +3,9 @@ use std::sync::Arc;
 use async_recursion::async_recursion;
 use datafusion_expr::{Extension, LogicalPlan};
 use lakeserve_catalog::command::CatalogCommand;
-use lakeserve_catalog::provider::{AlterTableOptions, DropDatabaseOptions, DropTableOptions};
+use lakeserve_catalog::provider::{
+    AlterDatabaseOptions, AlterTableOptions, DropDatabaseOptions, DropTableOptions,
+};
 use lakeserve_common::spec;
 use lakeserve_source::lakesource::IndexOperation;
 
@@ -255,7 +257,9 @@ impl PlanResolver<'_> {
                     table: table.into(),
                 })
             }
-            CommandNode::RefreshByPath { .. } => Err(PlanError::todo("PlanNode::RefreshByPath")),
+            CommandNode::RefreshByPath { path } => {
+                self.resolve_catalog_command(CatalogCommand::RefreshByPath { path })
+            }
             CommandNode::CreateIndex {
                 table,
                 index,
@@ -337,6 +341,13 @@ impl PlanResolver<'_> {
                 database,
                 definition,
             } => self.resolve_catalog_create_database(database, definition),
+            CommandNode::AlterDatabase {
+                database,
+                operation,
+            } => self.resolve_catalog_alter_database(database, operation),
+            CommandNode::ShowCurrentNamespace => {
+                self.resolve_catalog_command(CatalogCommand::ShowCurrentNamespace)
+            }
             CommandNode::RegisterFunction(function) => {
                 self.resolve_catalog_register_function(function, state)
             }
@@ -529,8 +540,11 @@ impl PlanResolver<'_> {
             CommandNode::CommentOnCatalog { .. } => {
                 Err(PlanError::todo("CommandNode::CommentOnCatalog"))
             }
-            CommandNode::CommentOnDatabase { .. } => {
-                Err(PlanError::todo("CommandNode::CommentOnDatabase"))
+            CommandNode::CommentOnDatabase { database, value } => {
+                self.resolve_catalog_command(CatalogCommand::AlterDatabase {
+                    database: database.into(),
+                    options: AlterDatabaseOptions::SetComment { comment: value },
+                })
             }
             CommandNode::CommentOnTable { table, value } => {
                 self.resolve_comment_on_table(table, value).await

@@ -792,6 +792,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `DROP`, `AS`, `WHERE`, `AGGREGATE`, joins, set operations, `PIVOT`, `UNPIVOT`, `TABLESAMPLE`,
   `ORDER BY`, `LIMIT` and the like.
 
+- `SHOW CURRENT NAMESPACE`, and `REFRESH 'path'`, after which queries of the files at the path see
+  new ones at once. They were syntax errors.
+
+- `ALTER DATABASE ... SET` and `UNSET DBPROPERTIES`, `SET LOCATION` and `COMMENT ON DATABASE`, also
+  with `SCHEMA` or `NAMESPACE`, in memory, Iceberg REST and Glue catalogs. They were rejected.
+
 - Correlated subqueries of more forms: `(SELECT a WHERE a > 1)` that reads only the outer row,
   `EXISTS` and `IN` with an aggregate, `HAVING`, `LIMIT` or a set operation, subqueries with a CTE, a
   window or nested aggregates, and those in `HAVING`. They failed with "Physical plan does not

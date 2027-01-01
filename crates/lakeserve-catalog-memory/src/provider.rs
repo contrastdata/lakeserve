@@ -4,10 +4,10 @@ use arrow::datatypes::{Schema, SchemaRef};
 use dashmap::{DashMap, Entry};
 use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
-    CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions, CreateViewColumnOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
-    plain_lakehouse_create_table_metadata_requirement,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
+    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropViewOptions, Namespace, plain_lakehouse_create_table_metadata_requirement,
 };
 use lakeserve_catalog::utils::quote_namespace_if_needed;
 use lakeserve_common_datafusion::catalog::{
@@ -357,6 +357,33 @@ impl CatalogProvider for MemoryCatalogProvider {
             })
             .map(|item| item.value().status.clone())
             .collect())
+    }
+
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let Some(mut entry) = self.databases.get_mut(database) else {
+            return Err(CatalogError::NotFound(
+                CatalogObject::Database,
+                quote_namespace_if_needed(database),
+            ));
+        };
+        let status = &mut entry.status;
+        match options {
+            AlterDatabaseOptions::SetComment { comment } => status.comment = comment,
+            AlterDatabaseOptions::SetLocation { location } => status.location = Some(location),
+            AlterDatabaseOptions::SetProperties { properties } => {
+                let is_set = |key: &str| properties.iter().any(|(k, _)| k == key);
+                status.properties.retain(|(key, _)| !is_set(key));
+                status.properties.extend(properties);
+            }
+            AlterDatabaseOptions::UnsetProperties { keys } => {
+                status.properties.retain(|(key, _)| !keys.contains(key));
+            }
+        }
+        Ok(())
     }
 
     async fn drop_database(

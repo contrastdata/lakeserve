@@ -51,6 +51,7 @@ mod tests {
 
     mod correlated_subqueries;
     mod cte_names;
+    mod databases;
     mod date_arithmetic;
 
     mod described_queries;

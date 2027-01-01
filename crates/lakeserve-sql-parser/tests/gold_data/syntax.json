@@ -124,6 +124,22 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(Unset)"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(Dbproperties), Keyword(Properties))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Exists)))"
+                      },
+                      {
+                        "nonTerminal": "PropertyKeyList"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Set)"
                       },
                       {
@@ -11444,6 +11460,19 @@
                         "nonTerminal": "Keyword(Show)"
                       },
                       {
+                        "nonTerminal": "Keyword(Current)"
+                      },
+                      {
+                        "nonTerminal": "DatabaseKeyword"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Show)"
+                      },
+                      {
                         "nonTerminal": "Keyword(Catalogs)"
                       },
                       {
@@ -11529,6 +11558,16 @@
                       },
                       {
                         "nonTerminal": "ObjectName"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Refresh)"
+                      },
+                      {
+                        "nonTerminal": "StringLiteral"
                       }
                     ]
                   },

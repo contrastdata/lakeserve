@@ -8,7 +8,7 @@ use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStor
 use datafusion::object_store::ObjectStore;
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::provider::{
-    AlterTableOptions, CatalogProvider, DropDatabaseOptions, Namespace,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, DropDatabaseOptions, Namespace,
 };
 use lakeserve_catalog::table_state::TableStateOptions;
 use lakeserve_common_datafusion::catalog::{PublishDeadline, TableKind};
@@ -197,6 +197,65 @@ async fn requests(server: &MockServer, operation: &str) -> Vec<serde_json::Value
         })
         .map(body)
         .collect()
+}
+
+#[tokio::test]
+async fn alter_database_keeps_what_it_does_not_change() {
+    let server = MockServer::start().await;
+    Mock::given(target("GetDatabase"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "Database": {
+                "Name": "db",
+                "Description": "before",
+                "LocationUri": "s3://bucket/db",
+                "Parameters": { "a": "1", "b": "2" },
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(target("UpdateDatabase"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let catalog = provider(&server);
+    for options in [
+        AlterDatabaseOptions::SetComment { comment: None },
+        AlterDatabaseOptions::SetProperties {
+            properties: vec![("b".into(), "3".into())],
+        },
+        AlterDatabaseOptions::UnsetProperties {
+            keys: vec!["a".into(), "c".into()],
+        },
+    ] {
+        catalog.alter_database(&db(), options).await.unwrap();
+    }
+    let inputs: Vec<_> = requests(&server, "UpdateDatabase")
+        .await
+        .into_iter()
+        .map(|request| request["DatabaseInput"].clone())
+        .collect();
+    assert_eq!(
+        inputs,
+        [
+            serde_json::json!({
+                "Name": "db",
+                "LocationUri": "s3://bucket/db",
+                "Parameters": { "a": "1", "b": "2" },
+            }),
+            serde_json::json!({
+                "Name": "db",
+                "Description": "before",
+                "LocationUri": "s3://bucket/db",
+                "Parameters": { "a": "1", "b": "3" },
+            }),
+            serde_json::json!({
+                "Name": "db",
+                "Description": "before",
+                "LocationUri": "s3://bucket/db",
+                "Parameters": { "b": "2" },
+            }),
+        ]
+    );
 }
 
 #[tokio::test]

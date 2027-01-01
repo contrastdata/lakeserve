@@ -535,6 +535,12 @@ pub enum CommandNode {
         #[serde(flatten)]
         definition: DatabaseDefinition,
     },
+    AlterDatabase {
+        database: ObjectName,
+        operation: AlterDatabaseOperation,
+    },
+    /// `SHOW CURRENT NAMESPACE`.
+    ShowCurrentNamespace,
     DropDatabase {
         database: ObjectName,
         if_exists: bool,
@@ -1223,6 +1229,14 @@ pub struct TableColumnIdentity {
     pub start: Option<i64>,
     pub step: Option<i64>,
     pub allow_explicit_insert: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum AlterDatabaseOperation {
+    SetLocation { location: String },
+    SetProperties { properties: Vec<(String, String)> },
+    UnsetProperties { keys: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

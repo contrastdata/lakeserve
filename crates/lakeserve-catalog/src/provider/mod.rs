@@ -63,6 +63,18 @@ pub trait CatalogProvider: Send + Sync {
         prefix: Option<&Namespace>,
     ) -> CatalogResult<Vec<DatabaseStatus>>;
 
+    /// Changes the comment, the location or the properties of a database.
+    async fn alter_database(
+        &self,
+        _database: &Namespace,
+        _options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::NotSupported(format!(
+            "ALTER DATABASE for catalog {}",
+            self.get_name()
+        )))
+    }
+
     /// Drops a database in the catalog.
     async fn drop_database(
         &self,
