@@ -598,7 +598,8 @@ async fn post(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
+    // A server that refuses the request can answer, and close, before it has read the body.
+    let _ = stream.write_all(body).await;
     let mut response = Vec::new();
     let _ = stream.read_to_end(&mut response).await;
     let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
