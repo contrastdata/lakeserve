@@ -13,7 +13,11 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
-use half::f16;
+
+/// Java's `Math.signum`: a zero keeps its sign, and NaN is NaN.
+fn float_signum(value: f64) -> f64 {
+    if value == 0.0 { value } else { value.signum() }
+}
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkSignum {
@@ -133,22 +137,14 @@ impl ScalarUDFImpl for SparkSignum {
                     if x == 0_i64 { 0_f64 } else { x.signum() as f64 }
                 }))))
             }
-            ColumnarValue::Scalar(ScalarValue::Float16(val)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::Float64(val.map(|x| {
-                    if x == f16::ZERO {
-                        0_f64
-                    } else {
-                        f64::from(x.signum())
-                    }
-                }))))
-            }
-            ColumnarValue::Scalar(ScalarValue::Float32(val)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::Float64(val.map(|x| {
-                    if x == 0_f32 { 0_f64 } else { x.signum() as f64 }
-                }))))
-            }
+            ColumnarValue::Scalar(ScalarValue::Float16(val)) => Ok(ColumnarValue::Scalar(
+                ScalarValue::Float64(val.map(|x| float_signum(half::f16::to_f64(x)))),
+            )),
+            ColumnarValue::Scalar(ScalarValue::Float32(val)) => Ok(ColumnarValue::Scalar(
+                ScalarValue::Float64(val.map(|x| float_signum(f64::from(x)))),
+            )),
             ColumnarValue::Scalar(ScalarValue::Float64(val)) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Float64(val.map(|x| if x == 0_f64 { 0_f64 } else { x.signum() })),
+                ScalarValue::Float64(val.map(float_signum)),
             )),
             ColumnarValue::Scalar(ScalarValue::Decimal128(val, _precision, _scale)) => {
                 Ok(ColumnarValue::Scalar(ScalarValue::Float64(val.map(|x| {
@@ -274,25 +270,20 @@ impl ScalarUDFImpl for SparkSignum {
                         Ok(Arc::new(result) as ArrayRef)
                     }
                     DataType::Float16 => {
-                        let result: Float64Array = array.as_primitive::<Float16Type>().unary(|x| {
-                            if x == f16::ZERO {
-                                0_f64
-                            } else {
-                                f64::from(x.signum())
-                            }
-                        });
+                        let result: Float64Array = array
+                            .as_primitive::<Float16Type>()
+                            .unary(|x| float_signum(half::f16::to_f64(x)));
                         Ok(Arc::new(result) as ArrayRef)
                     }
                     DataType::Float32 => {
                         let result: Float64Array = array
                             .as_primitive::<Float32Type>()
-                            .unary(|x| if x == 0_f32 { 0_f64 } else { x.signum() as f64 });
+                            .unary(|x| float_signum(f64::from(x)));
                         Ok(Arc::new(result) as ArrayRef)
                     }
                     DataType::Float64 => {
-                        let result: Float64Array = array
-                            .as_primitive::<Float64Type>()
-                            .unary(|x| if x == 0_f64 { 0_f64 } else { x.signum() });
+                        let result: Float64Array =
+                            array.as_primitive::<Float64Type>().unary(float_signum);
                         Ok(Arc::new(result) as ArrayRef)
                     }
                     DataType::Decimal128(_p, _s) => {

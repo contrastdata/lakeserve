@@ -107,7 +107,7 @@ fn numbers<'a, T: ArrowPrimitiveType>(
 /// refuses some strings that Spark takes, and keeps the sign of a NaN, which does not count.
 fn floats<'a, T>(strings: impl ArrayAccessor<Item = &'a str>) -> Result<ArrayRef>
 where
-    T: ArrowPrimitiveType<Native: Float + FromStr>,
+    T: ArrowPrimitiveType<Native: BinaryFloat>,
 {
     let options = CastOptions {
         safe: true,
@@ -166,13 +166,93 @@ where
 }
 
 /// The number in `value`, also written with Java's suffix for a `double` or `float`, as in `4d`.
-fn parse_float<T: FromStr>(value: &str) -> Option<T> {
+fn parse_float<T: BinaryFloat>(value: &str) -> Option<T> {
     let value = spark_trim_all(value);
     let number = match value.as_bytes() {
         [.., b'0'..=b'9' | b'.', b'd' | b'D' | b'f' | b'F'] => &value[..value.len() - 1],
         _ => value,
     };
-    number.parse().ok()
+    number.parse().ok().or_else(|| parse_hexadecimal(number))
+}
+
+/// A floating-point type, as its format tells how to round a number to it.
+trait BinaryFloat: Float + FromStr {
+    /// The number of bits of a value, with the leading one that is not stored.
+    const PRECISION: i32;
+    /// The exponent of the least positive value.
+    const LEAST_EXPONENT: i32;
+}
+
+impl BinaryFloat for f32 {
+    const PRECISION: i32 = f32::MANTISSA_DIGITS as i32;
+    const LEAST_EXPONENT: i32 = f32::MIN_EXP - f32::MANTISSA_DIGITS as i32;
+}
+
+impl BinaryFloat for f64 {
+    const PRECISION: i32 = f64::MANTISSA_DIGITS as i32;
+    const LEAST_EXPONENT: i32 = f64::MIN_EXP - f64::MANTISSA_DIGITS as i32;
+}
+
+/// The number that `value` writes in hexadecimal digits and an exponent of two, as Java's
+/// `Double.parseDouble` reads it: `0x1.8p1` is 3. Of two values as near, the even one is taken.
+fn parse_hexadecimal<T: BinaryFloat>(value: &str) -> Option<T> {
+    let (negative, number) = match value.strip_prefix(['-', '+']) {
+        Some(number) => (value.starts_with('-'), number),
+        None => (false, value),
+    };
+    let number = number
+        .strip_prefix("0x")
+        .or_else(|| number.strip_prefix("0X"))?;
+    let (digits, exponent) = number.split_once(['p', 'P'])?;
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let unsigned = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+    if whole.len() + fraction.len() == 0
+        || unsigned.is_empty()
+        || !unsigned.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    // The number is `mantissa` times two to the power `exponent`. The lowest bit of a mantissa with
+    // more digits than fit tells whether one of the others is not zero.
+    const FAR: i64 = 1 << 40;
+    let far = if exponent.starts_with('-') { -FAR } else { FAR };
+    let mut exponent = exponent.parse().unwrap_or(far).clamp(-FAR, FAR);
+    exponent -= 4 * i64::try_from(fraction.len()).ok()?;
+    let mut mantissa = 0_u64;
+    for digit in whole.chars().chain(fraction.chars()) {
+        let digit = u64::from(digit.to_digit(16)?);
+        if mantissa >> 60 == 0 {
+            mantissa = (mantissa << 4) | digit;
+        } else {
+            mantissa |= u64::from(digit != 0);
+            exponent += 4;
+        }
+    }
+    let bits = i64::from(u64::BITS - mantissa.leading_zeros());
+    // The exponent of the last bit that the type keeps.
+    let last = (exponent + bits - i64::from(T::PRECISION)).max(i64::from(T::LEAST_EXPONENT));
+    let dropped = last - exponent;
+    let magnitude = if mantissa == 0 || dropped > 64 {
+        T::zero()
+    } else if last > i64::from(T::max_value().integer_decode().1) {
+        T::infinity()
+    } else {
+        let mantissa = if dropped <= 0 {
+            // It has fewer bits than the type keeps.
+            u128::from(mantissa) << -dropped
+        } else {
+            let mantissa = u128::from(mantissa);
+            let (kept, rest) = (mantissa >> dropped, mantissa & ((1 << dropped) - 1));
+            let half = 1 << (dropped - 1);
+            kept + u128::from(rest > half || rest == half && kept & 1 == 1)
+        };
+        // Both factors and the product are exact. Halves make a factor that would be too small.
+        let last = i32::try_from(last).ok()?;
+        let (first, second) = (last / 2, last - last / 2);
+        let two = T::one() + T::one();
+        T::from(mantissa)? * two.powi(first) * two.powi(second)
+    };
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 fn parse_boolean(value: &str) -> Option<bool> {
@@ -254,12 +334,43 @@ mod tests {
             ("1e400", Some(f64::INFINITY)),
             ("infd", None),
             ("d", None),
+            ("0x1.8p1", Some(3.0)),
+            ("-0X.8P-1", Some(-0.25)),
+            ("0x1p1d", Some(2.0)),
+            ("0x1.00000000000008p0", Some(1.0)),
+            ("0x1.00000000000018p0", Some(1.0000000000000004)),
+            ("0x1.000000000000080000000001p0", Some(1.0000000000000002)),
+            ("0x0.0000000000000000000000001p100", Some(1.0)),
+            ("0x1p-1074", Some(5e-324)),
+            ("0x1p-1075", Some(0.0)),
+            ("0x1.8p-1075", Some(5e-324)),
+            ("0x1.fffffffffffffp1023", Some(f64::MAX)),
+            ("0x1.fffffffffffff8p1023", Some(f64::INFINITY)),
+            ("-0x1p99999999999999999999", Some(f64::NEG_INFINITY)),
+            ("0x1p-99999999999999999999", Some(0.0)),
+            ("0x0p5", Some(0.0)),
+            ("0x10", None),
+            ("0xp1", None),
+            ("0x.p1", None),
+            ("0x1p", None),
+            ("0x1p+", None),
+            ("0x1p1.5", None),
+            ("0x-1p1", None),
             (".", None),
             ("1e", None),
             ("1_000", None),
             ("", None),
         ] {
             assert_eq!(parse_float::<f64>(value), expected, "{value:?}");
+        }
+        for (value, expected) in [
+            ("0x1.000001p0", 1.0),
+            ("0x1.0000010000000000001p0", 1.0000001),
+            ("0x1.fffffep127", f32::MAX),
+            ("0x1.ffffffp127", f32::INFINITY),
+            ("0x1p-149", 1e-45),
+        ] {
+            assert_eq!(parse_float::<f32>(value), Some(expected), "{value:?}");
         }
     }
 

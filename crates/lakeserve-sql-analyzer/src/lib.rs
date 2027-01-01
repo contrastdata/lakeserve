@@ -12,3 +12,8 @@ pub mod parser;
 pub mod query;
 pub mod statement;
 mod value;
+
+/// The keywords of the SQL dialect. None of them is reserved.
+pub fn keywords() -> &'static [&'static str] {
+    lakeserve_sql_parser::token::KEYWORDS
+}

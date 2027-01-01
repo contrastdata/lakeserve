@@ -26,7 +26,6 @@ use datafusion::functions::core::coalesce::CoalesceFunc;
 use datafusion::functions::core::greatest::GreatestFunc;
 use datafusion::functions::core::input_file_name::InputFileNameFunc;
 use datafusion::functions::core::least::LeastFunc;
-use datafusion::functions::core::overlay::OverlayFunc;
 use datafusion::functions::core::with_metadata::WithMetadataFunc;
 use datafusion::functions::string::repeat::RepeatFunc;
 use datafusion::functions_nested::extract::ArrayElement;
@@ -82,6 +81,7 @@ use datafusion_spark::function::json::json_tuple::JsonTuple;
 use datafusion_spark::function::map::map_from_arrays::MapFromArrays;
 use datafusion_spark::function::map::map_from_entries::MapFromEntries;
 use datafusion_spark::function::math::expm1::SparkExpm1;
+use datafusion_spark::function::math::factorial::SparkFactorial;
 use datafusion_spark::function::math::hex::SparkHex;
 use datafusion_spark::function::math::width_bucket::SparkWidthBucket;
 use datafusion_spark::function::string::elt::SparkElt;
@@ -257,6 +257,7 @@ use lakeserve_function::scalar::string::spark_encode_decode::{SparkDecode, Spark
 use lakeserve_function::scalar::string::spark_initcap::SparkInitcap;
 use lakeserve_function::scalar::string::spark_length::{SparkBitLength, SparkOctetLength};
 use lakeserve_function::scalar::string::spark_mask::SparkMask;
+use lakeserve_function::scalar::string::spark_overlay::SparkOverlay;
 use lakeserve_function::scalar::string::spark_quote::SparkQuote;
 use lakeserve_function::scalar::string::spark_regex::{SparkRegex, SparkRegexKind};
 use lakeserve_function::scalar::string::spark_regexp_extract_all::{

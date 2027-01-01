@@ -598,6 +598,7 @@ impl PlanFormatter for SparkPlanFormatter {
                 let arguments = arguments.join(", ");
                 Ok(format!("{}({arguments})", name.to_uppercase()))
             }
+            "log" if arguments.len() == 1 => Ok(format!("LOG(E(), {})", arguments[0])),
             "acos" | "acosh" | "asin" | "asinh" | "atan" | "atan2" | "atanh" | "cbrt" | "exp"
             | "log" | "log10" | "log1p" | "log2" | "regexp" | "regexp_like" | "rlike"
             | "signum" | "sqrt" | "cos" | "cosh" | "cot" | "degrees" | "power" | "radians"
