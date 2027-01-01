@@ -42,7 +42,14 @@ fn a_session_knows_the_tables_that_it_cached() -> Result<()> {
 
         tables.sql("CACHE TABLE t").await?;
         tables.sql("DROP TABLE t").await?;
-        tables.create("t", "a INT", "iceberg").await?;
+        // At another location, as the files of an external table stay.
+        let location = tables.dir.path().join("other");
+        tables
+            .sql(&format!(
+                "CREATE TABLE t (a INT) USING iceberg LOCATION '{}'",
+                location.display()
+            ))
+            .await?;
         assert!(!is_cached(&tables, "t").await?);
         Ok(())
     })
