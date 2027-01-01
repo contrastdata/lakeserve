@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::SessionContext;
@@ -13,13 +13,15 @@ use datafusion_expr::{
     WindowFunctionDefinition, WindowUDF, cast, expr, lit,
 };
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::variant::spark_cast_to_variant::SparkCastToVariant;
 use lakeserve_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
+use lakeserve_logical_optimizer::type_coercion::cast_by_position;
 
 use crate::config::PlanConfig;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
-use crate::resolver::{Unified, Widening, unify};
+use crate::resolver::{Unified, Widening, cast_implicitly, common_type, unify};
 
 #[derive(Clone, Copy)]
 pub struct FunctionContextInput<'a> {
@@ -76,6 +78,40 @@ impl FunctionContextInput<'_> {
             self.schema,
             self.plan_config,
         )
+    }
+
+    /// Casts `default`, which `function` returns where it has no value, to the type of its values.
+    /// A constant stays one.
+    pub(crate) fn cast_default(
+        &self,
+        function: &str,
+        default: expr::Expr,
+        from: &Field,
+        to: &Field,
+    ) -> PlanResult<expr::Expr> {
+        let (data_type, wanted) = (from.data_type(), to.data_type());
+        if data_type == wanted || data_type.is_null() {
+            return Ok(default);
+        }
+        if wanted.is_nested() {
+            return Ok(cast_by_position(default, wanted, self.schema)?);
+        }
+        let timezone = self.plan_config.session_timezone_label();
+        common_type(Widening::WithStrings, &timezone, self.plan_config)
+            .of([from, to])
+            .ok_or_else(|| {
+                PlanError::analysis(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{function}\" due to data type mismatch: The default requires the \"{}\" type, but it has the type \"{}\".",
+                    spark_sql_type(to),
+                    spark_sql_type(from)
+                ))
+            })?;
+        let is_constant = matches!(default, expr::Expr::Literal(..));
+        let default = cast_implicitly(default, from, to, self.schema, self.plan_config)?;
+        if is_constant {
+            return Ok(lit(evaluate_constant(default, self.schema)?));
+        }
+        Ok(default)
     }
 }
 
@@ -551,30 +587,4 @@ pub(crate) fn evaluate_constant(
         .build();
     let expression = ExprSimplifier::new(context).coerce(expression, schema)?;
     Ok(LiteralEvaluator::new().evaluate(&expression)?)
-}
-
-/// Returns `left` with each nested field nullable where it is nullable in `left` or `right`.
-pub(crate) fn merge_nullability(left: &DataType, right: &DataType) -> DataType {
-    let field = |left: &FieldRef, right: &FieldRef| {
-        Arc::new(
-            left.as_ref()
-                .clone()
-                .with_nullable(left.is_nullable() || right.is_nullable())
-                .with_data_type(merge_nullability(left.data_type(), right.data_type())),
-        )
-    };
-    match (left, right) {
-        (DataType::Null, _) => right.clone(),
-        (_, DataType::Null) => left.clone(),
-        (DataType::List(l), DataType::List(r)) => DataType::List(field(l, r)),
-        (DataType::LargeList(l), DataType::LargeList(r)) => DataType::LargeList(field(l, r)),
-        (DataType::FixedSizeList(l, size), DataType::FixedSizeList(r, other)) if size == other => {
-            DataType::FixedSizeList(field(l, r), *size)
-        }
-        (DataType::Map(l, sorted), DataType::Map(r, _)) => DataType::Map(field(l, r), *sorted),
-        (DataType::Struct(l), DataType::Struct(r)) if l.len() == r.len() => {
-            DataType::Struct(l.iter().zip(r.iter()).map(|(l, r)| field(l, r)).collect())
-        }
-        _ => left.clone(),
-    }
 }

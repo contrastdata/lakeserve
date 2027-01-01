@@ -102,6 +102,7 @@ impl<'a> Comparison<'a> {
             .iter()
             .map(|value| value.deciding_type(among_floats))
             .collect::<Vec<_>>();
+        self.check_dates(values)?;
         let Some(targets) = self.common_types(&types.iter().collect::<Vec<_>>()) else {
             return Ok(false);
         };
@@ -116,6 +117,24 @@ impl<'a> Comparison<'a> {
             }
         }
         Ok(true)
+    }
+
+    /// Refuses to compare a date with a number, which native coercion takes for one of days.
+    fn check_dates(&self, values: &[Compared]) -> PlanResult<()> {
+        let find = |is: fn(&DataType) -> bool| {
+            let value = values.iter().find(|value| is(&value.data_type))?;
+            Some(Field::new("value", value.data_type.clone(), true))
+        };
+        let is_date = |t: &DataType| matches!(t, DataType::Date32 | DataType::Date64);
+        match (find(is_date), find(DataType::is_numeric)) {
+            (Some(date), Some(number)) => Err(PlanError::analysis(format!(
+                "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: the values that it compares have incompatible types (\"{}\" and \"{}\").",
+                self.name(),
+                spark_sql_type(&date),
+                spark_sql_type(&number)
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// The type for each of `types` in which Spark compares values of these types. A nested type
@@ -208,6 +227,13 @@ impl<'a> Comparison<'a> {
         let any = |is: fn(&DataType) -> bool| others.iter().any(|t| is(t));
         let is_float = |t: &DataType| matches!(t, DataType::Float32 | DataType::Float64);
         if !types.iter().any(|t| t.is_string()) {
+            // Without ANSI mode, `true` equals 1.
+            if !self.config.ansi_mode
+                && matches!(self.by, ComparedBy::Operator(operator) if !is_ordering(operator))
+                && any(|t| t == &DataType::Boolean)
+            {
+                return (others.iter().copied().find(|t| t.is_numeric())).cloned();
+            }
             // FLOAT holds neither every integer nor every DECIMAL.
             let widens = any(DataType::is_decimal) && any(is_float)
                 || self.config.ansi_mode

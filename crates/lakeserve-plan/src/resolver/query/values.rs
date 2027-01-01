@@ -1,19 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{DFSchema, DFSchemaRef};
-use datafusion_expr::expr::FieldMetadata;
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
+use datafusion::arrow::datatypes::Field;
+use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection};
 use lakeserve_common::spec;
-use lakeserve_function::scalar::spark_cast::cast_input;
-use lakeserve_logical_optimizer::type_coercion::cast_by_name;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::merge_nullability;
 use crate::function::datetime_utils::interval_units;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::coercion::{Widening, cast_implicitly, common_type};
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -22,34 +20,18 @@ impl PlanResolver<'_> {
         values: Vec<Vec<spec::Expr>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let schema = Arc::new(DFSchema::empty());
-        let values: Vec<Vec<Expr>> = async {
-            let mut results: Vec<Vec<NamedExpr>> = Vec::with_capacity(values.len());
-            for value in values {
-                let value = self
-                    .resolve_named_expressions(value, &schema, state)
-                    .await?;
-                results.push(value);
-            }
-            Self::resolve_values_interval_metadata(&mut results, &schema)?;
-            let mut results = results
-                .into_iter()
-                .map(|row| row.into_iter().map(|value| value.expr).collect())
-                .collect::<Vec<Vec<Expr>>>();
-            let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
-            let _map_column_indices = Self::resolve_values_map_types(&mut results, &schema)?;
-            Self::resolve_values_struct_names(&mut results, &schema)?;
-            Ok::<_, PlanError>(results)
+        let empty = Arc::new(DFSchema::empty());
+        let mut rows = Vec::with_capacity(values.len());
+        for row in values {
+            rows.push(self.resolve_named_expressions(row, &empty, state).await?);
         }
-        .await?;
-        let plan = LogicalPlanBuilder::values(values)?.build()?;
-        let expr = plan
-            .schema()
-            .columns()
-            .into_iter()
-            .enumerate()
-            .map(|(i, col)| {
-                Expr::Column(col).alias(state.register_field_name(format!("col{}", i + 1)))
+        let (rows, columns) = self.unify_columns(rows, &empty)?;
+        let schema = DFSchema::from_unqualified_fields(columns.into(), HashMap::new())?;
+        let plan = LogicalPlanBuilder::values_with_schema(rows, &Arc::new(schema))?.build()?;
+        let expr = (plan.schema().columns().into_iter().enumerate())
+            .map(|(index, column)| {
+                let name = state.register_field_name(format!("col{}", index + 1));
+                Expr::Column(column).alias(name)
             })
             .collect::<Vec<_>>();
         Ok(LogicalPlan::Projection(Projection::try_new(
@@ -58,219 +40,76 @@ impl PlanResolver<'_> {
         )?))
     }
 
-    fn resolve_values_interval_metadata(
-        values: &mut [Vec<NamedExpr>],
+    /// Casts the values of each column of an inline table to their common type, and returns the
+    /// columns. Unlike Spark, a string has a type in common with other values, as in `UNION`.
+    fn unify_columns(
+        &self,
+        rows: Vec<Vec<NamedExpr>>,
         schema: &DFSchemaRef,
-    ) -> PlanResult<()> {
-        let Some(column_count) = values.first().map(Vec::len) else {
-            return Ok(());
-        };
-        if values.iter().any(|row| row.len() != column_count) {
-            return Ok(());
+    ) -> PlanResult<(Vec<Vec<Expr>>, Vec<Field>)> {
+        let count = rows.first().map_or(0, Vec::len);
+        if let Some((index, row)) = (rows.iter().enumerate()).find(|(_, row)| row.len() != count) {
+            return Err(PlanError::analysis(format!(
+                "[INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH] Invalid inline table. Inline table expected {count} columns but found {} columns in row {index}.",
+                row.len()
+            )));
         }
-
-        for column_index in 0..column_count {
-            let mut common_interval = None::<spec::SparkIntervalMetadata>;
-            for row in values.iter() {
-                let value = &row[column_index];
-                let metadata = value
-                    .metadata
-                    .iter()
-                    .find(|(key, _)| key == spec::SPARK_INTERVAL_METADATA_KEY)
-                    .map(|(_, value)| spec::SparkIntervalMetadata::from_json(value))
-                    .transpose()?
-                    .or(interval_units(&value.expr, schema.as_ref())?);
-                let Some(metadata) = metadata else {
-                    continue;
-                };
-                common_interval = Some(match common_interval {
-                    None => metadata,
-                    Some(current) => current.wider(metadata).ok_or_else(|| {
-                        PlanError::invalid("incompatible interval types in VALUES column")
-                    })?,
-                });
-            }
-
-            let Some(common_interval) = common_interval else {
-                continue;
-            };
-            let serialized = common_interval.to_json()?;
-            for row in values.iter_mut() {
-                let value = &mut row[column_index];
-                let mut metadata: HashMap<String, String> =
-                    value.expr.metadata(schema)?.to_hashmap();
-                metadata.extend(value.metadata.iter().cloned());
-                metadata.insert(
-                    spec::SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    serialized.clone(),
-                );
-                let metadata = Some(FieldMetadata::from(metadata));
-                let expression = std::mem::take(&mut value.expr);
-                value.expr = match expression {
-                    Expr::Literal(value, _) => Expr::Literal(value, metadata),
-                    expression => expression.alias_with_metadata(
-                        format!("__lakeserve_values_interval_{column_index}"),
-                        metadata,
-                    ),
-                };
-            }
-        }
-        Ok(())
-    }
-
-    fn resolve_values_nan_types(
-        values: &mut Vec<Vec<Expr>>,
-        schema: &DFSchemaRef,
-    ) -> PlanResult<HashSet<usize>> {
-        let mut nan_positions = HashSet::new();
-        for value in values.iter() {
-            value.iter().enumerate().for_each(|(idx, expr)| {
-                let input = cast_input(expr);
-                if let Some(Expr::Literal(sv, _)) = input
-                    && let Some(true) = sv.try_as_str().flatten().map(|s| s.to_uppercase() == "NAN")
-                    && expr.get_type(schema).is_ok_and(|to| to.is_numeric())
-                {
-                    nan_positions.insert(idx);
+        let fields = (rows.iter())
+            .map(|row| row.iter().map(|value| value_field(value, schema)).collect())
+            .collect::<PlanResult<Vec<Vec<Field>>>>()?;
+        let timezone = self.config.session_timezone_label();
+        let widening = common_type(Widening::WithStrings, &timezone, &self.config);
+        let columns = (0..count)
+            .map(|column| {
+                // Most values of a column have the same type.
+                let mut types = Vec::<&Field>::new();
+                for field in fields.iter().map(|row| &row[column]) {
+                    if !types.contains(&field) {
+                        types.push(field);
+                    }
                 }
-            });
-        }
-
-        for idx in nan_positions.clone() {
-            let override_types = values
-                .iter()
-                .map(|result| {
-                    Ok(match result[idx].get_type(&schema)? {
-                        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8,
-                        DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => {
-                            DataType::Float64
-                        }
-                        _ => DataType::Float32,
-                    })
-                })
-                .collect::<Result<Vec<_>, PlanError>>()?;
-
-            let target_type = override_types
-                .iter()
-                .try_fold(false, |has_float64, t| match t {
-                    DataType::Utf8 | DataType::LargeUtf8 => Err(PlanError::invalid(format!(
-                        "Found incompatible types in column number {idx:?}"
-                    ))),
-                    DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => {
-                        Ok(true)
-                    }
-                    _ => Ok(has_float64),
-                })
-                .map(|has_float64| {
-                    if has_float64 {
-                        DataType::Float64
-                    } else {
-                        DataType::Float32
-                    }
+                let name = format!("column{}", column + 1);
+                let common = widening.of(types.iter().copied()).ok_or_else(|| {
+                    let types = types.iter().map(|field| spark_sql_type(field));
+                    PlanError::analysis(format!(
+                        "[INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE] Invalid inline table. Found incompatible types in the column `col{}` for inline table: {}.",
+                        column + 1,
+                        types.collect::<Vec<_>>().join(", ")
+                    ))
                 })?;
-
-            for value in &mut *values {
-                value[idx] = cast(value[idx].clone(), target_type.clone());
+                Ok(common.with_name(name))
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        let cast = |(value, (from, to)): (NamedExpr, (Field, &Field))| match value.expr {
+            Expr::Literal(value, _) if value.is_null() => {
+                Ok(Expr::Literal(ScalarValue::try_from(to.data_type())?, None))
             }
-        }
-
-        Ok(nan_positions)
-    }
-
-    fn resolve_values_map_types(
-        values: &mut Vec<Vec<Expr>>,
-        schema: &DFSchemaRef,
-    ) -> PlanResult<HashSet<usize>> {
-        let mut map_positions = HashSet::new();
-        for value in values.iter() {
-            value.iter().enumerate().for_each(|(idx, expr)| {
-                if matches!(expr.get_type(schema), Ok(DataType::Map(..))) {
-                    map_positions.insert(idx);
-                }
-            });
-        }
-
-        for idx in map_positions.clone() {
-            let override_types = values
-                .iter()
-                .map(|result| {
-                    let cur_map_type = result[idx].get_type(&schema)?;
-                    Ok(
-                        if matches!(cur_map_type.clone(), DataType::Map(inner_type, _)
-                        if matches!(inner_type.data_type(), DataType::Struct(fields)
-                            if matches!(fields.first().map(|f| f.data_type()), Some(DataType::Null))
-                        )) {
-                            None
-                        } else {
-                            Some(cur_map_type)
-                        },
-                    )
-                })
-                .collect::<Result<Vec<_>, PlanError>>()?;
-
-            if let Some(target_type) = override_types
-                .into_iter()
-                .flatten()
-                .reduce(|left, right| merge_nullability(&left, &right))
-            {
-                for value in &mut *values {
-                    value[idx] = cast(value[idx].clone(), target_type.clone());
-                }
-            }
-        }
-
-        Ok(map_positions)
-    }
-
-    /// Gives the structs of each column the names of the first, which Spark lets differ in case.
-    fn resolve_values_struct_names(
-        values: &mut [Vec<Expr>],
-        schema: &DFSchemaRef,
-    ) -> PlanResult<()> {
-        for idx in 0..values.first().map_or(0, Vec::len) {
-            let mut first = None;
-            for value in values.iter_mut().filter_map(|row| row.get_mut(idx)) {
-                let data_type = value.get_type(schema)?;
-                match &first {
-                    None if data_type.is_null() => {}
-                    None if data_type.is_nested() => first = Some(data_type),
-                    None => break,
-                    Some(first) if data_type != *first => {
-                        *value = cast_by_name(std::mem::take(value), first, schema)?;
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-        Ok(())
+            value => cast_implicitly(value, &from, to, schema, &self.config),
+        };
+        let rows = (rows.into_iter().zip(fields))
+            .map(|(row, fields)| {
+                let values = row.into_iter().zip(fields.into_iter().zip(&columns));
+                Ok(values.map(cast).collect::<datafusion_common::Result<_>>()?)
+            })
+            .collect::<PlanResult<_>>()?;
+        Ok((rows, columns))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use datafusion::arrow::datatypes::Field;
-
-    use super::*;
-
-    #[test]
-    fn merged_map_types_take_nested_nullability() {
-        let map = |item_nullable| {
-            let value = DataType::new_list(DataType::Utf8, item_nullable);
-            DataType::Map(
-                Arc::new(Field::new(
-                    "entries",
-                    DataType::Struct(
-                        vec![
-                            Field::new("key", DataType::Int32, false),
-                            Field::new("value", value, false),
-                        ]
-                        .into(),
-                    ),
-                    false,
-                )),
-                false,
-            )
-        };
-        assert_eq!(merge_nullability(&map(false), &map(true)), map(true));
-        assert_eq!(merge_nullability(&map(true), &map(false)), map(true));
+/// The type of a value, with the units of an interval. All values have the same name, so that
+/// those of one type are the same field.
+fn value_field(value: &NamedExpr, schema: &DFSchemaRef) -> PlanResult<Field> {
+    let (_, field) = value.expr.to_field(schema.as_ref())?;
+    let mut metadata = field.metadata().clone();
+    metadata.extend(value.metadata.iter().cloned());
+    if !metadata.contains_key(spec::SPARK_INTERVAL_METADATA_KEY)
+        && let Some(units) = interval_units(&value.expr, schema.as_ref())?
+    {
+        metadata.insert(
+            spec::SPARK_INTERVAL_METADATA_KEY.to_string(),
+            units.to_json()?,
+        );
     }
+    let field = Field::new("value", field.data_type().clone(), field.is_nullable());
+    Ok(field.with_metadata(metadata))
 }

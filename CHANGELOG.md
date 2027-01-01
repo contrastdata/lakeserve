@@ -321,6 +321,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A column of `VALUES` has the type that its values have in common in Spark, as the results of `UNION`
+  and `coalesce` have: DOUBLE for DOUBLE and DECIMAL values, where it was a DECIMAL that could overflow.
+  `map('a', 1)` and `map('b', 2L)` make a map of BIGINT and not of INT.
+- A DATE is not compared with a number: `d > 20240101` compared it with the day 20240101 after 1970, and
+  was always false. Spark refuses it. Without ANSI mode, `true = 1` works.
+- The default of `lag` and `lead` is cast to the type of the values as `CAST` does, and a DATE for
+  numbers is refused, where its days since 1970 were returned.
+
 - A temporary view shows what its tables have now, as in Spark. A view of an Iceberg table, or of its
   metadata such as `t.snapshots`, kept showing the snapshot of when the view was created, and a view
   of any dropped table could still be read. A view keeps its columns when a table gets more; if one

@@ -46,7 +46,6 @@ use lakeserve_function::aggregate::try_avg::TryAvgFunction;
 use lakeserve_function::aggregate::vector::avg::VectorAvg;
 use lakeserve_function::aggregate::vector_sum::VectorSum;
 use lakeserve_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
-use lakeserve_logical_optimizer::type_coercion::cast_by_position;
 use lazy_static::lazy_static;
 
 use crate::error::{PlanError, PlanResult};
@@ -494,19 +493,25 @@ fn count(input: WinFunctionInput) -> PlanResult<expr::Expr> {
 
 /// `lag` or `lead`. DataFusion takes only a literal as the default, where Spark evaluates any
 /// expression for the row that has no other row at the offset.
-fn lag_or_lead(function: fn() -> Arc<WindowUDF>) -> WinFunction {
+fn lag_or_lead(name: &'static str, function: fn() -> Arc<WindowUDF>) -> WinFunction {
     let shift = WinFunctionBuilder::window(function);
     WinFunctionBuilder::custom(move |mut input| {
-        let default = match input.arguments.as_slice() {
-            [_, _, expr::Expr::Literal(value, _)] if !value.data_type().is_nested() => None,
-            [_, _, _] => input.arguments.pop(),
-            _ => None,
-        };
-        let Some(default) = default else {
+        let schema = input.function_context.schema;
+        let [value, _, default] = input.arguments.as_slice() else {
             return shift(input);
         };
-        let data_type = input.arguments[0].get_type(input.function_context.schema)?;
-        let default = cast_by_position(default, &data_type, input.function_context.schema)?;
+        let (value, from) = (value.to_field(schema)?.1, default.to_field(schema)?.1);
+        let data_type = value.data_type().clone();
+        let default = input.arguments.pop().unwrap_or_default();
+        let default = input
+            .function_context
+            .cast_default(name, default, &from, &value)?;
+        if let expr::Expr::Literal(constant, _) = &default
+            && !constant.data_type().is_nested()
+        {
+            input.arguments.push(default);
+            return shift(input);
+        }
         let shifted = shift(input.clone())?;
         // The value at the offset can be NULL too, unless NULLs are ignored.
         let found = if input.ignore_nulls == Some(true) {
@@ -751,8 +756,8 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         // Window
         ("cume_dist", F::ranking(cume_dist_udwf)),
         ("dense_rank", F::ranking(dense_rank_udwf)),
-        ("lag", lag_or_lead(lag_udwf)),
-        ("lead", lag_or_lead(lead_udwf)),
+        ("lag", lag_or_lead("lag", lag_udwf)),
+        ("lead", lag_or_lead("lead", lead_udwf)),
         ("nth_value", F::custom(nth_value)),
         ("ntile", F::window(spark_ntile_udwf)),
         ("rank", F::ranking(rank_udwf)),

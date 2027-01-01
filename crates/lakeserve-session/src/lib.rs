@@ -87,6 +87,7 @@ mod tests {
 
     mod guarded_conditions;
     mod having_conditions;
+    mod inline_tables;
     mod insert;
     mod insert_into_several_tables;
     mod insert_partition;
