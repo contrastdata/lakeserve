@@ -751,6 +751,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
 
+- The timestamps in the JSON and the text of a VARIANT are in the time zone of the session, or that
+  of the `timeZone` option, and written as `2024-01-01 00:00:00-05:00`. They were in UTC.
+
 - Functions of strings take `BINARY` columns of tables: `regexp_extract`, `instr`, `replace`, `split`,
   `url_encode` and others. Sketch and bitmap aggregates of such columns can be merged and estimated.
 
