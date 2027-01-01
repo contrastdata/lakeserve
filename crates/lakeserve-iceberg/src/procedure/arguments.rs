@@ -18,6 +18,28 @@ pub(super) fn optional_i64(
     }
 }
 
+pub(super) fn optional_bool(
+    invocation: &LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<bool>> {
+    match invocation.argument(name) {
+        Some(LakeProcedureValue::Boolean(value)) => Ok(Some(*value)),
+        Some(LakeProcedureValue::Null) | None => Ok(None),
+        value => plan_err!("Procedure argument '{name}' is not a boolean: {value:?}"),
+    }
+}
+
+pub(super) fn optional_i32(
+    invocation: &LakeProcedureInvocation,
+    name: &str,
+) -> Result<Option<i32>> {
+    match invocation.argument(name) {
+        Some(LakeProcedureValue::Int32(value)) => Ok(Some(*value)),
+        Some(LakeProcedureValue::Null) | None => Ok(None),
+        value => plan_err!("Procedure argument '{name}' is not an int: {value:?}"),
+    }
+}
+
 pub(super) fn optional_string_list(
     invocation: &LakeProcedureInvocation,
     name: &str,

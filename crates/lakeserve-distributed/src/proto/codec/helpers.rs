@@ -283,6 +283,9 @@ impl RemoteExecutionCodec {
             r#gen::IcebergSnapshotUpdateKind::RewriteDataFiles => {
                 Ok(SnapshotUpdateKind::RewriteDataFiles)
             }
+            r#gen::IcebergSnapshotUpdateKind::RewriteManifests => {
+                Ok(SnapshotUpdateKind::RewriteManifests)
+            }
             r#gen::IcebergSnapshotUpdateKind::Unspecified => {
                 plan_err!("Iceberg snapshot update kind is unspecified")
             }
@@ -294,6 +297,9 @@ impl RemoteExecutionCodec {
             SnapshotUpdateKind::Truncate => r#gen::IcebergSnapshotUpdateKind::Truncate,
             SnapshotUpdateKind::RewriteDataFiles => {
                 r#gen::IcebergSnapshotUpdateKind::RewriteDataFiles
+            }
+            SnapshotUpdateKind::RewriteManifests => {
+                r#gen::IcebergSnapshotUpdateKind::RewriteManifests
             }
             SnapshotUpdateKind::FastAppend => r#gen::IcebergSnapshotUpdateKind::FastAppend,
             SnapshotUpdateKind::FullOverwrite => r#gen::IcebergSnapshotUpdateKind::FullOverwrite,

@@ -16,11 +16,11 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use url::Url;
 
-use super::arguments::{optional_string, optional_string_map};
+use super::arguments::{optional_bool, optional_string, optional_string_map};
 use super::expire_snapshots::statistics_files;
 use super::reachable::{
     DEFAULT_DELETE_CONCURRENCY, Missing, TableFiles, check_unencrypted, delete_objects, gc_enabled,
-    optional_bool, optional_timestamp_ms,
+    optional_timestamp_ms,
 };
 use super::table::{ProcedureTable, load_current_metadata_file};
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;

@@ -283,7 +283,7 @@ pub(super) fn main_snapshot_id(metadata: &TableMetadata) -> Option<i64> {
         .filter(|snapshot_id| *snapshot_id >= 0)
 }
 
-fn snapshot(metadata: &TableMetadata, snapshot_id: i64) -> Result<&Snapshot> {
+pub(super) fn snapshot(metadata: &TableMetadata, snapshot_id: i64) -> Result<&Snapshot> {
     metadata
         .snapshots
         .iter()

@@ -238,6 +238,19 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RewriteManifests => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("use_caching", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional("spec_id", int),
+                    LakeProcedureParameter::optional("sort_by", LakeProcedureDataType::Utf8List),
+                ],
+                ["rewritten_manifests_count", "added_manifests_count"]
+                    .into_iter()
+                    .map(|name| LakeProcedureField::new(name, int, false))
+                    .collect(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::RemoveOrphanFiles => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -310,10 +323,7 @@ impl IcebergProcedureType {
     /// Whether the procedure is table maintenance that Lakeserve leaves to Spark or the catalog's
     /// table optimizers.
     const fn maintains_tables(self) -> bool {
-        matches!(
-            self,
-            Self::RewriteManifests | Self::RewritePositionDeleteFiles
-        )
+        matches!(self, Self::RewritePositionDeleteFiles)
     }
 
     pub(super) fn unsupported_reason(self) -> String {

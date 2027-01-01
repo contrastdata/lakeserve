@@ -19,7 +19,7 @@ use crate::spec::{DataContentType, DataFile, ManifestContentType, ManifestFile, 
 use crate::utils::join_table_uri;
 
 /// How many manifests are read or merged at once.
-const MANIFEST_CONCURRENCY: usize = 16;
+pub(super) const MANIFEST_CONCURRENCY: usize = 16;
 
 /// What a snapshot removes from its parent's manifests.
 pub(crate) struct Removal<'r> {
@@ -306,9 +306,29 @@ impl SnapshotProducer<'_> {
         Ok(filtered)
     }
 
+    /// The live entries of a committed manifest, which `file` lists, with all that they inherit.
+    pub(super) fn live_entries(
+        manifest: &crate::spec::manifest::Manifest,
+        file: &ManifestFile,
+    ) -> Result<Vec<ManifestEntry>, String> {
+        let mut next_row_id = file.first_row_id;
+        (manifest.entries().iter())
+            .filter(|entry| entry.status != ManifestStatus::Deleted)
+            .map(|entry| {
+                let mut entry = Self::materialize_inherited_entry(
+                    entry.as_ref().clone(),
+                    file,
+                    &mut next_row_id,
+                )?;
+                entry.data_file.partition_spec_id = file.partition_spec_id;
+                Ok(entry)
+            })
+            .collect()
+    }
+
     /// The metadata of a merged manifest of `spec_id`, if the current schema has the spec's
     /// source columns.
-    fn merge_metadata(&self, spec_id: i32) -> Option<ManifestMetadata> {
+    pub(super) fn merge_metadata(&self, spec_id: i32) -> Option<ManifestMetadata> {
         let current = self.manifest_metadata.as_ref()?;
         let spec = self
             .partition_specs
@@ -429,26 +449,12 @@ impl SnapshotProducer<'_> {
             let entries = match statement.pending(&input.manifest_path) {
                 // Uncommitted manifests are read without inheritance.
                 Some(pending) => pending.entries.as_ref().clone(),
+                // Earlier snapshots' deletions are dropped from merged manifests.
                 None => {
                     let manifest = committed
                         .next()
                         .ok_or_else(|| "a merged Iceberg manifest was not loaded".to_string())?;
-                    let mut next_row_id = input.first_row_id;
-                    // Earlier snapshots' deletions are dropped from merged manifests.
-                    manifest
-                        .entries()
-                        .iter()
-                        .filter(|entry| entry.status != ManifestStatus::Deleted)
-                        .map(|entry| {
-                            let mut entry = Self::materialize_inherited_entry(
-                                entry.as_ref().clone(),
-                                input,
-                                &mut next_row_id,
-                            )?;
-                            entry.data_file.partition_spec_id = input.partition_spec_id;
-                            Ok(entry)
-                        })
-                        .collect::<Result<Vec<_>, String>>()?
+                    Self::live_entries(&manifest, input)?
                 }
             };
             for entry in entries {

@@ -35,6 +35,7 @@ pub use remove_orphan_files::{OrphanSweepStats, process_orphan_sweep_stats};
 pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
 use snapshot::{
     CherryPick, SnapshotOperation, ancestors_output, cherry_pick, commit_snapshot_operation,
+    rewrite_manifests,
 };
 use table::{ProcedureTable, load_current_metadata};
 
@@ -239,6 +240,16 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::RewriteManifests => {
+            rewrite_manifests(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                &invocation,
+            )
+            .await
+        }
         IcebergProcedureType::ExpireSnapshots => {
             expire_snapshots::expire_snapshots(
                 ctx,
@@ -273,6 +284,7 @@ mod tests {
         ));
         for supported in [
             "rewrite_data_files",
+            "rewrite_manifests",
             "materialize_index",
             "expire_snapshots",
             "remove_orphan_files",
@@ -282,17 +294,15 @@ mod tests {
                 LakeProcedureResolution::Supported(_)
             ));
         }
-        for maintenance in ["rewrite_manifests", "rewrite_position_delete_files"] {
-            let resolution = source.resolve_procedure(&namespace, maintenance);
-            assert!(
-                matches!(
-                    &resolution,
-                    LakeProcedureResolution::Unsupported { reason }
-                        if reason.contains("table maintenance")
-                ),
-                "{maintenance}: {resolution:?}"
-            );
-        }
+        let resolution = source.resolve_procedure(&namespace, "rewrite_position_delete_files");
+        assert!(
+            matches!(
+                &resolution,
+                LakeProcedureResolution::Unsupported { reason }
+                    if reason.contains("table maintenance")
+            ),
+            "{resolution:?}"
+        );
         assert_eq!(
             source.resolve_procedure(&namespace, "not_an_iceberg_procedure"),
             LakeProcedureResolution::Unrecognized
@@ -363,6 +373,7 @@ mod tests {
                 "cherrypick_snapshot",
                 "rewrite_data_files",
                 "materialize_index",
+                "rewrite_manifests",
                 "remove_orphan_files",
                 "expire_snapshots",
                 "ancestors_of",

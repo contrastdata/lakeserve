@@ -29,9 +29,10 @@ use lakeserve_source::lakeprocedure::{LakeProcedureInvocation, LakeProcedureValu
 use object_store::path::Path;
 use url::Url;
 
+use super::arguments::{optional_bool, optional_i32};
 use super::reachable::{
     FileKind, Missing, TableFiles, check_unencrypted, delete_concurrency, delete_objects,
-    gc_enabled, optional_bool, optional_i32, optional_timestamp_ms,
+    gc_enabled, optional_timestamp_ms,
 };
 use super::snapshot::{PreparedSnapshotOperation, commit_prepared_operation};
 use super::table::{load_current_metadata, load_current_metadata_file};

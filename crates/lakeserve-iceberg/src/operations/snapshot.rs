@@ -187,6 +187,8 @@ pub enum SnapshotUpdateKind {
     /// `rewrite_data_files`: replaces data files with files of the same rows, which keep the
     /// data sequence number of the snapshot the rewrite read.
     RewriteDataFiles,
+    /// `rewrite_manifests`: the same files, listed in other manifests.
+    RewriteManifests,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +231,7 @@ impl SnapshotUpdateKind {
     ) -> Operation {
         match self {
             Self::Truncate => Operation::Delete,
-            Self::RewriteDataFiles => Operation::Replace,
+            Self::RewriteDataFiles | Self::RewriteManifests => Operation::Replace,
             Self::FastAppend => Operation::Append,
             Self::FullOverwrite => Operation::Overwrite,
             Self::RowDelta if changes.adds_data_files() && !changes.adds_delete_files() => {
@@ -292,6 +294,8 @@ pub struct SnapshotProducer<'a> {
     /// the snapshot a rewrite read, so that deletes committed since still apply to its rows.
     added_data_sequence_number: Option<i64>,
     manifest_merge: super::manifest_merge::ManifestMergeConfig,
+    /// The manifests to rewrite, rather than to merge.
+    manifest_rewrite: Option<super::manifest_rewrite::ManifestRewrite>,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
     /// The sketches of the snapshot's columns, for its statistics file.
     statistics: Option<super::statistics_file::SnapshotSketches>,
@@ -307,6 +311,8 @@ pub(crate) struct PreparedSnapshotCommit {
     manifests: HashSet<String>,
     /// The snapshot's statistics file, if it has one.
     statistics_file: Option<String>,
+    /// How many manifests were rewritten, if that is what the commit does.
+    rewritten: Option<super::manifest_rewrite::RewrittenManifests>,
     /// What a scan of the snapshot reads its files with.
     table_uri: String,
     store_ctx: StoreContext,
@@ -316,6 +322,12 @@ pub(crate) struct PreparedSnapshotCommit {
 impl PreparedSnapshotCommit {
     pub(crate) fn action_commit(&self) -> &ActionCommit {
         &self.action_commit
+    }
+
+    pub(crate) fn rewritten_manifests(
+        &self,
+    ) -> Option<super::manifest_rewrite::RewrittenManifests> {
+        self.rewritten
     }
 
     #[cfg(test)]
@@ -431,6 +443,7 @@ impl<'a> SnapshotProducer<'a> {
             dynamic_partition_overwrite: false,
             added_data_sequence_number: None,
             manifest_merge: Default::default(),
+            manifest_rewrite: None,
             action_summary_properties: Default::default(),
             statistics: None,
             branch: CommitBranch::default(),
@@ -459,6 +472,15 @@ impl<'a> SnapshotProducer<'a> {
         self.manifest_merge =
             super::manifest_merge::ManifestMergeConfig::from_properties(properties)?;
         Ok(self)
+    }
+
+    /// Rewrites manifests of the parent, whose files the snapshot then lists in others.
+    pub(crate) fn with_manifest_rewrite(
+        mut self,
+        rewrite: super::manifest_rewrite::ManifestRewrite,
+    ) -> Self {
+        self.manifest_rewrite = Some(rewrite);
+        self
     }
 
     /// Writes a statistics file of the snapshot's columns with the snapshot.
@@ -773,27 +795,50 @@ impl<'a> SnapshotProducer<'a> {
         }
 
         let merge_config = self.manifest_merge;
-        data_manifests.retain(|manifest| super::manifests::should_keep(manifest, snapshot_id));
-        delete_manifests.retain(|manifest| super::manifests::should_keep(manifest, snapshot_id));
-        let mut manifests = self
-            .merge_manifests(
-                &store_ctx,
-                statement,
-                data_manifests,
-                &merge_config,
-                sequence_number,
-            )
-            .await?;
-        manifests.extend(
-            self.merge_manifests(
-                &store_ctx,
-                statement,
-                delete_manifests,
-                &merge_config,
-                sequence_number,
-            )
-            .await?,
-        );
+        let mut rewritten = None;
+        let mut manifests = match &self.manifest_rewrite {
+            Some(rewrite) => {
+                data_manifests.extend(delete_manifests);
+                let (manifests, counts) = self
+                    .rewrite_manifests(
+                        &store_ctx,
+                        statement,
+                        data_manifests,
+                        rewrite,
+                        &merge_config,
+                        sequence_number,
+                    )
+                    .await?;
+                rewritten = Some(counts);
+                manifests
+            }
+            None => {
+                let kept =
+                    |manifest: &ManifestFile| super::manifests::should_keep(manifest, snapshot_id);
+                data_manifests.retain(kept);
+                delete_manifests.retain(kept);
+                let mut manifests = self
+                    .merge_manifests(
+                        &store_ctx,
+                        statement,
+                        data_manifests,
+                        &merge_config,
+                        sequence_number,
+                    )
+                    .await?;
+                manifests.extend(
+                    self.merge_manifests(
+                        &store_ctx,
+                        statement,
+                        delete_manifests,
+                        &merge_config,
+                        sequence_number,
+                    )
+                    .await?,
+                );
+                manifests
+            }
+        };
 
         // Data manifests without a first row id reserve ids for every row they list, as
         // Iceberg's manifest list writer does.
@@ -816,6 +861,9 @@ impl<'a> SnapshotProducer<'a> {
         let mut summary = metrics.summary(operation, previous_summary);
         if self.dynamic_partition_overwrite {
             summary = summary.with_property("replace-partitions", "true");
+        }
+        if let Some(counts) = rewritten {
+            summary = counts.add_to(summary);
         }
 
         let mut list_writer = ManifestListWriter::new();
@@ -952,6 +1000,7 @@ impl<'a> SnapshotProducer<'a> {
             action_commit: ActionCommit::new(updates, requirements),
             manifest_list,
             statistics_file,
+            rewritten,
             manifests: manifests
                 .into_iter()
                 .map(|manifest| manifest.manifest_path)

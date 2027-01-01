@@ -118,6 +118,7 @@ mod tests {
     mod recursive_ctes;
     mod reuse;
     mod rewrite_data_files;
+    mod rewrite_manifests;
     mod rewrite_memory;
     mod sentences;
 

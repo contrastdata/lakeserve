@@ -14,6 +14,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use url::Url;
 
+use super::arguments::optional_i32;
 use crate::io::{StoreContext, load_manifest_list_with_version, read_scan_manifest};
 use crate::operations::purge::is_not_found;
 use crate::spec::{
@@ -52,28 +53,6 @@ pub(super) fn check_unencrypted(metadata: &TableMetadata) -> Result<()> {
         return plan_err!("Cannot delete files of an encrypted Iceberg table");
     }
     Ok(())
-}
-
-pub(super) fn optional_bool(
-    invocation: &LakeProcedureInvocation,
-    name: &str,
-) -> Result<Option<bool>> {
-    match invocation.argument(name) {
-        Some(LakeProcedureValue::Boolean(value)) => Ok(Some(*value)),
-        Some(LakeProcedureValue::Null) | None => Ok(None),
-        value => plan_err!("Procedure argument '{name}' is not a boolean: {value:?}"),
-    }
-}
-
-pub(super) fn optional_i32(
-    invocation: &LakeProcedureInvocation,
-    name: &str,
-) -> Result<Option<i32>> {
-    match invocation.argument(name) {
-        Some(LakeProcedureValue::Int32(value)) => Ok(Some(*value)),
-        Some(LakeProcedureValue::Null) | None => Ok(None),
-        value => plan_err!("Procedure argument '{name}' is not an int: {value:?}"),
-    }
 }
 
 /// The time of the timestamp argument `name`, in milliseconds since the epoch.

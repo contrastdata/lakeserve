@@ -157,8 +157,9 @@ server. systemd's default of 90 is enough. Docker's 10 is not: use `docker stop 
 
 Lakeserve compacts data files and expires snapshots when the `rewrite_data_files` and
 `expire_snapshots` procedures are called, or as [background maintenance](maintenance.md).
-Run `rewrite_manifests` and `rewrite_position_delete_files` with Spark or the catalog's
-table optimizers, such as AWS Glue's and S3 Tables'. See
+Call [`rewrite_manifests`](iceberg.md#procedures) for tables whose queries plan slowly because of
+many small manifests. Run `rewrite_position_delete_files` with Spark or the catalog's table
+optimizers, such as AWS Glue's and S3 Tables'. See
 [maintenance](iceberg.md#maintenance-and-file-deletion).
 
 A write that fails, is interrupted or is stopped by SIGTERM deletes its files and aborts its

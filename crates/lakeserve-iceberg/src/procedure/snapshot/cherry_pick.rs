@@ -15,15 +15,14 @@ use super::operation::{
     PreparedSnapshotOperation, ancestor_chain, main_snapshot_id, prepare_main_reference_update,
     snapshot_change_batch,
 };
+use super::producer::{NextSnapshot, prepare_snapshot};
 use crate::io::StoreContext;
 use crate::operations::summary::{PUBLISHED_WAP_ID, SOURCE_SNAPSHOT_ID, WAP_ID};
 use crate::operations::write::partition::build_partition_dir;
-use crate::operations::{
-    CommitBranch, CommitStatement, SnapshotProducer, SnapshotUpdateKind, Transaction,
-};
+use crate::operations::{CommitBranch, SnapshotUpdateKind};
 use crate::physical_plan::commit::validation::History;
 use crate::spec::partition::UnboundPartitionSpec;
-use crate::spec::{DataFile, FormatVersion, Operation, PartitionSpec, Snapshot, TableMetadata};
+use crate::spec::{DataFile, Operation, Snapshot, TableMetadata};
 use crate::utils::external_error;
 
 /// The snapshot whose changes to apply.
@@ -180,62 +179,21 @@ impl CherryPick {
             .map(|file| file.file_path)
             .collect();
 
-        let table_schema = metadata.current_schema().ok_or_else(|| {
-            DataFusionError::Plan("Iceberg table metadata has no current schema".to_string())
-        })?;
-        let spec = metadata
-            .default_partition_spec()
-            .cloned()
-            .unwrap_or_else(PartitionSpec::unpartitioned_spec);
-        let transaction = Transaction::new(
-            table_url.to_string(),
-            history.first().map(|snapshot| (*snapshot).clone()),
-            metadata.last_sequence_number,
-        );
-        let manifest_metadata =
-            transaction.default_manifest_metadata(table_schema, &spec, metadata.format_version);
         let mut branch =
             CommitBranch::default().with_summary_property(SOURCE_SNAPSHOT_ID, source_name);
         if let Some(wap_id) = wap_id {
             branch = branch.with_summary_property(PUBLISHED_WAP_ID, wap_id.to_string());
         }
-        let reference = branch.reference(metadata)?.cloned();
-        let producer = SnapshotProducer::new(
-            &transaction,
-            added,
-            Some(store.clone()),
-            Some(manifest_metadata),
-        )
-        .with_branch(branch, reference.as_ref())
-        .with_removed_data_file_paths(removed)
-        .with_partition_specs(metadata.partition_specs.clone())
-        .with_row_lineage_start_row_id(
-            (metadata.format_version >= FormatVersion::V3)
-                .then(|| metadata.next_row_id.unwrap_or(0)),
-        )
-        .mark_dynamic_partition_overwrite(replaces_partitions)
-        .with_table_properties(&metadata.properties)
-        .map_err(DataFusionError::Plan)?;
-        let snapshot_id = crate::utils::snapshot_id::generate_snapshot_id();
-        let output = output(snapshot_id)?;
-        let mut statement = CommitStatement::new(snapshot_id);
+        let next = NextSnapshot::new(store, table_url, metadata, branch)?;
+        let producer = (next.producer(added)?)
+            .with_removed_data_file_paths(removed)
+            .mark_dynamic_partition_overwrite(replaces_partitions);
         let kind = if replaces_partitions {
             SnapshotUpdateKind::CopyOnWrite
         } else {
             SnapshotUpdateKind::FastAppend
         };
-        let prepared = producer
-            .prepare(kind, &mut statement)
-            .await
-            .map_err(DataFusionError::Execution)?;
-        Ok(PreparedSnapshotOperation {
-            requirements: prepared.action_commit().requirements().to_vec(),
-            updates: prepared.action_commit().updates().to_vec(),
-            staged: statement.hand_over(),
-            manifests: vec![],
-            output,
-            changed: true,
-        })
+        prepare_snapshot(producer, kind, |id, _| output(id)).await
     }
 }
 
