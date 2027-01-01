@@ -205,7 +205,7 @@ impl PlanResolver<'_> {
 
     /// Infer pivot values by collecting the distinct values of the pivot column
     /// from the input, sorted ascending (matching Spark's `pivot(column)`).
-    async fn infer_pivot_values(
+    pub(super) async fn infer_pivot_values(
         &self,
         input: &LogicalPlan,
         pivot_column: &expr::Expr,
@@ -560,7 +560,7 @@ fn scalar_is_nan(scalar: &ScalarValue) -> bool {
 /// Build `count(1) FILTER (WHERE predicate)`: the number of rows in the group that match
 /// the pivot value. Used to distinguish an absent (group, pivot-value) combination (zero
 /// matching rows -> NULL cell) from a present one whose aggregate happens to be `0`.
-fn count_rows_matching(predicate: &expr::Expr) -> expr::Expr {
+pub(super) fn count_rows_matching(predicate: &expr::Expr) -> expr::Expr {
     expr::Expr::AggregateFunction(expr::AggregateFunction {
         func: count_udaf(),
         params: AggregateFunctionParams {

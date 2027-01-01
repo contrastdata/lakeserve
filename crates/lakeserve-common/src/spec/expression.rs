@@ -290,7 +290,7 @@ impl LogicalOperator {
 
 impl UnresolvedFunction {
     /// A call of a built-in function with positional arguments only.
-    fn built_in(name: &str, arguments: Vec<Expr>) -> Self {
+    pub fn built_in(name: &str, arguments: Vec<Expr>) -> Self {
         Self {
             function_name: ObjectName::bare(name),
             arguments,

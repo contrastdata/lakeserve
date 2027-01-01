@@ -171,8 +171,7 @@ only in the DataFrame API and have no tests.
 | Cached remote relation (reading a checkpoint) | Experimental | |
 | Relation changes | Not implemented | Always rejected. |
 | NA functions (`na.fill`, `na.drop`, `na.replace`) | Experimental | |
-| Statistics: `summary`, `describe`, `crosstab`, `cov`, `corr`, `sampleBy` | Experimental | |
-| Statistics: `approxQuantile`, `freqItems` | Not implemented | Always rejected. |
+| Statistics: `summary`, `describe`, `crosstab`, `cov`, `corr`, `sampleBy`, `approxQuantile`, `freqItems` | Experimental | |
 | Map partitions (`mapInPandas`, `mapInArrow`) | Work in progress | Rejected: runs client code. |
 | Group map (`applyInPandas`, `applyInArrow`) | Work in progress | Rejected: runs client code. |
 | Co-group map (cogrouped `applyInPandas`) | Work in progress | Rejected: runs client code. |

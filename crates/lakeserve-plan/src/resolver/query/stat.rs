@@ -1,31 +1,165 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+//! The statistics of Spark's DataFrame API (`df.summary`, `df.stat`). Each is a query with
+//! Spark's own functions, as in Spark, so that the values are those of the same query in SQL.
 
-use datafusion::arrow::array::{Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::functions_aggregate::approx_median::approx_median_udaf;
-use datafusion::functions_aggregate::approx_percentile_cont::approx_percentile_cont_udaf;
-use datafusion::functions_aggregate::count::count_udaf;
-use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
-use datafusion::functions_aggregate::stddev::stddev_udaf;
-use datafusion::functions_aggregate::sum::sum_udaf;
-use datafusion_common::{Column, ExprSchema, ScalarValue};
-use datafusion_expr::expr::{AggregateFunctionParams, ScalarFunction};
-use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ScalarUDF, and, col, expr, lit, or,
-    try_cast,
-};
+use datafusion_common::{ExprSchema, ScalarValue};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, lit};
 use lakeserve_common::spec;
-use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_function::aggregate::avg::spark_avg_udaf;
-use lakeserve_function::scalar::math::random::Random;
+use lakeserve_common_datafusion::session::plan::PlanFormatter;
+use lakeserve_sql_analyzer::expression::from_ast_expression;
+use lakeserve_sql_analyzer::parser::parse_expression;
 
-use crate::collect_logical_plan;
 use crate::error::{PlanError, PlanResult};
+use crate::formatter::SparkPlanFormatter;
 use crate::resolver::PlanResolver;
+use crate::resolver::command::quote_identifier;
+use crate::resolver::expression::NamedExpr;
+use crate::resolver::query::pivoting::count_rows_matching;
 use crate::resolver::state::PlanResolverState;
 
+const SUMMARY: [&str; 8] = ["count", "mean", "stddev", "min", "25%", "50%", "75%", "max"];
+const DESCRIBE: [&str; 5] = ["count", "mean", "stddev", "min", "max"];
+
+/// The least support that `freqItems` takes, and the one it has by default.
+const LEAST_SUPPORT: f64 = 1e-4;
+const DEFAULT_SUPPORT: f64 = 0.01;
+
+/// A statistic of `summary`.
+enum Statistic {
+    Count,
+    CountDistinct,
+    ApproxCountDistinct,
+    Mean,
+    StandardDeviation,
+    Min,
+    Max,
+    /// The value that this fraction of the values does not exceed.
+    Percentile(f64),
+}
+
+impl Statistic {
+    fn parse(name: &str) -> PlanResult<Self> {
+        if let Some(percentage) = name.strip_suffix('%')
+            && let Ok(percentage) = percentage.trim().parse::<f64>()
+        {
+            return if (0.0..=100.0).contains(&percentage) {
+                Ok(Self::Percentile(percentage / 100.0))
+            } else {
+                Err(PlanError::invalid(
+                    "Percentiles must be in the range [0, 1]",
+                ))
+            };
+        }
+        match name.to_lowercase().as_str() {
+            "count" => Ok(Self::Count),
+            "count_distinct" => Ok(Self::CountDistinct),
+            "approx_count_distinct" => Ok(Self::ApproxCountDistinct),
+            "mean" => Ok(Self::Mean),
+            "stddev" => Ok(Self::StandardDeviation),
+            "min" => Ok(Self::Min),
+            "max" => Ok(Self::Max),
+            _ => Err(PlanError::invalid(format!(
+                "[UNRECOGNIZED_STATISTIC] The statistic '{name}' is not recognized. Valid \
+                 statistics include `count`, `count_distinct`, `approx_count_distinct`, `mean`, \
+                 `stddev`, `min`, `max`, and percentile values. Percentile must be a numeric value \
+                 followed by '%', within the range 0% to 100%."
+            ))),
+        }
+    }
+}
+
+/// A column that a statistic is of.
+struct StatColumn {
+    name: String,
+    /// The column in SQL.
+    sql: String,
+    data_type: DataType,
+}
+
+impl StatColumn {
+    fn new(name: String, data_type: &DataType) -> Self {
+        Self {
+            sql: quote_identifier(&name),
+            name,
+            data_type: data_type.clone(),
+        }
+    }
+
+    fn is_string(&self) -> bool {
+        matches!(
+            self.data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    }
+
+    /// The column as the function of one of its numbers takes it. Strings that are no numbers
+    /// count as NULL.
+    fn number(&self) -> String {
+        match &self.data_type {
+            _ if self.is_string() => format!("try_cast({} AS DOUBLE)", self.sql),
+            data_type if data_type.is_decimal() => format!("CAST({} AS DOUBLE)", self.sql),
+            _ => self.sql.clone(),
+        }
+    }
+
+    /// The column as a DOUBLE, if it has numbers.
+    fn double(&self) -> Option<String> {
+        let is_numeric = self.data_type.is_numeric();
+        is_numeric.then(|| format!("CAST({} AS DOUBLE)", self.sql))
+    }
+
+    fn type_name(&self) -> PlanResult<String> {
+        Ok(SparkPlanFormatter.data_type_to_simple_string(&self.data_type)?)
+    }
+}
+
+/// The unresolved `expression` in SQL, with the names of the columns it has.
+fn sql(expression: &str, names: &[&str]) -> PlanResult<spec::Expr> {
+    Ok(spec::Expr::Alias {
+        expr: Box::new(from_ast_expression(parse_expression(expression)?)?),
+        name: names.iter().map(|name| (*name).into()).collect(),
+        metadata: None,
+    })
+}
+
+fn string_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+fn array(items: impl IntoIterator<Item = String>) -> String {
+    let items = items.into_iter().collect::<Vec<_>>();
+    format!("array({})", items.join(", "))
+}
+
 impl PlanResolver<'_> {
+    /// The column of `input` that a method names, maybe with backticks around the name.
+    fn stat_column(
+        &self,
+        input: &LogicalPlan,
+        name: &spec::Identifier,
+        state: &PlanResolverState,
+    ) -> PlanResult<StatColumn> {
+        let name = name.as_ref();
+        let quoted = name.strip_prefix('`').and_then(|x| x.strip_suffix('`'));
+        let name = quoted.map_or_else(|| name.to_string(), |x| x.replace("``", "`"));
+        let column = self.resolve_one_column(input.schema(), &name, state)?;
+        let field = input.schema().field_from_column(&column)?;
+        Ok(StatColumn::new(name, field.data_type()))
+    }
+
+    fn stat_columns<'n>(
+        &self,
+        input: &LogicalPlan,
+        names: impl IntoIterator<Item = &'n spec::Identifier>,
+        state: &PlanResolverState,
+    ) -> PlanResult<Vec<StatColumn>> {
+        names
+            .into_iter()
+            .map(|name| self.stat_column(input, name, state))
+            .collect()
+    }
+
+    /// A row for each of `statistics` with the statistic of each column of numbers or strings.
     pub(super) async fn resolve_query_stat_summary(
         &self,
         input: spec::QueryPlan,
@@ -34,305 +168,65 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let input = self.resolve_query_plan(input, state).await?;
-        let columns: Vec<Column> = if columns.is_empty() {
-            input.schema().columns()
+        let mut columns = if columns.is_empty() {
+            let names = Self::get_field_names(input.schema(), state)?;
+            let fields = input.schema().fields().iter();
+            fields
+                .zip(names)
+                .map(|(field, name)| StatColumn::new(name, field.data_type()))
+                .collect()
         } else {
-            self.resolve_columns(input.schema(), &columns, state)?
-        }
-        .into_iter()
-        .filter(|column| {
-            input.schema().field_from_column(column).is_ok_and(|field| {
-                field.data_type().is_numeric()
-                    || matches!(
-                        field.data_type(),
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                    )
-            })
-        })
-        .collect();
-        let statistics: HashSet<String> = if statistics.is_empty() {
-            HashSet::from([
-                "count".to_string(),
-                "mean".to_string(),
-                "stddev".to_string(),
-                "min".to_string(),
-                "25%".to_string(),
-                "50%".to_string(),
-                "75%".to_string(),
-                "max".to_string(),
-            ])
+            self.stat_columns(&input, &columns, state)?
+        };
+        columns.retain(|column| column.data_type.is_numeric() || column.is_string());
+        let statistics = if statistics.is_empty() {
+            SUMMARY.map(str::to_string).to_vec()
         } else {
             statistics
-                .into_iter()
-                .map(|x| x.trim().to_lowercase())
-                .collect()
         };
+        let parsed = statistics
+            .iter()
+            .map(|name| Ok((name, Statistic::parse(name)?)))
+            .collect::<PlanResult<Vec<_>>>()?;
 
-        let mut all_aggregates = Vec::new();
-        for column in &columns {
-            if statistics.contains("count") {
-                let count = Expr::AggregateFunction(expr::AggregateFunction {
-                    func: count_udaf(),
-                    params: AggregateFunctionParams {
-                        args: vec![Expr::Column(column.clone())],
-                        distinct: false,
-                        filter: None,
-                        order_by: vec![],
-                        null_treatment: None,
-                    },
-                })
-                .alias(state.register_field_name(format!("count_{}", column.name())));
-                all_aggregates.push(count);
-            }
-
-            if let Ok(field) = input.schema().field_from_column(column) {
-                let original_dtype = field.data_type().clone();
-                // DataFusion's approx_percentile_cont / approx_median return Float64,
-                // but Spark's `summary` preserves the input column's integer type for
-                // percentile rows, so we cast back when the source is integer.
-                let percentile_cast = original_dtype.is_integer().then(|| original_dtype.clone());
-                let numeric_expr = if original_dtype.is_numeric() {
-                    Some(Expr::Column(column.clone()))
-                } else if matches!(
-                    original_dtype,
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                ) {
-                    Some(try_cast(Expr::Column(column.clone()), DataType::Float64))
-                } else {
-                    None
-                };
-                if let Some(numeric_expr) = numeric_expr {
-                    if statistics.contains("mean") {
-                        let mean = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: spark_avg_udaf(),
-                            params: AggregateFunctionParams {
-                                args: vec![numeric_expr.clone()],
-                                distinct: false,
-                                filter: None,
-                                order_by: vec![],
-                                null_treatment: None,
-                            },
-                        })
-                        .alias(state.register_field_name(format!("mean_{}", column.name())));
-                        all_aggregates.push(mean);
-                    }
-                    if statistics.contains("stddev") {
-                        let stddev = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: stddev_udaf(),
-                            params: AggregateFunctionParams {
-                                args: vec![numeric_expr.clone()],
-                                distinct: false,
-                                filter: None,
-                                order_by: vec![],
-                                null_treatment: None,
-                            },
-                        })
-                        .alias(state.register_field_name(format!("stddev_{}", column.name())));
-                        all_aggregates.push(stddev);
-                    }
-                    if statistics.contains("25%") {
-                        let percentile_25_expr = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: approx_percentile_cont_udaf(),
-                            params: AggregateFunctionParams {
-                                args: vec![
-                                    numeric_expr.clone(),
-                                    Expr::Literal(ScalarValue::Float64(Some(0.25_f64)), None),
-                                ],
-                                distinct: false,
-                                filter: None,
-                                order_by: vec![],
-                                null_treatment: None,
-                            },
-                        });
-                        let percentile_25 = match &percentile_cast {
-                            Some(dt) => Expr::Cast(expr::Cast::new(
-                                Box::new(percentile_25_expr),
-                                dt.clone(),
-                            )),
-                            None => percentile_25_expr,
-                        }
-                        .alias(state.register_field_name(format!("25%_{}", column.name())));
-                        all_aggregates.push(percentile_25);
-                    }
-                    if statistics.contains("50%") {
-                        let percentile_50_expr = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: approx_median_udaf(),
-                            params: AggregateFunctionParams {
-                                args: vec![numeric_expr.clone()],
-                                distinct: false,
-                                filter: None,
-                                order_by: vec![],
-                                null_treatment: None,
-                            },
-                        });
-                        let percentile_50 = match &percentile_cast {
-                            Some(dt) => Expr::Cast(expr::Cast::new(
-                                Box::new(percentile_50_expr),
-                                dt.clone(),
-                            )),
-                            None => percentile_50_expr,
-                        }
-                        .alias(state.register_field_name(format!("50%_{}", column.name())));
-                        all_aggregates.push(percentile_50);
-                    }
-                    if statistics.contains("75%") {
-                        let percentile_75_expr = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: approx_percentile_cont_udaf(),
-                            params: AggregateFunctionParams {
-                                args: vec![
-                                    numeric_expr.clone(),
-                                    Expr::Literal(ScalarValue::Float64(Some(0.75_f64)), None),
-                                ],
-                                distinct: false,
-                                filter: None,
-                                order_by: vec![],
-                                null_treatment: None,
-                            },
-                        });
-                        let percentile_75 = match &percentile_cast {
-                            Some(dt) => Expr::Cast(expr::Cast::new(
-                                Box::new(percentile_75_expr),
-                                dt.clone(),
-                            )),
-                            None => percentile_75_expr,
-                        }
-                        .alias(state.register_field_name(format!("75%_{}", column.name())));
-                        all_aggregates.push(percentile_75);
-                    }
-                }
-            }
-
-            if statistics.contains("min") {
-                let min = Expr::AggregateFunction(expr::AggregateFunction {
-                    func: min_udaf(),
-                    params: AggregateFunctionParams {
-                        args: vec![Expr::Column(column.clone())],
-                        distinct: false,
-                        filter: None,
-                        order_by: vec![],
-                        null_treatment: None,
-                    },
-                })
-                .alias(state.register_field_name(format!("min_{}", column.name())));
-                all_aggregates.push(min);
-            }
-
-            if statistics.contains("max") {
-                let max = Expr::AggregateFunction(expr::AggregateFunction {
-                    func: max_udaf(),
-                    params: AggregateFunctionParams {
-                        args: vec![Expr::Column(column.clone())],
-                        distinct: false,
-                        filter: None,
-                        order_by: vec![],
-                        null_treatment: None,
-                    },
-                })
-                .alias(state.register_field_name(format!("max_{}", column.name())));
-                all_aggregates.push(max);
-            }
-        }
-
-        let stats_plan = if all_aggregates.is_empty() {
-            LogicalPlanBuilder::empty(true).build()?
-        } else {
-            LogicalPlanBuilder::from(input)
-                .aggregate(Vec::<Expr>::new(), all_aggregates)?
-                .build()?
-        };
-
-        let summary_alias = state.register_field_name("summary");
-        let create_stat_row =
-            |stat_name: &str, stats_by_column: Vec<(String, Expr)>| -> PlanResult<LogicalPlan> {
-                let stats_plan_clone = stats_plan.clone();
-                let mut projections = vec![
-                    Expr::Literal(ScalarValue::Utf8(Some(stat_name.to_string())), None)
-                        .alias(&summary_alias),
-                ];
-                for (col_name, expr) in stats_by_column {
-                    let expr = expr.cast_to(&DataType::Utf8, stats_plan_clone.schema())?;
-                    projections.push(expr.alias(&col_name));
-                }
-                let plan = LogicalPlanBuilder::from(stats_plan_clone)
-                    .project(projections)?
-                    .build()?;
-                Ok(plan)
-            };
-
-        let mut union_plan = None;
-        for stat_type in statistics {
-            let stat_type = stat_type.as_str();
-            let is_supported_statistic = matches!(
-                stat_type,
-                "count" | "mean" | "stddev" | "min" | "25%" | "50%" | "75%" | "max"
-            );
-            let mut stats_by_column = Vec::new();
+        // One function finds all percentiles of a column.
+        let percentiles = array(parsed.iter().filter_map(|(_, statistic)| match statistic {
+            Statistic::Percentile(fraction) => Some(format!("{fraction:?}D")),
+            _ => None,
+        }));
+        let mut percentile = 0;
+        let mut values = vec![parsed.len().to_string()];
+        for (name, statistic) in &parsed {
+            values.push(string_literal(name));
             for column in &columns {
-                let column_name = column.name().to_string();
-                let stat_expr = match stat_type {
-                    "count" => Some(Expr::Column(self.resolve_one_column(
-                        stats_plan.schema(),
-                        &format!("count_{column_name}"),
-                        state,
-                    )?)),
-                    "mean" => self
-                        .resolve_optional_column(
-                            stats_plan.schema(),
-                            &format!("mean_{column_name}"),
-                            None,
-                            state,
-                        )?
-                        .map(Expr::Column),
-                    "stddev" => self
-                        .resolve_optional_column(
-                            stats_plan.schema(),
-                            &format!("stddev_{column_name}"),
-                            None,
-                            state,
-                        )?
-                        .map(Expr::Column),
-                    "min" => Some(Expr::Column(self.resolve_one_column(
-                        stats_plan.schema(),
-                        &format!("min_{column_name}"),
-                        state,
-                    )?)),
-                    "25%" => Some(Expr::Column(self.resolve_one_column(
-                        stats_plan.schema(),
-                        &format!("25%_{column_name}"),
-                        state,
-                    )?)),
-                    "50%" => Some(Expr::Column(self.resolve_one_column(
-                        stats_plan.schema(),
-                        &format!("50%_{column_name}"),
-                        state,
-                    )?)),
-                    "75%" => Some(Expr::Column(self.resolve_one_column(
-                        stats_plan.schema(),
-                        &format!("75%_{column_name}"),
-                        state,
-                    )?)),
-                    "max" => Some(Expr::Column(self.resolve_one_column(
-                        stats_plan.schema(),
-                        &format!("max_{column_name}"),
-                        state,
-                    )?)),
-                    _ => None,
+                let (c, x) = (&column.sql, column.number());
+                let value = match statistic {
+                    Statistic::Count => format!("count({c})"),
+                    Statistic::CountDistinct => format!("count(DISTINCT {c})"),
+                    Statistic::ApproxCountDistinct => format!("approx_count_distinct({c})"),
+                    // The mean of DECIMALs is one.
+                    Statistic::Mean if column.data_type.is_decimal() => format!("avg({c})"),
+                    Statistic::Mean => format!("avg({x})"),
+                    Statistic::StandardDeviation => format!("stddev_samp({x})"),
+                    Statistic::Min => format!("min({c})"),
+                    Statistic::Max => format!("max({c})"),
+                    Statistic::Percentile(_) => {
+                        format!("percentile_approx({x}, {percentiles})[{percentile}]")
+                    }
                 };
-
-                if let Some(expr) = stat_expr {
-                    stats_by_column.push((column_name, expr));
-                }
+                values.push(format!("CAST({value} AS STRING)"));
             }
-
-            if is_supported_statistic {
-                let stat_row = create_stat_row(stat_type, stats_by_column)?;
-                union_plan = Some(match union_plan {
-                    Some(plan) => LogicalPlanBuilder::from(plan).union(stat_row)?.build()?,
-                    None => stat_row,
-                });
-            }
+            percentile += usize::from(matches!(statistic, Statistic::Percentile(_)));
         }
-        union_plan.ok_or_else(|| PlanError::internal("No describe statistics generated"))
+        let names = columns.iter().map(|column| column.name.as_str());
+        let names = std::iter::once("summary").chain(names).collect::<Vec<_>>();
+        let rows = sql(&format!("stack({})", values.join(", ")), &names)?;
+        // Only aggregates make one row of those of the input.
+        let input = match columns.is_empty() {
+            true => LogicalPlanBuilder::empty(true).build()?,
+            false => input,
+        };
+        self.project(input, vec![rows], None, state).await
     }
 
     pub(super) async fn resolve_query_stat_describe(
@@ -341,17 +235,13 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let statistics = vec![
-            "count".to_string(),
-            "mean".to_string(),
-            "stddev".to_string(),
-            "min".to_string(),
-            "max".to_string(),
-        ];
+        let statistics = DESCRIBE.map(str::to_string).to_vec();
         self.resolve_query_stat_summary(input, columns, statistics, state)
             .await
     }
 
+    /// The number of rows with each pair of values of two columns: a row for each value of the
+    /// left one, and a column for each of the right one.
     pub(super) async fn resolve_query_stat_cross_tab(
         &self,
         input: spec::QueryPlan,
@@ -360,107 +250,35 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let input = self.resolve_query_plan(input, state).await?;
-        let cross_tab_alias = state.register_field_name(format!(
-            "{}_{}",
-            left_column.as_ref(),
-            right_column.as_ref()
-        ));
-        let left_column = self.resolve_one_column(input.schema(), left_column.as_ref(), state)?;
-        let right_column = self.resolve_one_column(input.schema(), right_column.as_ref(), state)?;
-
-        let projected_plan = LogicalPlanBuilder::from(input.clone())
-            .project(vec![
-                Expr::Cast(expr::Cast::new(
-                    Box::new(col(right_column.clone())),
-                    DataType::Utf8,
-                ))
-                .alias_qualified(right_column.relation.clone(), right_column.name.clone()),
-            ])?
-            .build()?;
-        let distinct_values = LogicalPlanBuilder::from(projected_plan)
-            .project(vec![Expr::Column(right_column.clone())])?
-            .distinct()?
-            .build()?;
-        // TODO: This can be expensive for large input datasets
-        let distinct_values_batches = collect_logical_plan(self.ctx, distinct_values).await?;
-
-        let mut unique_values: Vec<(String, String)> = vec![];
-        for batch in distinct_values_batches {
-            let array = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| PlanError::internal("Expected string array"))?;
-
-            for i in 0..array.len() {
-                if array.is_valid(i) {
-                    let value = array.value(i).to_string();
-                    let alias = state.register_field_name(&value);
-                    unique_values.push((value, alias));
-                }
-            }
-        }
-
-        let mut projection_exprs = vec![col(left_column.clone())];
-        for (value, alias) in &unique_values {
-            let column_expr = Expr::Case(expr::Case {
-                expr: None,
-                when_then_expr: vec![(
-                    Box::new(lit(value).eq(col(right_column.clone()))),
-                    Box::new(lit(1)),
-                )],
-                else_expr: Some(Box::new(lit(0))),
-            })
-            .alias(alias);
-            projection_exprs.push(column_expr);
-        }
-
-        let projected_counts_plan = LogicalPlanBuilder::from(input)
-            .project(projection_exprs)?
-            .build()?;
-
-        let aggregate_exprs = unique_values
-            .iter()
-            .map(|(value, alias)| {
-                Ok(Expr::AggregateFunction(expr::AggregateFunction {
-                    func: sum_udaf(),
-                    params: AggregateFunctionParams {
-                        args: vec![col(alias)],
-                        distinct: false,
-                        filter: None,
-                        order_by: vec![],
-                        null_treatment: None,
-                    },
-                })
-                .alias(state.register_field_name(value)))
-            })
-            .collect::<PlanResult<Vec<Expr>>>()?;
-
-        let plan = LogicalPlanBuilder::from(projected_counts_plan)
-            .aggregate(
-                vec![col(left_column).alias(cross_tab_alias.as_str())],
-                aggregate_exprs,
-            )?
-            .build()?;
-        let expr: Vec<Expr> = plan
-            .schema()
-            .columns()
-            .into_iter()
-            .map(|column| {
-                if column.name() == cross_tab_alias {
-                    Expr::Cast(expr::Cast::new(
-                        Box::new(Expr::Column(column.clone())),
-                        DataType::Utf8,
-                    ))
-                } else {
-                    Expr::Column(column)
-                }
-            })
-            .collect();
-        LogicalPlanBuilder::from(plan)
-            .project(expr)?
-            .build()
-            .map_err(Into::into)
+        let columns = self.stat_columns(&input, [&left_column, &right_column], state)?;
+        let key = format!("{}_{}", left_column.as_ref(), right_column.as_ref());
+        let text =
+            |column: &StatColumn| format!("coalesce(CAST({} AS STRING), 'null')", column.sql);
+        let (row, column) = (text(&columns[0]), text(&columns[1]));
+        let column = sql(&format!("replace({column}, '`', '')"), &["column"])?;
+        let input = self
+            .project(input, vec![sql(&row, &[&key])?, column], None, state)
+            .await?;
+        let [row, column] = input.schema().columns().try_into().map_err(|_| {
+            PlanError::internal("a cross tabulation takes the values of two columns")
+        })?;
+        let (row, column) = (Expr::Column(row), Expr::Column(column));
+        let values = self
+            .infer_pivot_values(&input, &column, &columns[1].sql)
+            .await?;
+        let row = NamedExpr::new(vec![key], row);
+        let counts = values.into_iter().map(|value| {
+            let name = match &value {
+                ScalarValue::Utf8(Some(name))
+                | ScalarValue::LargeUtf8(Some(name))
+                | ScalarValue::Utf8View(Some(name)) => name.clone(),
+                other => other.to_string(),
+            };
+            let of_value = column.clone().eq(lit(value));
+            NamedExpr::new(vec![name], count_rows_matching(&of_value))
+        });
+        let projections = std::iter::once(row.clone()).chain(counts).collect();
+        self.rewrite_aggregate(input, projections, vec![row], None, false, state)
     }
 
     pub(super) async fn resolve_query_stat_cov(
@@ -470,32 +288,9 @@ impl PlanResolver<'_> {
         right_column: spec::Identifier,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
-        let covar_samp = Expr::AggregateFunction(expr::AggregateFunction {
-            func: datafusion::functions_aggregate::covariance::covar_samp_udaf(),
-            params: AggregateFunctionParams {
-                args: vec![
-                    Expr::Column(self.resolve_one_column(
-                        input.schema(),
-                        left_column.as_ref(),
-                        state,
-                    )?),
-                    Expr::Column(self.resolve_one_column(
-                        input.schema(),
-                        right_column.as_ref(),
-                        state,
-                    )?),
-                ],
-                distinct: false,
-                filter: None,
-                order_by: vec![],
-                null_treatment: None,
-            },
-        })
-        .alias(state.register_field_name("cov"));
-        Ok(LogicalPlanBuilder::from(input)
-            .aggregate(Vec::<Expr>::new(), vec![covar_samp])?
-            .build()?)
+        let columns = [left_column, right_column];
+        self.resolve_query_stat_of_pairs(input, columns, "covariance", ("covar_samp", "0D"), state)
+            .await
     }
 
     pub(super) async fn resolve_query_stat_corr(
@@ -511,34 +306,136 @@ impl PlanResolver<'_> {
                 "Unsupported correlation method: {method}. Currently only Pearson is supported.",
             )));
         }
-        let input = self.resolve_query_plan(input, state).await?;
-        let corr = Expr::AggregateFunction(expr::AggregateFunction {
-            func: datafusion::functions_aggregate::correlation::corr_udaf(),
-            params: AggregateFunctionParams {
-                args: vec![
-                    Expr::Column(self.resolve_one_column(
-                        input.schema(),
-                        left_column.as_ref(),
-                        state,
-                    )?),
-                    Expr::Column(self.resolve_one_column(
-                        input.schema(),
-                        right_column.as_ref(),
-                        state,
-                    )?),
-                ],
-                distinct: false,
-                filter: None,
-                order_by: vec![],
-                null_treatment: None,
-            },
-        })
-        .alias(state.register_field_name("corr"));
-        Ok(LogicalPlanBuilder::from(input)
-            .aggregate(Vec::<Expr>::new(), vec![corr])?
-            .build()?)
+        let (columns, function) = ([left_column, right_column], ("corr", "double('NaN')"));
+        self.resolve_query_stat_of_pairs(input, columns, "correlation", function, state)
+            .await
     }
 
+    /// The value of a function of pairs of numbers, or another if it has none. NULL counts as 0,
+    /// unlike in the function itself.
+    async fn resolve_query_stat_of_pairs(
+        &self,
+        input: spec::QueryPlan,
+        columns: [spec::Identifier; 2],
+        statistic: &str,
+        (function, otherwise): (&str, &str),
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let input = self.resolve_query_plan(input, state).await?;
+        let numbers = self
+            .stat_columns(&input, &columns, state)?
+            .iter()
+            .map(|column| match column.double() {
+                Some(x) => Ok(format!("coalesce({x}, 0D)")),
+                None => Err(PlanError::invalid(format!(
+                    "Currently {statistic} calculation for columns with dataType {} not supported.",
+                    column.type_name()?
+                ))),
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        let value = format!("coalesce({function}({}), {otherwise})", numbers.join(", "));
+        let value = sql(&value, &[function])?;
+        self.project(input, vec![value], None, state).await
+    }
+
+    /// One row with an array, which has an array of the quantiles of each column.
+    pub(super) async fn resolve_query_stat_approx_quantile(
+        &self,
+        input: spec::QueryPlan,
+        columns: Vec<spec::Identifier>,
+        probabilities: Vec<f64>,
+        relative_error: f64,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        if probabilities.iter().any(|p| !(0.0..=1.0).contains(p)) {
+            return Err(PlanError::invalid(
+                "percentile should be in the range [0.0, 1.0]",
+            ));
+        }
+        if relative_error.is_nan() || relative_error < 0.0 {
+            return Err(PlanError::invalid(format!(
+                "Relative Error must be non-negative but got {relative_error}"
+            )));
+        }
+        let input = self.resolve_query_plan(input, state).await?;
+        let probabilities = array(probabilities.iter().map(|p| format!("{p:?}D")));
+        let accuracy = (1.0 / relative_error)
+            .ceil()
+            .clamp(1.0, f64::from(i32::MAX));
+        let (mut numbers, mut quantiles) = (vec![], vec![]);
+        for (index, column) in self
+            .stat_columns(&input, &columns, state)?
+            .iter()
+            .enumerate()
+        {
+            let Some(x) = column.double() else {
+                return Err(PlanError::invalid(format!(
+                    "Quantile calculation for column {} with data type {} is not supported.",
+                    column.name,
+                    column.type_name()?
+                )));
+            };
+            let present = format!("FILTER (WHERE NOT isnan({x}))");
+            let name = format!("c{index}");
+            let (of_all, of_probabilities) = if relative_error == 0.0 {
+                (
+                    format!("sort_array(collect_list({x}) {present})"),
+                    format!(
+                        "if(size({name}) = 0, array(), transform({probabilities}, p -> \
+                         element_at({name}, greatest(1, CAST(ceil(p * size({name})) AS INT)))))"
+                    ),
+                )
+            } else {
+                (
+                    format!("percentile_approx({x}, {probabilities}, {accuracy:.0}) {present}"),
+                    format!("coalesce({name}, array())"),
+                )
+            };
+            numbers.push(sql(&of_all, &[&name])?);
+            quantiles.push(of_probabilities);
+        }
+        let quantiles = sql(&array(quantiles), &["approx_quantile"])?;
+        let numbers = self.project(input, numbers, None, state).await?;
+        self.project(numbers, vec![quantiles], None, state).await
+    }
+
+    /// One row with the values of each column that at least this part of the rows have.
+    pub(super) async fn resolve_query_stat_freq_items(
+        &self,
+        input: spec::QueryPlan,
+        columns: Vec<spec::Identifier>,
+        support: Option<f64>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let support = support.unwrap_or(DEFAULT_SUPPORT);
+        if !(LEAST_SUPPORT..=1.0).contains(&support) {
+            return Err(PlanError::invalid(format!(
+                "Support must be in [1e-4, 1], but got {support}."
+            )));
+        }
+        let input = self.resolve_query_plan(input, state).await?;
+        // No more values than these can be that frequent. The sketch counts a value too often by
+        // at most a small part of the rows, and never too rarely.
+        let most = (1.0 / support).floor();
+        let tracked = most.max(1000.0) * 10.0;
+        let columns = self.stat_columns(&input, &columns, state)?;
+        let mut counts = vec![sql("count(1)", &["rows"])?];
+        let mut items = vec![];
+        for (index, column) in columns.iter().enumerate() {
+            let name = format!("c{index}");
+            let count = format!("approx_top_k({}, {most:.0}, {tracked:.0})", column.sql);
+            counts.push(sql(&count, &[&name])?);
+            let frequent = format!(
+                "coalesce(transform(filter({name}, x -> x.count >= {support:?}D * rows), \
+                 x -> x.item), array())"
+            );
+            items.push(sql(&frequent, &[&format!("{}_freqItems", column.name)])?);
+        }
+        let counts = self.project(input, counts, None, state).await?;
+        self.project(counts, items, None, state).await
+    }
+
+    /// The rows that are picked by chance, where the value of `column` gives the chance.
     pub(super) async fn resolve_query_stat_sample_by(
         &self,
         input: spec::QueryPlan,
@@ -547,77 +444,29 @@ impl PlanResolver<'_> {
         seed: Option<i64>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        if fractions
-            .iter()
-            .any(|f| f.fraction < 0.0 || f.fraction > 1.0)
-        {
-            return Err(PlanError::invalid(
-                "All fraction values must be >= 0.0 and <= 1.0",
-            ));
-        }
-
-        let input: LogicalPlan = self
-            .resolve_query_plan_with_hidden_fields(input, state)
-            .await?;
-        let schema = input.schema();
-        let column_expr: Column = match &column {
-            spec::Expr::UnresolvedAttribute {
-                name,
-                plan_id,
-                is_metadata_column: false,
-            } => {
-                let name: Vec<String> = name.clone().into();
-                let Ok(name) = name.one() else {
-                    return Err(PlanError::invalid("Expected simple column name"));
-                };
-                match self.resolve_optional_column(schema, &name, *plan_id, state)? {
-                    Some(col) => col,
-                    None => {
-                        return Err(PlanError::invalid(format!(
-                            "Could not resolve column: {name}"
-                        )));
-                    }
-                }
-            }
-            _ => {
-                return Err(PlanError::invalid("Expected UnresolvedAttribute"));
-            }
+        let call = |name: &str, arguments| {
+            spec::Expr::UnresolvedFunction(spec::UnresolvedFunction::built_in(name, arguments))
         };
-
-        let init_exprs: Vec<Expr> = input
-            .schema()
-            .columns()
-            .into_iter()
-            .map(Expr::Column)
-            .collect();
-        // Like Spark's `rand(seed)` in the filter, the random column is not referenceable.
-        let rand_column_name: String = state.next_field_id();
-
-        let rand_expr: Expr = Expr::ScalarFunction(ScalarFunction {
-            func: Arc::new(ScalarUDF::from(Random::new())),
-            args: vec![Expr::Literal(ScalarValue::Int64(seed), None)],
-        })
-        .alias(&rand_column_name);
-        let mut all_exprs: Vec<Expr> = init_exprs.clone();
-        all_exprs.push(rand_expr);
-        let plan_with_rand: LogicalPlan = LogicalPlanBuilder::from(input)
-            .project(all_exprs)?
-            .build()?;
-
-        let mut acc_exprs: Vec<Expr> = vec![];
-        for frac in &fractions {
-            let key_val = self.resolve_literal(frac.stratum.clone(), state)?;
-            let f = and(
-                Expr::Column(column_expr.clone()).eq(lit(key_val)),
-                col(&rand_column_name).lt_eq(lit(frac.fraction)),
-            );
-            acc_exprs.push(f);
+        let number = |value| spec::Expr::Literal(spec::Literal::Float64 { value: Some(value) });
+        let mut cases = vec![];
+        for spec::Fraction { stratum, fraction } in fractions {
+            if !(0.0..=1.0).contains(&fraction) {
+                return Err(PlanError::invalid(format!(
+                    "Fractions must be in [0, 1], but got {fraction}."
+                )));
+            }
+            let stratum = spec::Expr::Literal(stratum);
+            cases.push(call("<=>", vec![column.clone(), stratum]));
+            cases.push(number(fraction));
         }
-
-        let final_expr: Expr = acc_exprs.into_iter().reduce(or).unwrap_or(lit(false));
-        Ok(LogicalPlanBuilder::from(plan_with_rand)
-            .filter(final_expr)?
-            .project(init_exprs)?
-            .build()?)
+        cases.push(number(0.0));
+        let seed = seed.map(|seed| spec::Expr::Literal(spec::Literal::Int64 { value: Some(seed) }));
+        let random = call("rand", seed.into_iter().collect());
+        let filter = spec::QueryNode::Filter {
+            input: Box::new(input),
+            condition: call("<", vec![random, call("when", cases)]),
+        };
+        self.resolve_query_plan(spec::QueryPlan::new(filter), state)
+            .await
     }
 }

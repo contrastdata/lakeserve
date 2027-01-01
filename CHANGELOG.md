@@ -69,6 +69,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   as another query, so that a `count(DISTINCT)` over a whole table was merged on one core, and
   scans were split for half of the cores.
 
+- The statistics of a DataFrame are those of Spark. `summary` gives quantiles that are values of the
+  column, rather than interpolated ones, and rows in the order of the statistics asked for.
+  `stat.cov` and `stat.corr` count NULL as 0, as Spark does: they left out rows with a NULL.
+  `crosstab` sorts its columns by name, has one for NULL and 0 for pairs that do not occur.
+
 - A server that holds at most three quarters of its memory budget returns freed memory to the
   operating system every ten seconds rather than every half second. Queries in quick
   succession no longer fault the same memory in again. Its resident memory can stay up to ten
@@ -807,8 +812,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
-
-
 - Iceberg writes take `snapshot-property.<key>` as an option or, for a whole session, as
   `spark.sql.iceberg.snapshot-property.<key>`, and add it to the snapshot's summary. The session
   settings `spark.sql.iceberg.distribution-mode`, `compression-codec`, `compression-level`,
@@ -871,6 +874,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
+
+- `approxQuantile` and `freqItems` of a DataFrame over
+  [Spark Connect](docs/spark-connect.md). The quantiles are exact when the error asked for is 0.
 
 - `PIVOT` and `UNPIVOT` after an alias, as in `FROM (SELECT ...) t PIVOT (...)`, and after a join,
   which they then take as a whole. They were syntax errors.

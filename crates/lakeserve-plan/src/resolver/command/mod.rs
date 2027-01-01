@@ -40,6 +40,8 @@ mod write;
 mod write_v1;
 mod write_v2;
 
+pub(super) use store_assignment::quote_identifier;
+
 impl PlanResolver<'_> {
     /// Resolves a command plan into a logical plan.
     #[async_recursion]

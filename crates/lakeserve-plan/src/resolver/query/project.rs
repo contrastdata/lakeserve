@@ -44,6 +44,17 @@ impl PlanResolver<'_> {
             Some(x) => self.resolve_query_plan_with_hidden_fields(x, state).await?,
             None => self.resolve_query_empty(true)?,
         };
+        self.project(input, expr, pipe, state).await
+    }
+
+    /// The rows of `expr` over those of `input`: one row if it has an aggregate function.
+    pub(super) async fn project(
+        &self,
+        input: LogicalPlan,
+        expr: Vec<spec::Expr>,
+        pipe: Option<spec::PipeClause>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
         let (input, expr) = self
             .resolve_projection_list(input, expr, pipe, state)
             .await?;
