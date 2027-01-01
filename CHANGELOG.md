@@ -304,6 +304,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the rows it read back from disk many times over, so that it merged few files at a time, or took
   the rows as too wide to merge and wrote them again one at a time.
 
+- `unix_seconds` and `unix_millis` round down before 1970 as well, as `CAST(ts AS BIGINT)` does:
+  `unix_seconds(TIMESTAMP '1969-12-31 23:59:59.5')` is -1, not 0. `date_trunc` with a unit that it
+  does not know is NULL instead of an error, and so are `hour(NULL)` and its kin.
+
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 
@@ -313,6 +317,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
   `spark.sql.storeAssignmentPolicy = LEGACY`.
 
+- `log` takes one argument, for the natural logarithm, and is NULL if the base is not positive.
+  `factorial` is NULL out of 0 to 20 instead of an error, and takes other numbers and strings.
+  `sign` and `signum` keep the sign of a zero.
+
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
   THEN p ELSE q END, b LIMIT 10`.
@@ -320,7 +328,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
   BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
 
+- A name after a map is a key: `m.a` is `m['a']`, also within structs, as in `s.m.a.x`, and in lambda
+  functions. `HAVING` takes a field of an alias, as in
+  `SELECT named_struct('x', max(a)) AS s FROM t HAVING s.x > 1`.
+
 - `mode` accepts BINARY and year-month interval values.
+
+- `percentile(value, percentage, frequency)` counts each value as often as its frequency says. It
+  ignored the third argument, and so gave another answer. `percentile` of no percentages is NULL.
 
 - `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
   `array_append`, `array_prepend`, `array_insert`, `array_remove`, `array_union`,
@@ -335,6 +350,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
   versions of XPath have are refused.
 
+- A generator takes the result of an aggregate function without `GROUP BY` as well, as in
+  `SELECT explode(collect_list(x)) FROM t`. Generators with several columns, such as `posexplode`
+  and `inline`, also work over groups.
+
 - One statement that nests deeply or chains many terms can no longer end the server, and with it
   every query and session on it. A condition of about 490 terms joined by `OR` or `AND`, 380
   branches of `UNION ALL`, 140 nested subqueries or 640 chained DataFrame operations overflowed a
@@ -348,7 +367,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `EXPLAIN CODEGEN` shows: of 1,000 temporary views, each of which reads the one before, that took
   1 GB.
 
+- The table function `range` takes strings and any numbers, which it converts to BIGINT, and returns
+  all rows of a range that ends near the greatest BIGINT.
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
+
+- A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
+  `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
@@ -414,6 +439,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The names of common table expressions are matched without regard to case, as in Spark, so that
   `WITH r AS (...) SELECT * FROM R` finds `r`. `spark.sql.caseSensitive = true` matches them
   exactly. As in Spark 4.2, one `WITH` clause cannot define two names that differ only in case.
+
+- `to_json` and `to_csv` write numbers, times, intervals and the keys of maps as Spark does:
+  `{"a":1.50}` was `{"a":1.5}`, `1.0E10` was `10000000000.0`, and an interval in `to_json` failed.
+  `to_json` takes the options `ignoreNullFields`, `pretty`, `timestampFormat`, `timestampNTZFormat` and
+  `writeNonAsciiCharacterAsCodePoint`, and refuses values other than structs, arrays, maps and
+  variants.
 
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
@@ -742,6 +773,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
+- A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
+  result for every element. It was refused.
+
 - New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
   columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
   1,024 rows. Counts of matches by such a column read and decode fewer, larger pages. Rewrite
@@ -787,6 +821,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   a partition's small files outrun maintenance. New settings `insert.interval_ms`,
   `insert.commit_size` and `insert.buffer_size`, and `lakeserve_insert_*` metrics. See
   [inserting rows](docs/ingest.md).
+- `CACHE TABLE`, `UNCACHE TABLE` and `CLEAR CACHE` run, and so do the methods `cacheTable`,
+  `uncacheTable`, `clearCache` and `isCached` of `spark.catalog`. They have no effect on reads, as the
+  server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view.
+
 - Background table maintenance (Experimental). A coordinator with `maintenance.enabled` maintains
   the Iceberg tables that set `lakeserve.maintenance.enabled`: it merges their small data files,
   partition by partition, with a merge selector after ClickHouse's that bounds how often a byte
@@ -798,10 +836,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `iceberg_local` catalogs. Table properties `lakeserve.maintenance.*` override the policy.
   `GET /v1/maintenance` and `lakeserve_maintenance_*` metrics report it. See
   [background table maintenance](docs/maintenance.md).
-- `CACHE TABLE`, `UNCACHE TABLE` and `CLEAR CACHE` run, and so do the methods `cacheTable`,
-  `uncacheTable`, `clearCache` and `isCached` of `spark.catalog`. They have no effect on reads, as the
-  server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view.
-
 - `rewrite_data_files` takes `files`, a list of data file paths to rewrite exactly.
 - The Iceberg procedure `rewrite_data_files` (Experimental) compacts data files as Iceberg's
   Spark procedure selects and groups them: `binpack` or `sort`, a `where` filter on partition

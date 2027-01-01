@@ -29,8 +29,11 @@ use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_functions_aggregate_common::frames::walk_frames;
 use lakeserve_common_datafusion::literal::LiteralValue;
 
+use self::weighted::{WeightedPercentileAccumulator, frequencies_state_field};
 use super::float_order;
 use super::utils::filtered_null_mask;
+
+mod weighted;
 
 /// The exact percentile (quantile) of a set of values: all values are collected, those at the
 /// ranks that the percentile lies between are selected, and it is interpolated linearly between
@@ -41,6 +44,8 @@ use super::utils::filtered_null_mask;
 /// - String types (Utf8, Utf8View, LargeUtf8) -> returns the same string type
 /// - Interval types -> returns the same interval type
 /// - Duration types -> returns the same duration type
+///
+/// A third argument is the frequency of each value.
 #[derive(PartialEq, Eq, Hash)]
 pub struct PercentileFunction {
     signature: Signature,
@@ -65,6 +70,28 @@ impl PercentileFunction {
         Self {
             signature: Signature::variadic_any(Volatility::Immutable),
         }
+    }
+
+    /// The accumulator for values with frequencies, if the call has them.
+    fn weighted_accumulator(acc_args: &AccumulatorArgs) -> Result<Option<Box<dyn Accumulator>>> {
+        if acc_args.exprs.len() < 3 {
+            return Ok(None);
+        }
+        let (percentiles, data_type) = percentile_args(acc_args)?;
+        let distinct = acc_args.is_distinct;
+        Ok(Some(match &data_type {
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => Box::new(
+                WeightedPercentileAccumulator::<String>::new(percentiles, data_type, distinct),
+            ),
+            DataType::Interval(_) | DataType::Duration(_) => Box::new(
+                WeightedPercentileAccumulator::<i64>::new(percentiles, data_type, distinct),
+            ),
+            _ => Box::new(WeightedPercentileAccumulator::<FloatBits>::new(
+                percentiles,
+                data_type,
+                distinct,
+            )),
+        }))
     }
 }
 
@@ -103,6 +130,9 @@ impl AggregateUDFImpl for PercentileFunction {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if let Some(accumulator) = Self::weighted_accumulator(&acc_args)? {
+            return Ok(accumulator);
+        }
         let (percentiles, data_type) = percentile_args(&acc_args)?;
         let distinct = acc_args.is_distinct;
         Ok(match &data_type {
@@ -124,6 +154,9 @@ impl AggregateUDFImpl for PercentileFunction {
         &self,
         acc_args: AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
+        if let Some(accumulator) = Self::weighted_accumulator(&acc_args)? {
+            return Ok(accumulator);
+        }
         let (percentiles, data_type) = percentile_args(&acc_args)?;
         let distinct = acc_args.is_distinct;
         Ok(match &data_type {
@@ -142,8 +175,8 @@ impl AggregateUDFImpl for PercentileFunction {
         })
     }
 
-    fn groups_accumulator_supported(&self, _args: AccumulatorArgs) -> bool {
-        true
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        args.exprs.len() < 3
     }
 
     fn create_groups_accumulator(
@@ -177,7 +210,11 @@ impl AggregateUDFImpl for PercentileFunction {
 
         let values_list_type = DataType::List(Arc::new(Field::new("item", storage_type, true)));
 
-        Ok(vec![Field::new("values", values_list_type, true).into()])
+        let mut fields = vec![Field::new("values", values_list_type, true).into()];
+        if args.input_fields.len() > 2 {
+            fields.push(frequencies_state_field());
+        }
+        Ok(fields)
     }
 }
 
@@ -249,7 +286,7 @@ impl Percentiles {
 
     /// One row for each group, from the values at the percentiles of each group in turn, which
     /// are `None` for a group without values: NULL, whether the result is a value or a list.
-    /// `has_values` tells which groups have values, as a list of no percentiles does not.
+    /// `has_values` tells which groups have values. A list of no percentiles is NULL too.
     fn results<V: PercentileValue>(
         &self,
         values: Vec<Option<V>>,
@@ -259,7 +296,8 @@ impl Percentiles {
         match self {
             Percentiles::One(_) => V::to_result(values, data_type),
             Percentiles::Many(percentiles) => {
-                let nulls = NullBuffer::from_iter(has_values);
+                let nulls =
+                    NullBuffer::from_iter(has_values.map(|valid| valid && !percentiles.is_empty()));
                 let lengths = nulls
                     .iter()
                     .map(|valid| if valid { percentiles.len() } else { 0 });

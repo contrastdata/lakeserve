@@ -42,6 +42,7 @@ mod tests {
     mod cast_functions;
     mod column_groups;
     mod computed_nans;
+    mod constant_lambdas;
     mod copy_on_write;
     mod cte_names;
     mod date_arithmetic;
@@ -54,7 +55,9 @@ mod tests {
     mod function_rows;
     mod functions;
     mod functions_below_joins;
+    mod generators_over_aggregates;
     mod grouping_sets;
+    mod hexadecimal_numbers;
     mod insert;
     mod insert_partition;
     mod joined_ranges;
@@ -62,9 +65,13 @@ mod tests {
     mod lateral_joins;
     mod listing_reads;
     mod local_drop;
+    mod map_fields;
     mod materialize_index;
+    mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod percentile_frequency;
+
     mod overlay;
 
     mod modes;
@@ -72,6 +79,7 @@ mod tests {
     mod plan_approval;
     mod pruning;
     mod qualifying_groups;
+    mod range_arguments;
     mod recursive_ctes;
     mod reuse;
     mod rewrite_data_files;
@@ -87,9 +95,12 @@ mod tests {
     mod struct_comparisons;
     mod tables;
     mod temporary_view_names;
+
+    mod text_of_structs;
     mod text_readers;
     mod time_travel;
     mod try_arithmetic;
+    mod unix_time;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;

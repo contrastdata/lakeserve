@@ -660,6 +660,7 @@ impl PlanResolver<'_> {
             self.rewrite_projection::<SparkPartitionIdRewriter>(plan, projections, state)?;
         let (plan, projections) =
             self.rewrite_projection::<ExplodeRewriter>(plan, projections, state)?;
+        let projections = self.rewrite_multi_expr(projections)?;
         let (plan, projections) = self.rewrite_window_projection(plan, projections, state)?;
         let (plan, projections) =
             self.rewrite_projection::<ExistsRewriter>(plan, projections, state)?;
