@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::functions_nested::expr_fn;
-use datafusion_common::ScalarValue;
+use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::array::spark_array::SparkArray;
@@ -15,6 +15,7 @@ use super::array::coerce_array_element;
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::resolver::with_units_of;
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -33,13 +34,12 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .iter()
         .map(|[key, value]| (key.clone(), value.clone()))
         .unzip();
-    let (keys, values) = if pairs.is_empty() {
-        (keys, values)
+    let (keys, values, fields) = if pairs.is_empty() {
+        (keys, values, None)
     } else {
-        (
-            input.function_context.unify("map", keys)?.values,
-            input.function_context.unify("map", values)?.values,
-        )
+        let keys = input.function_context.unify("map", keys)?;
+        let values = input.function_context.unify("map", values)?;
+        (keys.values, values.values, Some((keys.field, values.field)))
     };
     let value_contains_null = values.iter().try_fold(false, |nullable, value| {
         Ok::<_, PlanError>(nullable || value.nullable(schema.as_ref())?)
@@ -55,7 +55,40 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         arguments: vec![keys, values],
         function_context: input.function_context,
     })?;
-    cast_map_value_nullability(expr, schema, value_contains_null)
+    let map = cast_map_value_nullability(expr, schema, value_contains_null)?;
+    match fields {
+        Some((key, value)) => with_entry_units(map, &key, &value, schema),
+        None => Ok(map),
+    }
+}
+
+/// `map` with the units of intervals that `key` and `value`, the types of its keys and values, tell.
+fn with_entry_units(
+    map: expr::Expr,
+    key: &Field,
+    value: &Field,
+    schema: &DFSchema,
+) -> PlanResult<expr::Expr> {
+    let field = map.to_field(schema)?.1;
+    let DataType::Map(entries, sorted) = field.data_type() else {
+        return Ok(map);
+    };
+    let DataType::Struct(entry) = entries.data_type() else {
+        return Ok(map);
+    };
+    let entry = entry
+        .iter()
+        .zip([key, value])
+        .map(|(field, common)| {
+            let common = common.clone().with_name(field.name());
+            common.with_nullable(field.is_nullable())
+        })
+        .collect::<Fields>();
+    let entries = entries.as_ref().clone();
+    let entries = entries.with_data_type(DataType::Struct(entry));
+    let data_type = DataType::Map(Arc::new(entries), *sorted);
+    let field = field.as_ref().clone().with_data_type(data_type);
+    Ok(with_units_of(map, field))
 }
 
 fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {

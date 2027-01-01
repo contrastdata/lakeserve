@@ -36,6 +36,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.
 
+- The difference of two dates is an `INTERVAL DAY` rather than a `BIGINT`, as in Spark: `string(DATE
+  '2020-01-03' - DATE '2020-01-01')` is `INTERVAL '2' DAY` and was `2`. `CAST(... AS INT)` and
+  `datediff` give the number of days.
+
+- What is computed from intervals keeps their units: `INTERVAL '1' DAY + INTERVAL '1' HOUR` is an
+  `INTERVAL DAY TO HOUR`, and `sum`, `max`, `coalesce`, arrays and `UNION` of `INTERVAL DAY` give
+  `INTERVAL DAY`. They were `INTERVAL DAY TO SECOND`.
+
 - The server reads its executable with 16 threads as it starts, rather than one, which network
   block storage serves several times faster. After a reboot it answered up to 0.7 s later than
   it does now on a general-purpose EBS volume.

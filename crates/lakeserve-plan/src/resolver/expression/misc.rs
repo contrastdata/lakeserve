@@ -20,8 +20,8 @@ use lakeserve_function::scalar::update_struct_field::UpdateStructField;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::attribute::find_struct_field;
+use crate::resolver::expression::{NamedExpr, with_units_of, with_units_of_value};
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -289,7 +289,7 @@ impl PlanResolver<'_> {
         let data_type = expr.get_type(schema)?;
 
         // For Maps, we support non-literal expressions as keys
-        if matches!(data_type, DataType::Map(_, _)) {
+        if let DataType::Map(entries, _) = &data_type {
             let NamedExpr {
                 name: extraction_name,
                 expr: extraction_expr,
@@ -301,6 +301,7 @@ impl PlanResolver<'_> {
             let result_name = format!("{}[{}]", name.one()?, extraction_name.one()?);
             // Use map_extract which supports dynamic keys, then extract first element
             let result_expr = array_element(map_extract(expr, extraction_expr), lit(1));
+            let result_expr = with_units_of_value(result_expr, entries);
             return Ok(NamedExpr::new(vec![result_name], result_expr));
         }
 
@@ -366,6 +367,7 @@ impl PlanResolver<'_> {
                     expr.clone(),
                     lit(ScalarValue::Int64(index.map(|x| x.saturating_add(1)))),
                 );
+                let units = field.as_ref().clone().with_nullable(true);
                 if self.config.ansi_mode {
                     let length = cast(array_length(expr.clone()), DataType::Int64);
                     let message = datafusion_fn::concat(vec![
@@ -386,9 +388,9 @@ impl PlanResolver<'_> {
                         Some(index) => expr.is_not_null().and(length.lt_eq(lit(index))),
                         None => lit(false),
                     };
-                    when(out_of_bounds, error).otherwise(element)?
+                    with_units_of(when(out_of_bounds, error).otherwise(element)?, units)
                 } else {
-                    element
+                    with_units_of(element, units)
                 }
             }
             DataType::Struct(fields) => {

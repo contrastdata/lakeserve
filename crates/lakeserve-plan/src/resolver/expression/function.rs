@@ -315,12 +315,9 @@ impl PlanResolver<'_> {
         } else {
             vec![]
         };
-
-        if !metadata.is_empty() {
-            Ok(NamedExpr::new(vec![name], func).with_metadata(metadata))
-        } else {
-            Ok(NamedExpr::new(vec![name], func))
-        }
+        NamedExpr::new(vec![name], func)
+            .with_metadata(metadata)
+            .with_interval_units(schema)
     }
 
     /// A built-in aggregate function, or else one that the server registered in the session.

@@ -18,6 +18,7 @@ use lakeserve_function::scalar::struct_function::StructFunction;
 
 use crate::collect_logical_plan;
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::{interval_units, with_interval_units};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -390,6 +391,27 @@ impl PlanResolver<'_> {
                     "[UNPIVOT_VALUE_DATA_TYPE_MISMATCH] Unpivot value columns must share a least common type, some types do not: {}",
                     types.join(", ")
                 )));
+            }
+        }
+
+        // The intervals of a value column get all the units that they have between them.
+        let mut values = values;
+        for position in 0..value_column_names.len() {
+            let mut units = None::<spec::SparkIntervalMetadata>;
+            for (_, columns) in &values {
+                let column = interval_units(&columns[position], input.schema().as_ref())?;
+                units = match (units, column) {
+                    (Some(units), Some(column)) => units.wider(column),
+                    (units, column) => units.or(column),
+                };
+            }
+            let Some(units) = units else { continue };
+            for (_, columns) in &mut values {
+                let column = columns[position].clone();
+                if interval_units(&column, input.schema().as_ref())?.is_some() {
+                    columns[position] =
+                        with_interval_units(column, units, input.schema().as_ref())?;
+                }
             }
         }
 

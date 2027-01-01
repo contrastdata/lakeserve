@@ -2109,7 +2109,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `try_add(INTERVAL '1' YEAR, INTERVAL '2' YEAR)` INTERVAL YEAR, got `try_add(INTERVAL '1-0' YEAR TO MONTH, INTERVAL '2-0' YEAR TO MONTH)` INTERVAL YEAR TO MONTH"
+        "failure": "different schema: expected `try_add(INTERVAL '1' YEAR, INTERVAL '2' YEAR)` INTERVAL YEAR, got `try_add(INTERVAL '1-0' YEAR TO MONTH, INTERVAL '2-0' YEAR TO MONTH)` INTERVAL YEAR"
       }
     },
     {
@@ -2505,7 +2505,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `try_subtract(INTERVAL '2' YEAR, INTERVAL '1' YEAR)` INTERVAL YEAR, got `try_subtract(INTERVAL '2-0' YEAR TO MONTH, INTERVAL '1-0' YEAR TO MONTH)` INTERVAL YEAR TO MONTH"
+        "failure": "different schema: expected `try_subtract(INTERVAL '2' YEAR, INTERVAL '1' YEAR)` INTERVAL YEAR, got `try_subtract(INTERVAL '2-0' YEAR TO MONTH, INTERVAL '1-0' YEAR TO MONTH)` INTERVAL YEAR"
       }
     },
     {

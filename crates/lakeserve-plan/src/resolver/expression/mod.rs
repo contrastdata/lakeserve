@@ -11,6 +11,7 @@ use lakeserve_common::stack::Deeper;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::{interval_units, with_interval_units};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
@@ -31,9 +32,10 @@ mod wildcard;
 mod window;
 
 pub(super) use coercion::{Compared, ComparedBy, Comparison};
-pub(crate) use coercion::{Unified, Widening, cast_implicitly, common_type, unify, with_units_of};
+pub(crate) use coercion::{
+    Unified, Widening, cast_implicitly, common_type, unify, with_units_of, with_units_of_value,
+};
 pub(crate) use predicate::coerce_comparison_predicate;
-pub(super) use predicate::spark_interval_metadata_for_expression;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct NamedExpr {
@@ -97,6 +99,18 @@ impl NamedExpr {
     pub fn with_metadata(mut self, metadata: Vec<(String, String)>) -> Self {
         self.metadata = metadata;
         self
+    }
+
+    /// Gives an interval its units, such as `INTERVAL DAY`, where the expressions around it and the
+    /// projection find them.
+    pub fn with_interval_units(mut self, schema: &DFSchemaRef) -> PlanResult<Self> {
+        if let Some(units) = interval_units(&self.expr, schema.as_ref())? {
+            let key = spec::SPARK_INTERVAL_METADATA_KEY;
+            self.metadata.retain(|(name, _)| name != key);
+            self.metadata.push((key.to_string(), units.to_json()?));
+            self.expr = with_interval_units(self.expr, units, schema.as_ref())?;
+        }
+        Ok(self)
     }
 }
 

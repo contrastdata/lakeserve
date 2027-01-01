@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
-use datafusion::functions::expr_fn::{coalesce, isnan};
+use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
+use datafusion::functions::expr_fn::{coalesce, isnan, round};
 use datafusion::functions_aggregate::{
     approx_distinct, array_agg, bit_and_or_xor, bool_and_or, correlation, count, covariance,
     first_last, grouping, min_max, percentile_cont, stddev, sum, variance,
@@ -66,6 +66,7 @@ use crate::function::common::{
     get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
     theta_args_with_default_lg,
 };
+use crate::function::datetime_utils::{interval_units, with_interval_units};
 use crate::function::scalar::math::string_to_double;
 use crate::function::transform_count_star_wildcard_expr;
 use crate::function::tuple_sketch::{is_sketch_key_type, key_type_error};
@@ -80,6 +81,13 @@ lazy_static! {
 }
 
 fn avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    // DataFusion's average takes no year-month intervals.
+    if let [argument] = input.arguments.as_slice()
+        && argument.get_type(input.function_context.schema)?
+            == DataType::Interval(IntervalUnit::YearMonth)
+    {
+        return try_avg(input);
+    }
     let (args, null_treatment) =
         get_arguments_and_null_treatment(input.arguments, input.ignore_nulls)?;
     let args = nulls_as_doubles(args, input.function_context.schema)?;
@@ -604,25 +612,38 @@ fn skewness(input: AggFunctionInput) -> PlanResult<expr::Expr> {
 }
 
 fn try_sum(input: AggFunctionInput) -> PlanResult<expr::Expr> {
-    let args = input.arguments;
-
-    Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: Arc::new(AggregateUDF::from(SparkTrySum::new())),
-        params: AggregateFunctionParams {
-            args,
-            distinct: input.distinct,
-            filter: input.filter,
-            order_by: input.order_by,
-            null_treatment: get_null_treatment(input.ignore_nulls),
-        },
-    }))
+    aggregate_microseconds(input, Arc::new(AggregateUDF::from(SparkTrySum::new())))
 }
 
 fn try_avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
-    let args = input.arguments;
+    aggregate_microseconds(input, Arc::new(AggregateUDF::from(TryAvgFunction::new())))
+}
 
-    Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: Arc::new(AggregateUDF::from(TryAvgFunction::new())),
+/// An aggregation of numbers by `func`, which aggregates the microseconds of day-time intervals.
+fn aggregate_microseconds(
+    input: AggFunctionInput,
+    func: Arc<AggregateUDF>,
+) -> PlanResult<expr::Expr> {
+    let interval = DataType::Duration(TimeUnit::Microsecond);
+    let schema = input.function_context.schema;
+    let is_interval = match input.arguments.as_slice() {
+        [argument] => argument.get_type(schema)? == interval,
+        _ => false,
+    };
+    // A sum has the units of the intervals, and an average has all.
+    let units = match input.arguments.as_slice() {
+        [argument] if is_interval => interval_units(argument, schema)?,
+        _ => None,
+    };
+    let has_fraction = is_interval && func.return_type(&[DataType::Int64])?.is_floating();
+    let args = if is_interval {
+        let microseconds = |argument| cast(argument, DataType::Int64);
+        input.arguments.into_iter().map(microseconds).collect()
+    } else {
+        input.arguments
+    };
+    let aggregate = expr::Expr::AggregateFunction(AggregateFunction {
+        func,
         params: AggregateFunctionParams {
             args,
             distinct: input.distinct,
@@ -630,7 +651,19 @@ fn try_avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
             order_by: input.order_by,
             null_treatment: get_null_treatment(input.ignore_nulls),
         },
-    }))
+    });
+    let aggregate = if has_fraction {
+        round(vec![aggregate])
+    } else {
+        aggregate
+    };
+    Ok(match units {
+        Some(units) if !has_fraction => {
+            with_interval_units(cast(aggregate, interval), units, schema)?
+        }
+        _ if is_interval => cast(aggregate, interval),
+        _ => aggregate,
+    })
 }
 
 fn count(input: AggFunctionInput) -> PlanResult<expr::Expr> {
