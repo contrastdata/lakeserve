@@ -435,6 +435,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.
 
+- `INSERT`, `UPDATE`, `DELETE` and `MERGE` of a missing or duplicate column, of a partition that a
+  table does not have, or of a view fail with Spark's conditions, the same for all table formats, and
+  so does time travel of a table, view or CTE without versions.
+
 - A condition guards those after it, as in Spark: `WHERE b <> 0 AND a / b > 1`, `b = 0 OR a / b > 1`
   and `s <> 'x' AND CAST(s AS INT) > 1` no longer fail for the rows that the first condition already
   decides. They failed with a division by zero or an invalid cast unless it left few rows.

@@ -17,6 +17,7 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
+use lakeserve_common_datafusion::unresolved_column::unresolved_column_message;
 use lakeserve_function::scalar::spark_cast::SparkCastMode;
 use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::append::ProducerCheckpoint;
@@ -25,6 +26,7 @@ use lakeserve_source::lakesource::LakeSource;
 use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
+use crate::resolver::command::partitions::{duplicate_partition_column, partitions_not_found};
 use crate::resolver::command::write::{
     TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget, table_not_found,
 };
@@ -320,9 +322,7 @@ impl PlanResolver<'_> {
                 .iter()
                 .any(|previous: &String| self.write_names_equal(previous, name))
             {
-                return Err(PlanError::analysis(format!(
-                    "duplicate partition column: {name}"
-                )));
+                return Err(duplicate_partition_column(name));
             }
             seen.push(name.to_string());
             let column = info
@@ -339,10 +339,12 @@ impl PlanResolver<'_> {
                         })
                 })
                 .ok_or_else(|| {
-                    PlanError::analysis(format!(
-                        "{name} is not an identity partition column of {}",
-                        info.name
-                    ))
+                    if info.format.eq_ignore_ascii_case("iceberg") {
+                        let name = quoted_name(&[name]);
+                        PlanError::condition("NON_PARTITION_COLUMN", &[("columnName", &name)])
+                    } else {
+                        partitions_not_found(&quoted_name(&[name]), &info.name)
+                    }
                 })?;
             let Some(value) = value else {
                 continue;
@@ -366,19 +368,6 @@ impl PlanResolver<'_> {
                         &input,
                         state,
                     ));
-                }
-                for name in columns.iter_mut() {
-                    let column = info
-                        .columns
-                        .iter()
-                        .find(|column| self.write_names_equal(&column.name, name.as_ref()))
-                        .ok_or_else(|| {
-                            PlanError::analysis(format!(
-                                "column not found in target table: {}",
-                                name.as_ref()
-                            ))
-                        })?;
-                    *name = column.name.clone().into();
                 }
                 Some(
                     columns
@@ -470,7 +459,7 @@ impl PlanResolver<'_> {
             Err(CatalogError::NotFound(_, _)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        match status.kind {
+        match status.kind.clone() {
             TableKind::TemporaryView {
                 source, columns, ..
             }
@@ -482,10 +471,48 @@ impl PlanResolver<'_> {
                         "PARTITION for writes to temporary views",
                     ));
                 }
-                Ok(source.map(|source| (source, columns)))
+                match source {
+                    Some(source) => Ok(Some((source, columns))),
+                    None => Err(CatalogError::expect_table("INSERT", &status, false).into()),
+                }
+            }
+            TableKind::View { .. } => {
+                Err(CatalogError::expect_table("INSERT", &status, false).into())
             }
             _ => Ok(None),
         }
+    }
+
+    /// `column_match` with the columns of a list named as those of the table are.
+    pub(super) fn resolve_column_list(
+        &self,
+        column_match: WriteColumnMatch,
+        info: &TableInfo,
+    ) -> PlanResult<WriteColumnMatch> {
+        let WriteColumnMatch::ByColumns { columns: list } = column_match else {
+            return Ok(column_match);
+        };
+        let mut columns: Vec<spec::Identifier> = Vec::with_capacity(list.len());
+        for name in list {
+            let found = info
+                .columns
+                .iter()
+                .find(|column| self.write_names_equal(&column.name, name.as_ref()));
+            let Some(column) = found else {
+                let names = info.columns.iter().map(|column| vec![column.name.clone()]);
+                let message = unresolved_column_message(&[name], names.collect());
+                return Err(PlanError::analysis(message));
+            };
+            if columns.iter().any(|other| other.as_ref() == column.name) {
+                let name = quoted_name(&[&column.name]);
+                return Err(PlanError::condition(
+                    "COLUMN_ALREADY_EXISTS",
+                    &[("columnName", &name)],
+                ));
+            }
+            columns.push(column.name.clone().into());
+        }
+        Ok(WriteColumnMatch::ByColumns { columns })
     }
 
     /// Builds the write plan for `INSERT` into a data source temporary view.
@@ -515,6 +542,7 @@ impl PlanResolver<'_> {
             bucket_by: None,
             properties: vec![],
         };
+        let column_match = self.resolve_column_list(column_match, &info)?;
         let input = self
             .rewrite_write_input(input, column_match, &info, state)
             .await?;

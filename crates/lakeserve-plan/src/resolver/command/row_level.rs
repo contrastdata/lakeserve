@@ -99,8 +99,10 @@ impl PlanResolver<'_> {
         Ok(Some((spec::ObjectName::from(base.to_vec()), options)))
     }
 
+    /// The table of `statement`, which changes some of its rows.
     pub(super) async fn resolve_row_level_target(
         &self,
+        statement: &str,
         table: &spec::ObjectName,
     ) -> PlanResult<RowLevelTarget> {
         if let [format, path] = table.parts() {
@@ -159,6 +161,7 @@ impl PlanResolver<'_> {
                 .await
                 .map_err(PlanError::from)?;
         }
+        let name = status.quoted_name();
         match status.kind {
             TableKind::Table {
                 location,
@@ -168,6 +171,11 @@ impl PlanResolver<'_> {
                 ..
             } => {
                 let normalized_format = format.to_ascii_lowercase();
+                let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                let source = registry.get_lake_source_if_supported(&normalized_format)?;
+                if source.is_none() {
+                    return Err(unsupported_operation(&name, statement));
+                }
                 let location = location.ok_or_else(|| {
                     PlanError::invalid(format!("table does not have a location: {table:?}"))
                 })?;
@@ -195,9 +203,15 @@ impl PlanResolver<'_> {
                     lakehouse_table: Some(lakehouse_table),
                 })
             }
-            _ => Err(PlanError::unsupported(
-                "row-level operations are only supported against tables",
-            )),
+            _ => Err(unsupported_operation(&name, statement)),
         }
     }
+}
+
+/// The error of `statement` for a `table`, quoted, whose rows it cannot change.
+fn unsupported_operation(table: &str, statement: &str) -> PlanError {
+    PlanError::condition(
+        "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        &[("tableName", table), ("operation", statement)],
+    )
 }

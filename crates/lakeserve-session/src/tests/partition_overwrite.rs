@@ -113,11 +113,11 @@ fn rows_are_inserted_into_the_partition_named() -> Result<()> {
             ),
             (
                 "INSERT INTO t PARTITION (id = 1) VALUES ('z', 1, 'a')",
-                "id is not an identity partition column",
+                "`id`",
             ),
             (
                 "INSERT INTO t PARTITION (p = 1, p = 2) VALUES (1, 'z', 'a')",
-                "duplicate partition column",
+                "[DUPLICATE_KEY] Found duplicate keys `p`",
             ),
         ] {
             session.assert_fails(statement, expected).await?;

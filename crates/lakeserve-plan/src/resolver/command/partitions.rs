@@ -16,6 +16,7 @@ use datafusion_expr::{
 use lakeserve_catalog::command::CatalogCommand;
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::TableKind;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -434,16 +435,9 @@ impl PlanResolver<'_> {
                     true => *field.name() == name,
                     false => field.name().eq_ignore_ascii_case(&name),
                 })
-                .ok_or_else(|| {
-                    PlanError::analysis(format!(
-                        "[PARTITIONS_NOT_FOUND] The partition(s) `{name}` cannot be found in table {}.",
-                        table.name
-                    ))
-                })?;
+                .ok_or_else(|| partitions_not_found(&quoted_name(&[&name]), &table.name))?;
             if values.iter().any(|(given, _)| given == column.name()) {
-                return Err(PlanError::analysis(format!(
-                    "[DUPLICATE_KEY] Found duplicate keys `{name}`."
-                )));
+                return Err(duplicate_partition_column(&name));
             }
             let Some(value) = value else {
                 return Err(PlanError::invalid(format!(
@@ -477,11 +471,8 @@ impl PlanResolver<'_> {
         table: &PartitionedTable,
         values: &[(String, ScalarValue)],
     ) -> PlanResult<PlanError> {
-        Ok(PlanError::analysis(format!(
-            "[PARTITIONS_NOT_FOUND] The partition(s) {} cannot be found in table {}.",
-            self.partition_text(table, values)?,
-            table.name
-        )))
+        let partition = self.partition_text(table, values)?;
+        Ok(partitions_not_found(&partition, &table.name))
     }
 
     /// `values` for a message, such as ``PARTITION (`p` = 1, `q` = a)``.
@@ -537,4 +528,17 @@ fn without_file_scheme(location: &str) -> &str {
         .strip_prefix("file://")
         .or_else(|| location.strip_prefix("file:"))
         .unwrap_or(location)
+}
+
+/// The error of a `partition` that `table`, both as messages have them, does not have.
+pub(super) fn partitions_not_found(partition: &str, table: &str) -> PlanError {
+    PlanError::condition(
+        "PARTITIONS_NOT_FOUND",
+        &[("partitionList", partition), ("tableName", table)],
+    )
+}
+
+/// The error of a `PARTITION` clause that gives a column twice.
+pub(super) fn duplicate_partition_column(name: &str) -> PlanError {
+    PlanError::condition("DUPLICATE_KEY", &[("keyColumn", &quoted_name(&[name]))])
 }
