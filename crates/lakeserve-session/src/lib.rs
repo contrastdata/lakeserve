@@ -124,6 +124,7 @@ mod tests {
     mod qualifying_groups;
     mod range_arguments;
     mod recursive_ctes;
+    mod register_table;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_manifests;

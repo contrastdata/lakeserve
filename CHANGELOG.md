@@ -1022,6 +1022,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `CALL system.rewrite_manifests` for Iceberg tables lists the files of the current snapshot in fewer,
   larger manifests, ordered by partition, so that queries read less metadata. It was refused.
 
+- `CALL system.register_table` creates an [Iceberg table](docs/iceberg.md#register_table) in a catalog
+  from its metadata file, for instance to bring back a dropped one. It was refused.
+
 - Time travel on metadata tables, as in `SELECT * FROM t.files VERSION AS OF 'audit'`. SQL rejected
   it, and the DataFrame reader ignored options such as `snapshot-id` for them.
 

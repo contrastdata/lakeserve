@@ -289,6 +289,21 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RegisterTable => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("metadata_file", string),
+                ],
+                [
+                    "current_snapshot_id",
+                    "total_records_count",
+                    "total_data_files_count",
+                ]
+                .into_iter()
+                .map(|name| LakeProcedureField::new(name, long, true))
+                .collect(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::RemoveOrphanFiles => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -354,7 +369,11 @@ impl IcebergProcedureType {
             parameters,
             output,
             access,
-            target: LakeProcedureTarget::table("table"),
+            target: match self {
+                // Its table does not exist yet.
+                Self::RegisterTable => LakeProcedureTarget::Catalog,
+                _ => LakeProcedureTarget::table("table"),
+            },
         })
     }
 

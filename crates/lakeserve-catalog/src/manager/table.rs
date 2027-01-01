@@ -32,6 +32,16 @@ impl ResolvedCatalogTableReference {
     pub fn catalog(&self) -> &str {
         &self.catalog
     }
+
+    /// The full name: the catalog, the database and the table.
+    pub fn parts(&self) -> Vec<String> {
+        let catalog = std::iter::once(self.catalog.to_string());
+        let database = Vec::<String>::from(self.database.clone());
+        catalog
+            .chain(database)
+            .chain([self.table.to_string()])
+            .collect()
+    }
 }
 
 /// What a session did to a table.

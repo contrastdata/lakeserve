@@ -9,11 +9,14 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_common::{Result, exec_err, internal_err};
 use lakeserve_physical_plan::lake_procedure::prepare_lake_procedure_execution;
-use lakeserve_source::lakeprocedure::{LakeProcedureAccess, LakeProcedureCall};
+use lakeserve_source::lakeprocedure::{
+    LakeProcedureAccess, LakeProcedureCall, LakeProcedureExecutionTarget,
+};
 
 use crate::procedure::table::ProcedureTable;
 use crate::procedure::{
-    ProcedurePlan, commit_table_stats, execute_iceberg_procedure, rewrite_data_files_output,
+    ProcedurePlan, commit_table_stats, execute_iceberg_procedure, register_table,
+    rewrite_data_files_output,
 };
 
 /// Provider-owned leaf implementation of Iceberg procedures.
@@ -296,6 +299,9 @@ impl ExecutionPlan for IcebergProcedureExec {
                 Some(table) => table,
                 None => {
                     let target = prepare_lake_procedure_execution(context.as_ref(), &call).await?;
+                    if matches!(target, LakeProcedureExecutionTarget::Catalog { .. }) {
+                        return register_table(context.as_ref(), &call).await;
+                    }
                     ProcedureTable::from_execution_target(target).await?
                 }
             };

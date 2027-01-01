@@ -21,6 +21,7 @@ pub(crate) mod expire_snapshots;
 mod logical;
 pub(crate) mod materialize_index;
 mod reachable;
+mod register_table;
 mod remove_orphan_files;
 pub(crate) mod rewrite_data_files;
 pub(crate) mod snapshot;
@@ -32,6 +33,7 @@ use arguments::{
 pub(crate) use compute_table_stats::commit_table_stats;
 use descriptor::IcebergProcedureType;
 pub(crate) use logical::{IcebergProcedureNode, ProcedurePlan};
+pub(crate) use register_table::register_table;
 pub use remove_orphan_files::{OrphanSweepStats, process_orphan_sweep_stats};
 pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
 use snapshot::{
@@ -136,9 +138,7 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     LakeProcedureAccess::MetadataCommit => None,
                 }
             }
-            LakeProcedurePlanningTarget::Catalog { .. } => {
-                return plan_err!("Iceberg system procedures require a table target");
-            }
+            LakeProcedurePlanningTarget::Catalog { .. } => None,
         };
         let implementation = LogicalPlan::Extension(Extension {
             node: Arc::new(IcebergProcedureNode::try_new(call.clone(), planned_table)?),
@@ -308,6 +308,7 @@ mod tests {
             "remove_orphan_files",
             "add_files",
             "create_changelog_view",
+            "register_table",
         ] {
             assert!(matches!(
                 source.resolve_procedure(&namespace, supported),
@@ -398,6 +399,7 @@ mod tests {
                 "expire_snapshots",
                 "add_files",
                 "ancestors_of",
+                "register_table",
                 "publish_changes",
                 "create_changelog_view",
                 "fast_forward",

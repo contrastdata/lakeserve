@@ -978,6 +978,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
 | `add_files` | `table`, `source_table`, `partition_filter`, `check_duplicate_files`, `parallelism` (first two required) | Lists existing Parquet files in the table, without moving or rewriting them. See [`add_files`](#add_files). Returns `added_files_count`, `changed_partition_count`. | Experimental |
 | `rewrite_manifests` | `table`, `use_caching`, `spec_id`, `sort_by` (all but `table` optional) | Lists the files of the current snapshot in new manifests of about `commit.manifest.target-size-bytes`, ordered by their partitions, in one `replace` snapshot. It rewrites the manifests of the partition spec `spec_id` (default the table's current one) and orders by the partition fields `sort_by` first. Files keep their sequence numbers and row IDs. With nothing to improve, it adds no snapshot. `use_caching` has no effect. Returns `rewritten_manifests_count`, `added_manifests_count`. | Experimental |
+| `register_table` | `table`, `metadata_file` | Creates `table` in the catalog from the metadata file of an Iceberg table in storage, such as one whose catalog entry was dropped. See [`register_table`](#register_table). Returns `current_snapshot_id`, `total_records_count`, `total_data_files_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
 | `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Lists or deletes old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |
 
@@ -985,8 +986,7 @@ These procedures are Not implemented:
 
 - `rewrite_position_delete_files` fails with an error pointing to Spark or the catalog's table
   optimizers.
-- `migrate`, `snapshot`, `register_table`, `compute_partition_stats` and `rewrite_table_path` are
-  rejected.
+- `migrate`, `snapshot`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
 
@@ -1054,6 +1054,23 @@ Files whose names start with `_` or `.` are left out.
 The files belong to the table from then on: once no snapshot has them,
 [snapshot expiry](#snapshot-expiry) **deletes** them. Do not add the files of another table that is
 still in use.
+
+### `register_table`
+
+```sql
+CALL glue.system.register_table(
+  table => 'sales.orders',
+  metadata_file => 's3://bucket/sales/orders/metadata/00042-5f0c.metadata.json');
+```
+
+The table continues from that file, whose last snapshot becomes the current one. Give the newest
+file: an older one leaves out what was committed after it. The database must exist, and the table
+must not. Glue, REST and in-memory catalogs can register tables. One in memory keeps only the
+location of the table and reads the newest metadata file there. An `iceberg_local` catalog finds its
+tables by their directories and refuses.
+
+Do not register a table that another catalog still has. Commits through one are not seen by the
+other, and its maintenance deletes files that the other still needs.
 
 ### `rewrite_data_files`
 
