@@ -61,7 +61,7 @@ impl ScalarUDFImpl for SparkDateTrunc {
             let value = value.to_array(args.number_rows)?;
             let data_type = args.return_field.data_type();
             let truncated = evaluate_by_name(units, data_type, |unit, rows| {
-                if !UNITS.iter().any(|known| known.eq_ignore_ascii_case(unit)) {
+                if !is_unit(unit) {
                     return Ok(new_null_array(data_type, rows.len()));
                 }
                 let unit = ScalarValue::Utf8(Some(unit.to_string()));
@@ -74,6 +74,14 @@ impl ScalarUDFImpl for SparkDateTrunc {
                 .into_array(rows.len())
             })?;
             return Ok(ColumnarValue::Array(truncated));
+        }
+        if let [ColumnarValue::Scalar(unit), _] = args.args.as_slice()
+            && let Some(unit) = unit.try_as_str()
+            && !unit.is_some_and(is_unit)
+        {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_from(
+                args.return_field.data_type(),
+            )?));
         }
         // DataFusion truncates a value with a time zone to an hour or longer in nanoseconds, which
         // fail out of 1677-2262. Time zones have constant offsets there in the zone tables (local
@@ -150,7 +158,7 @@ impl ScalarUDFImpl for SparkDateTrunc {
     }
 }
 
-/// The units of a column of them. Spark returns NULL for another one.
+/// The units that Spark knows. It returns NULL for another one.
 const UNITS: [&str; 10] = [
     "microsecond",
     "millisecond",
@@ -163,6 +171,10 @@ const UNITS: [&str; 10] = [
     "quarter",
     "year",
 ];
+
+fn is_unit(unit: &str) -> bool {
+    UNITS.iter().any(|known| known.eq_ignore_ascii_case(unit))
+}
 
 /// The units of `date_trunc` that DataFusion truncates in nanoseconds for a value with a time zone.
 #[derive(Debug, Clone, Copy)]

@@ -31,7 +31,9 @@ impl Range {
         let num_partitions = num_partitions as i128;
         let partition = partition as i128;
         let partition_start = partition * num_elements / num_partitions * step + start;
-        let partition_end = (partition + 1) * num_elements / num_partitions * step + start;
+        // The end of the last partition can be past the greatest number, which no row reaches.
+        let partition_end = ((partition + 1) * num_elements / num_partitions * step + start)
+            .clamp(i64::MIN.into(), i64::MAX.into());
         Range {
             start: partition_start as i64,
             end: partition_end as i64,
@@ -149,5 +151,25 @@ impl UserDefinedLogicalNodeCore for RangeNode {
         exprs.zero()?;
         inputs.zero()?;
         Ok(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_partitions_of_the_widest_range_have_all_of_it() {
+        let range = Range {
+            start: i64::MIN,
+            end: i64::MAX,
+            step: i64::MAX,
+        };
+        for num_partitions in 1..5 {
+            let values = (0..num_partitions)
+                .flat_map(|partition| range.partition(partition, num_partitions))
+                .collect::<Vec<_>>();
+            assert_eq!(values, [i64::MIN, -1, i64::MAX - 1]);
+        }
     }
 }

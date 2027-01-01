@@ -2,12 +2,15 @@ use std::borrow::Cow;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_common::{Result, exec_err};
-use datafusion_expr::{Expr, LogicalPlan, TableType, UserDefinedLogicalNodeCore, logical_plan};
-use lakeserve_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
+use datafusion_common::{Result, ScalarValue, exec_err, plan_datafusion_err, plan_err};
+use datafusion_expr::{
+    Expr, LogicalPlan, TableType, UserDefinedLogicalNodeCore, lit, logical_plan,
+};
+use lakeserve_common_datafusion::literal::LiteralEvaluator;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_logical_plan::range::RangeNode;
 use lakeserve_physical_plan::range::RangeExec;
 
@@ -69,34 +72,32 @@ impl RangeTableFunction {
         let evaluator = LiteralEvaluator::new();
         Self { evaluator }
     }
+
+    /// The value of a constant argument, cast to BIGINT as Spark does.
+    fn bigint(&self, argument: &Expr) -> Result<i64> {
+        let value = self.evaluator.evaluate(argument)?;
+        let from = value.data_type();
+        if from.is_numeric() || from.is_string() {
+            let cast = SparkCast::cast(lit(value), &from, &DataType::Int64, SparkCastMode::Fail)?;
+            if let ScalarValue::Int64(Some(value)) = self.evaluator.evaluate(&cast)? {
+                return Ok(value);
+            }
+        }
+        plan_err!("[UNEXPECTED_INPUT_TYPE] range requires BIGINT arguments, not {argument}")
+    }
 }
 
 impl TableFunctionImpl for RangeTableFunction {
     fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
         let args = args
             .iter()
-            .map(|x| self.evaluator.evaluate(x))
+            .map(|arg| self.bigint(arg))
             .collect::<Result<Vec<_>>>()?;
-        let (start, end, step, num_partitions) = match args.len() {
-            1 => (0, LiteralValue(&args[0]).try_to_i64()?, 1, 1),
-            2 => (
-                LiteralValue(&args[0]).try_to_i64()?,
-                LiteralValue(&args[1]).try_to_i64()?,
-                1,
-                1,
-            ),
-            3 => (
-                LiteralValue(&args[0]).try_to_i64()?,
-                LiteralValue(&args[1]).try_to_i64()?,
-                LiteralValue(&args[2]).try_to_i64()?,
-                1,
-            ),
-            4 => (
-                LiteralValue(&args[0]).try_to_i64()?,
-                LiteralValue(&args[1]).try_to_i64()?,
-                LiteralValue(&args[2]).try_to_i64()?,
-                LiteralValue(&args[3]).try_to_usize()?,
-            ),
+        let (start, end, step, num_partitions) = match args.as_slice() {
+            [end] => (0, *end, 1, 1),
+            [start, end] => (*start, *end, 1, 1),
+            [start, end, step] => (*start, *end, *step, 1),
+            [start, end, step, num_partitions] => (*start, *end, *step, *num_partitions),
             _ => {
                 return exec_err!(
                     "expected 1 to 4 arguments for range, but got {}",
@@ -104,6 +105,8 @@ impl TableFunctionImpl for RangeTableFunction {
                 );
             }
         };
+        let num_partitions = usize::try_from(num_partitions)
+            .map_err(|_| plan_datafusion_err!("the number of partitions must be greater than 0"))?;
         let node = RangeNode::try_new("id".to_string(), start, end, step, num_partitions)?;
         Ok(Arc::new(RangeTableProvider {
             node: Arc::new(node),

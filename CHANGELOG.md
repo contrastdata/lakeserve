@@ -304,6 +304,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the rows it read back from disk many times over, so that it merged few files at a time, or took
   the rows as too wide to merge and wrote them again one at a time.
 
+- `unix_seconds` and `unix_millis` round down before 1970 as well, as `CAST(ts AS BIGINT)` does:
+  `unix_seconds(TIMESTAMP '1969-12-31 23:59:59.5')` is -1, not 0. `date_trunc` with a unit that it
+  does not know is NULL instead of an error, and so are `hour(NULL)` and its kin.
+
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 
@@ -313,12 +317,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
   `spark.sql.storeAssignmentPolicy = LEGACY`.
 
+- `log` takes one argument, for the natural logarithm, and is NULL if the base is not positive.
+  `factorial` is NULL out of 0 to 20 instead of an error, and takes other numbers and strings.
+  `sign` and `signum` keep the sign of a zero.
+
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
   THEN p ELSE q END, b LIMIT 10`.
 
 - Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
   BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
+
+- A name after a map is a key: `m.a` is `m['a']`, also within structs, as in `s.m.a.x`, and in lambda
+  functions. `HAVING` takes a field of an alias, as in
+  `SELECT named_struct('x', max(a)) AS s FROM t HAVING s.x > 1`.
 
 - `mode` accepts BINARY and year-month interval values.
 
@@ -335,6 +347,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
   versions of XPath have are refused.
 
+- A generator takes the result of an aggregate function without `GROUP BY` as well, as in
+  `SELECT explode(collect_list(x)) FROM t`. Generators with several columns, such as `posexplode`
+  and `inline`, also work over groups.
+
 - One statement that nests deeply or chains many terms can no longer end the server, and with it
   every query and session on it. A condition of about 490 terms joined by `OR` or `AND`, 380
   branches of `UNION ALL`, 140 nested subqueries or 640 chained DataFrame operations overflowed a
@@ -347,6 +363,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `EXPLAIN` no longer holds the text of the plan after each step of planning, which only
   `EXPLAIN CODEGEN` shows: of 1,000 temporary views, each of which reads the one before, that took
   1 GB.
+
+- The table function `range` takes strings and any numbers, which it converts to BIGINT, and returns
+  all rows of a range that ends near the greatest BIGINT.
 
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
