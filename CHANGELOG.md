@@ -437,6 +437,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
 
+- A computed column is named after the built-in function in lower case, as in Spark, however the
+  query writes it: `SELECT SUM(a)` has the column `sum(a)` and not `SUM(a)`.
 - After a grouping ran below an `ORDER BY` with a `LIMIT`, such as `SELECT k, count(*) AS n FROM t
   GROUP BY k ORDER BY n DESC LIMIT 10`, later queries that join or group the result of the same
   grouping are planned with all its groups. They were planned as if it had only the few that could

@@ -178,6 +178,12 @@ impl PlanResolver<'_> {
         }
         let has_lambda_argument = arguments.iter().any(|x| matches!(x, expr::Expr::Lambda(_)));
 
+        // As in Spark, a column has the name that a built-in function is known by, however the
+        // query writes it.
+        let shown_name = match registered {
+            Some(_) => function_name.as_str(),
+            None => canonical_function_name.as_str(),
+        };
         if registered.is_none()
             && let Some(cast_to_type) = cast_function_type(&canonical_function_name)
         {
@@ -362,7 +368,7 @@ impl PlanResolver<'_> {
             field.name().to_string()
         } else {
             let call = service.plan_formatter().function_to_string(
-                clauses.function(&function_name),
+                clauses.function(shown_name),
                 argument_display_names.iter().map(|x| x.as_str()).collect(),
                 is_distinct,
             )?;
