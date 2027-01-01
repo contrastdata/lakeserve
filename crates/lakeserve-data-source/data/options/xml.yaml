@@ -1,0 +1,487 @@
+# References:
+#   - [1] https://spark.apache.org/docs/4.1.1/sql-data-sources-xml.html#data-source-option
+
+- key: path_glob_filter
+  description: |
+    A glob pattern to only include files with file names matching the pattern.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - path_glob_filter
+        - pathGlobFilter
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.path_glob_filter
+        - option.pathGlobFilter
+      parser: crate::options::parsers::parse_optional_string
+
+- key: row_tag
+  description: |
+    The name of the elements that are rows. It is required.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - row_tag
+        - rowTag
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.row_tag
+        - option.rowTag
+      parser: crate::options::parsers::parse_optional_string
+
+- key: sampling_ratio
+  description: |
+    Ignored: the schema is inferred from all rows, as with the default of Spark.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: false
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - sampling_ratio
+        - samplingRatio
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.sampling_ratio
+        - option.samplingRatio
+      parser: crate::options::parsers::parse_optional_string
+
+- key: exclude_attribute
+  description: |
+    Whether the attributes of elements are left out.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - exclude_attribute
+        - excludeAttribute
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.exclude_attribute
+        - option.excludeAttribute
+      parser: crate::options::parsers::parse_optional_string
+
+- key: mode
+  description: |
+    How to treat a row that is malformed: `PERMISSIVE`, `DROPMALFORMED` or `FAILFAST`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - mode
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.mode
+      parser: crate::options::parsers::parse_optional_string
+
+- key: infer_schema
+  description: |
+    Whether the types of the columns are inferred. Otherwise all values are strings.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - infer_schema
+        - inferSchema
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.infer_schema
+        - option.inferSchema
+      parser: crate::options::parsers::parse_optional_string
+
+- key: column_name_of_corrupt_record
+  description: |
+    The name of the column that takes the text of malformed rows.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - column_name_of_corrupt_record
+        - columnNameOfCorruptRecord
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.column_name_of_corrupt_record
+        - option.columnNameOfCorruptRecord
+      parser: crate::options::parsers::parse_optional_string
+
+- key: attribute_prefix
+  description: |
+    What the name of a column for an attribute starts with. The default is `_`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - attribute_prefix
+        - attributePrefix
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.attribute_prefix
+        - option.attributePrefix
+      parser: crate::options::parsers::parse_optional_string
+
+- key: value_tag
+  description: |
+    The name of the column for the text of an element that has attributes or elements. The default is
+    `_VALUE`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - value_tag
+        - valueTag
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.value_tag
+        - option.valueTag
+      parser: crate::options::parsers::parse_optional_string
+
+- key: encoding
+  description: |
+    The character set of the files. Only UTF-8 is supported.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - encoding
+        - charset
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.encoding
+        - option.charset
+      parser: crate::options::parsers::parse_optional_string
+
+- key: ignore_surrounding_spaces
+  description: |
+    Whether whitespace around values is left out, which is the default.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - ignore_surrounding_spaces
+        - ignoreSurroundingSpaces
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.ignore_surrounding_spaces
+        - option.ignoreSurroundingSpaces
+      parser: crate::options::parsers::parse_optional_string
+
+- key: row_validation_xsd_path
+  description: |
+    Not supported: a schema that rows must conform to.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: false
+  reject: XML files are not validated
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - row_validation_xsd_path
+        - rowValidationXSDPath
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.row_validation_xsd_path
+        - option.rowValidationXSDPath
+      parser: crate::options::parsers::parse_optional_string
+
+- key: ignore_namespace
+  description: |
+    Whether the prefixes of names are ignored.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - ignore_namespace
+        - ignoreNamespace
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.ignore_namespace
+        - option.ignoreNamespace
+      parser: crate::options::parsers::parse_optional_string
+
+- key: time_zone
+  description: |
+    The time zone of timestamps that have none. The default is that of the session.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - time_zone
+        - timeZone
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.time_zone
+        - option.timeZone
+      parser: crate::options::parsers::parse_optional_string
+
+- key: timestamp_format
+  description: |
+    The pattern of timestamps.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - timestamp_format
+        - timestampFormat
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.timestamp_format
+        - option.timestampFormat
+      parser: crate::options::parsers::parse_optional_string
+
+- key: timestamp_ntz_format
+  description: |
+    The pattern of timestamps without a time zone.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - timestamp_ntz_format
+        - timestampNTZFormat
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.timestamp_ntz_format
+        - option.timestampNTZFormat
+      parser: crate::options::parsers::parse_optional_string
+
+- key: date_format
+  description: |
+    The pattern of dates. The default is `yyyy-MM-dd`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - date_format
+        - dateFormat
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.date_format
+        - option.dateFormat
+      parser: crate::options::parsers::parse_optional_string
+
+- key: prefer_date
+  description: |
+    Whether only texts in the format of dates are inferred as dates, which is the default.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - prefer_date
+        - preferDate
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.prefer_date
+        - option.preferDate
+      parser: crate::options::parsers::parse_optional_string
+
+- key: prefers_decimal
+  description: |
+    Whether numbers with a fraction are inferred as decimals rather than doubles.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - prefers_decimal
+        - prefersDecimal
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.prefers_decimal
+        - option.prefersDecimal
+      parser: crate::options::parsers::parse_optional_string
+
+- key: null_value
+  description: |
+    The text that means NULL.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - null_value
+        - nullValue
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.null_value
+        - option.nullValue
+      parser: crate::options::parsers::parse_optional_string
+
+- key: multi_line
+  description: |
+    Whether a file is one document, which is the default, rather than one row in each line.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - multi_line
+        - multiLine
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.multi_line
+        - option.multiLine
+      parser: crate::options::parsers::parse_optional_string
+
+- key: single_variant_column
+  description: |
+    Not supported: the name of a VARIANT column for the whole row.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: false
+  reject: XML files are not read into a VARIANT
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - single_variant_column
+        - singleVariantColumn
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.single_variant_column
+        - option.singleVariantColumn
+      parser: crate::options::parsers::parse_optional_string

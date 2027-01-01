@@ -30,7 +30,7 @@ calling it fails as not supported.
 | [Hash functions](#hash-functions) | 7 | Stable |
 | [JSON functions](#json-functions) | 7 | Stable |
 | [CSV functions](#csv-functions) | 3 | Stable |
-| [XML functions](#xml-functions) | 11 | Stable |
+| [XML functions](#xml-functions) | 12 | Stable |
 | [URL functions](#url-functions) | 5 | Stable |
 | [Variant functions](#variant-functions) | 11 | Stable |
 | [Sketch functions](#sketch-functions) | 61 | Stable, Experimental |
@@ -222,12 +222,8 @@ absent from Spark's `SHOW FUNCTIONS` and `DESCRIBE FUNCTION` listings.
 
 ## XML functions
 
-`from_xml`, `to_xml`, `xpath`, `xpath_boolean`, `xpath_double`, `xpath_float`, `xpath_int`,
-`xpath_long`, `xpath_number`, `xpath_short`, `xpath_string`
-
-| Function | Status | Notes |
-|---|---|---|
-| `schema_of_xml` | Not implemented |  |
+`from_xml`, `schema_of_xml`, `to_xml`, `xpath`, `xpath_boolean`, `xpath_double`, `xpath_float`,
+`xpath_int`, `xpath_long`, `xpath_number`, `xpath_short`, `xpath_string`
 
 ## URL functions
 

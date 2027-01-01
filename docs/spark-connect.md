@@ -165,7 +165,7 @@ only in the DataFrame API and have no tests.
 | Show string (`show`) | Experimental | |
 | HTML string (notebook display) | Experimental | |
 | Unresolved table-valued function (`spark.tvf`) | Experimental | |
-| Parse (`spark.read.csv` or `json` of a DataFrame of strings) | Experimental | With the options of the [file readers](sql-data-sources.md). `xml` is rejected. |
+| Parse (`spark.read.csv`, `json` or `xml` of a DataFrame of strings) | Experimental | With the options of the [file readers](sql-data-sources.md). |
 | Collect metrics (`observe`) | Stable | The metrics are computed while the rows of the query flow through, in the same run, and come with the end of its result. Under a `limit` they cover the rows read until it was reached. Streaming queries are not observed. |
 | With watermark (`withWatermark`) | Not implemented | Accepted and ignored: queries are batch queries. |
 | Cached remote relation (reading a checkpoint) | Experimental | |

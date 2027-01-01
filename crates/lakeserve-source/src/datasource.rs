@@ -629,6 +629,7 @@ impl DataSourceRegistry {
             "org.apache.spark.sql.avro"
             | "org.apache.spark.sql.avro.avrofileformat"
             | "com.databricks.spark.avro" => "avro",
+            "com.databricks.spark.xml" => "xml",
             _ => &normalized,
         };
         sources

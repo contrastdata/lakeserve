@@ -2,11 +2,12 @@ use datafusion_expr::{Expr, ScalarUDF, expr};
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::xml::from_xml::SparkFromXml;
+use lakeserve_function::scalar::xml::schema_of_xml::SchemaOfXml;
 use lakeserve_function::scalar::xml::to_xml::SparkToXml;
 use lakeserve_function::scalar::xml::xpath::Xpath;
 use lakeserve_function::scalar::xml::xpath_typed::{XpathTyped, XpathTypedKind};
 
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput, require_constant};
 
 fn xpath(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -61,11 +62,24 @@ fn from_xml(
     Ok(udf.call(arguments))
 }
 
+fn schema_of_xml(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    if let Some(xml) = input.arguments.first()
+        && !xml.column_refs().is_empty()
+    {
+        return Err(PlanError::analysis(
+            "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"schema_of_xml\" due to data type mismatch: the input `xml` should be a foldable \"STRING\" expression. SQLSTATE: 42K09",
+        ));
+    }
+    require_constant("schema_of_xml", "options", input.arguments.get(1))?;
+    Ok(ScalarUDF::from(SchemaOfXml::new()).call(input.arguments))
+}
+
 pub(super) fn list_built_in_xml_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
         ("from_xml", F::custom(from_xml)),
+        ("schema_of_xml", F::custom(schema_of_xml)),
         ("to_xml", F::custom(to_xml)),
         ("xpath", F::custom(xpath)),
         (

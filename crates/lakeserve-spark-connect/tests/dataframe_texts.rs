@@ -221,3 +221,39 @@ async fn show_gives_intervals_in_their_units() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn xml_texts_are_parsed() {
+    with_client(|client| async move {
+        let format = ParseFormat::Xml;
+        let mut xml = Reader { client, format };
+        // A text is one row, whatever the name of its element.
+        let one = "'<p><a>1</a></p>'";
+        let rows = [r#"{"_b":null,"a":"1"}"#, r#"{"_b":2,"a":"x"}"#];
+        let named = [one, "'<q b=\"2\"><a>x</a></q>'"];
+        xml.reads(&named, None, &[], &rows).await;
+        let nested = ["'<r><p><a>1</a></p></r>'"];
+        let rows = [r#"{"p":{"a":1}}"#];
+        for options in [&[][..], &[("rowTag", "p"), ("multiLine", "true")]] {
+            xml.reads(&nested, None, options, &rows).await;
+        }
+
+        let broken = [one, "'<q'", "NULL", "''"];
+        let rows = [
+            r#"{"_corrupt_record":null,"a":1}"#,
+            r#"{"_corrupt_record":"<q","a":null}"#,
+            r#"{"_corrupt_record":null,"a":null}"#,
+            r#"{"_corrupt_record":"","a":null}"#,
+        ];
+        xml.reads(&broken, None, &[], &rows).await;
+        let broken = &broken[..2];
+        let rows = [r#"{"a":1}"#, r#"{"a":null}"#];
+        xml.reads(broken, Some("a INT"), &[], &rows).await;
+        let drop = [("mode", "DROPMALFORMED")];
+        xml.reads(broken, None, &drop, &rows[..1]).await;
+        let fail = [("mode", "FAILFAST")];
+        let error = "[MALFORMED_RECORD_IN_PARSING";
+        xml.refuses(&texts(broken), &fail, error).await;
+    })
+    .await;
+}

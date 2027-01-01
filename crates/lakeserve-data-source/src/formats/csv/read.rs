@@ -32,7 +32,7 @@ impl CsvReadFormat {
     fn csv_reader(&self) -> Result<&CsvFileReader> {
         match self.reader.as_ref() {
             TextFileReader::Csv(reader) => Ok(reader),
-            TextFileReader::Json(_) => internal_err!("CSV files are not read as JSON"),
+            other => internal_err!("CSV files are not read as {other:?}"),
         }
     }
 }

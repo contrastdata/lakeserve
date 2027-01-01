@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use datafusion::arrow::array::{ArrayRef, MapArray};
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Fields};
 use datafusion_common::{Result, exec_err};
 use quick_xml::escape::resolve_predefined_entity;
@@ -15,13 +15,13 @@ use quick_xml::{Reader, XmlVersion};
 
 use crate::scalar::text_columns::{Column, Struct, push_other};
 use crate::scalar::text_format::{
-    ReadMode, TextFormats, find_option_ignore_case, is_java_blank, java_number, parse_decimal,
+    ReadMode, TextFormats, TextOptions, is_java_blank, java_number, parse_decimal,
 };
 
 /// The options that say how fields are written as elements and attributes.
 pub(super) struct XmlFormat {
-    attribute_prefix: String,
-    value_tag: String,
+    pub(super) attribute_prefix: String,
+    pub(super) value_tag: String,
     null_value: Option<String>,
     trim: bool,
     ignore_namespace: bool,
@@ -29,18 +29,15 @@ pub(super) struct XmlFormat {
 }
 
 impl XmlFormat {
-    pub(super) fn try_new(options: Option<&MapArray>) -> Result<Self> {
-        let option = |key| options.and_then(|options| find_option_ignore_case(options, key));
-        let flag = |key, default| {
-            option(key).map_or(default, |value| value.trim().eq_ignore_ascii_case("true"))
-        };
+    pub(super) fn try_new(options: &TextOptions) -> Result<Self> {
+        let option = |key| options.get(key).map(str::to_string);
         let format = Self {
             attribute_prefix: option("attributePrefix").unwrap_or_else(|| "_".to_string()),
             value_tag: option("valueTag").unwrap_or_else(|| "_VALUE".to_string()),
             null_value: option("nullValue"),
-            trim: flag("ignoreSurroundingSpaces", true),
-            ignore_namespace: flag("ignoreNamespace", false),
-            exclude_attributes: flag("excludeAttribute", false),
+            trim: options.flag("ignoreSurroundingSpaces", true)?,
+            ignore_namespace: options.flag("ignoreNamespace", false)?,
+            exclude_attributes: options.flag("excludeAttribute", false)?,
         };
         if format.value_tag.is_empty() {
             return exec_err!("`valueTag` must not be empty");
@@ -51,8 +48,20 @@ impl XmlFormat {
         Ok(format)
     }
 
+    /// Whether a text means NULL.
+    pub(super) fn is_null(&self, text: &str) -> bool {
+        self.null_value.as_deref() == Some(self.trimmed(text))
+    }
+
+    fn trimmed<'t>(&self, text: &'t str) -> &'t str {
+        match self.trim {
+            true => text.trim_matches(is_java_blank),
+            false => text,
+        }
+    }
+
     /// The name of an element or attribute.
-    fn name<'n>(&self, name: QName<'n>) -> Read<&'n str> {
+    pub(super) fn name<'n>(&self, name: QName<'n>) -> Read<&'n str> {
         let name = match self.ignore_namespace {
             true => name.local_name().into_inner(),
             false => name.into_inner(),
@@ -65,18 +74,43 @@ impl XmlFormat {
             false => Err(Stop::Malformed),
         }
     }
+
+    /// Calls `f` with the name and value of each attribute of a tag.
+    pub(super) fn attributes(
+        &self,
+        tag: &BytesStart<'_>,
+        mut f: impl FnMut(&str, &str) -> Read<()>,
+    ) -> Read<()> {
+        if tag.attributes_raw().is_empty() {
+            return Ok(());
+        }
+        for attribute in tag.attributes() {
+            let attribute = attribute.map_err(|_| Stop::Malformed)?;
+            let name = self.name(attribute.key)?;
+            let value = attribute
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map_err(|_| Stop::Malformed)?;
+            if attribute.value.contains(&b'<') || !is_allowed(&value) {
+                return Err(Stop::Malformed);
+            }
+            if !self.exclude_attributes {
+                f(name, &value)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Why a document is not read to its end.
-enum Stop {
+pub(super) enum Stop {
     Malformed,
     /// A value is not of the type of its field.
     BadValue,
 }
 
-type Read<T> = std::result::Result<T, Stop>;
+pub(super) type Read<T> = std::result::Result<T, Stop>;
 
-enum Token<'a> {
+pub(super) enum Token<'a> {
     Start(BytesStart<'a>),
     /// Text between two tags, comments or instructions.
     Text(Cow<'a, str>),
@@ -84,19 +118,23 @@ enum Token<'a> {
 }
 
 #[derive(Clone)]
-struct Document<'a> {
+pub(super) struct Document<'a> {
     reader: Reader<&'a [u8]>,
     /// The event after a text.
     peeked: Option<Event<'a>>,
+    /// How many elements are open.
+    depth: usize,
+    /// Whether the root element was read.
+    rooted: bool,
 }
 
-struct Xml<'a, 'f> {
-    document: Document<'a>,
-    format: &'f XmlFormat,
-    formats: &'f TextFormats,
+pub(super) struct Xml<'a, 'f> {
+    pub(super) document: Document<'a>,
+    pub(super) format: &'f XmlFormat,
+    pub(super) formats: &'f TextFormats,
 }
 
-fn is_blank(text: &str) -> bool {
+pub(super) fn is_blank(text: &str) -> bool {
     text.trim_matches(is_java_blank).is_empty()
 }
 
@@ -107,7 +145,7 @@ fn is_allowed(text: &str) -> bool {
 }
 
 impl<'a> Document<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(super) fn new(text: &'a str) -> Self {
         let mut reader = Reader::from_str(text.strip_prefix('\u{feff}').unwrap_or(text));
         let config = reader.config_mut();
         config.expand_empty_elements = true;
@@ -115,17 +153,67 @@ impl<'a> Document<'a> {
         Self {
             reader,
             peeked: None,
+            depth: 0,
+            rooted: false,
         }
     }
 
     fn event(&mut self) -> Read<Event<'a>> {
-        match self.peeked.take() {
-            Some(event) => Ok(event),
-            None => self.reader.read_event().map_err(|_| Stop::Malformed),
+        if let Some(event) = self.peeked.take() {
+            return Ok(event);
+        }
+        let event = self.reader.read_event().map_err(|_| Stop::Malformed)?;
+        match event {
+            Event::Start(_) => self.depth += 1,
+            Event::End(_) => self.depth -= 1,
+            _ => {}
+        }
+        Ok(event)
+    }
+
+    /// Goes to the next element `row_tag`, at any depth, and returns its tag, or `None` at the end
+    /// of the document.
+    pub(super) fn next_row(
+        &mut self,
+        row_tag: &str,
+        format: &XmlFormat,
+    ) -> Read<Option<BytesStart<'a>>> {
+        loop {
+            let event = self.event()?;
+            if let Some(text) = text(&event)? {
+                if self.depth == 0 && !is_blank(&text) {
+                    return Err(Stop::Malformed);
+                }
+                continue;
+            }
+            match event {
+                Event::Start(tag) => {
+                    if self.depth == 1 && std::mem::replace(&mut self.rooted, true) {
+                        return Err(Stop::Malformed);
+                    }
+                    if format.name(tag.name())? == row_tag {
+                        return Ok(Some(tag));
+                    }
+                    format.attributes(&tag, |_, _| Ok(()))?;
+                }
+                Event::Eof if self.depth == 0 => return Ok(None),
+                Event::Eof => return Err(Stop::Malformed),
+                _ => {}
+            }
         }
     }
 
-    fn next(&mut self) -> Read<Token<'a>> {
+    /// Goes to the end of the element that was opened as the `depth`th.
+    fn leave(&mut self, depth: usize) -> Read<()> {
+        while self.depth >= depth {
+            if let Event::Eof = self.event()? {
+                return Err(Stop::Malformed);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn next(&mut self) -> Read<Token<'a>> {
         loop {
             let event = self.event()?;
             if let Some(mut text) = text(&event)? {
@@ -191,29 +279,8 @@ fn find(fields: &Fields, prefix: &str, name: &str, next: usize) -> Option<usize>
 }
 
 impl<'a> Xml<'a, '_> {
-    /// Calls `f` with the name and value of each attribute of a tag.
-    fn attributes(
-        &self,
-        tag: &BytesStart<'_>,
-        mut f: impl FnMut(&str, &str) -> Read<()>,
-    ) -> Read<()> {
-        if tag.attributes_raw().is_empty() {
-            return Ok(());
-        }
-        for attribute in tag.attributes() {
-            let attribute = attribute.map_err(|_| Stop::Malformed)?;
-            let name = self.format.name(attribute.key)?;
-            let value = attribute
-                .normalized_value(XmlVersion::Implicit1_0)
-                .map_err(|_| Stop::Malformed)?;
-            if attribute.value.contains(&b'<') || !is_allowed(&value) {
-                return Err(Stop::Malformed);
-            }
-            if !self.format.exclude_attributes {
-                f(name, &value)?;
-            }
-        }
-        Ok(())
+    fn attributes(&self, tag: &BytesStart<'_>, f: impl FnMut(&str, &str) -> Read<()>) -> Read<()> {
+        self.format.attributes(tag, f)
     }
 
     /// Reads to the end of an element, whose text and tags are written to `out`.
@@ -548,11 +615,8 @@ impl Column {
 
     /// Appends the value that `text` writes.
     fn push_xml(&mut self, text: &str, format: &XmlFormat, formats: &TextFormats) -> Read<()> {
-        let text = match format.trim {
-            true => text.trim_matches(is_java_blank),
-            false => text,
-        };
-        if format.null_value.as_deref() == Some(text) {
+        let text = format.trimmed(text);
+        if format.is_null(text) {
             self.append_null();
             return Ok(());
         }
@@ -660,45 +724,120 @@ pub(super) fn read_xml<'a>(
     formats: &TextFormats,
     mode: &ReadMode,
 ) -> Result<ArrayRef> {
-    let mut column = Column::try_new(data_type, documents.len())?;
-    if let Column::Struct(root) = &mut column {
-        root.set_corrupt_record(&mode.corrupt_record)?;
+    let mut rows = Rows::try_new(data_type, documents.len(), format, formats, mode)?;
+    for document in documents {
+        match document {
+            Some(document) => rows.read_root(document)?,
+            None => rows.root.append(false),
+        }
     }
-    for (row, document) in documents.enumerate() {
-        let Some(document) = document else {
-            column.append_null();
-            continue;
+    rows.finish()
+}
+
+/// Reads elements into the rows of a struct.
+pub(super) struct Rows<'f> {
+    root: Struct,
+    format: &'f XmlFormat,
+    formats: &'f TextFormats,
+    mode: &'f ReadMode,
+}
+
+impl<'f> Rows<'f> {
+    pub(super) fn try_new(
+        data_type: &DataType,
+        capacity: usize,
+        format: &'f XmlFormat,
+        formats: &'f TextFormats,
+        mode: &'f ReadMode,
+    ) -> Result<Self> {
+        let Column::Struct(mut root) = Column::try_new(data_type, capacity)? else {
+            return exec_err!("rows of XML are structs, not {data_type}");
         };
-        let mut xml = Xml {
-            document: Document::new(document),
+        root.set_corrupt_record(&mode.corrupt_record)?;
+        Ok(Self {
+            root,
             format,
             formats,
-        };
+            mode,
+        })
+    }
+
+    pub(super) fn finish(self) -> Result<ArrayRef> {
+        Column::Struct(self.root).finish()
+    }
+
+    fn open<'a>(&self, document: &'a str) -> Xml<'a, 'f> {
+        Xml {
+            document: Document::new(document),
+            format: self.format,
+            formats: self.formats,
+        }
+    }
+
+    /// Reads the root element of a document as a row.
+    pub(super) fn read_root(&mut self, document: &str) -> Result<()> {
+        let mut xml = self.open(document);
+        let row = self.root.valid.len();
         let result = match xml.next_entry() {
-            Ok(Some(tag)) => format
-                .name(tag.name())
-                .and_then(|_| column.read_xml(&mut xml, &tag)),
+            Ok(Some(tag)) => {
+                (self.format.name(tag.name())).and_then(|_| self.root.read_xml(&mut xml, &tag))
+            }
             _ => Err(Stop::Malformed),
         };
-        let Column::Struct(root) = &mut column else {
-            return exec_err!("`from_xml` returns structs, not {data_type}");
-        };
-        let Err(stop) = result else {
-            continue;
-        };
-        if mode.fail_fast {
+        match result {
+            Ok(()) => Ok(()),
+            Err(stop) => self.fail(row, stop, document),
+        }
+    }
+
+    /// Reads the elements `row_tag` of a document as rows. As in Spark, a document that is not well
+    /// formed ends with a row for what could not be read.
+    pub(super) fn read_rows(&mut self, document: &str, row_tag: &str) -> Result<()> {
+        let mut xml = self.open(document);
+        loop {
+            let row = self.root.valid.len();
+            let (mut stop, depth) = match xml.document.next_row(row_tag, self.format) {
+                Ok(None) => return Ok(()),
+                Ok(Some(tag)) => {
+                    let depth = xml.document.depth;
+                    match self.root.read_xml(&mut xml, &tag) {
+                        Ok(()) => continue,
+                        Err(stop) => (stop, depth),
+                    }
+                }
+                Err(stop) => (stop, 0),
+            };
+            // The rows after one with a value of another type can be read.
+            if let Stop::BadValue = stop
+                && let Err(malformed) = xml.document.leave(depth)
+            {
+                stop = malformed;
+            }
+            let ends = matches!(stop, Stop::Malformed);
+            self.fail(row, stop, document)?;
+            if ends {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Ends the row that could not be read as the mode has it.
+    fn fail(&mut self, row: usize, stop: Stop, document: &str) -> Result<()> {
+        if self.mode.fail_fast {
             return exec_err!(
                 "[MALFORMED_RECORD_IN_PARSING] Malformed records are detected in record parsing: {document}. Parse Mode: FAILFAST."
             );
         }
-        if let Stop::Malformed = stop {
-            for column in &mut root.columns {
-                column.truncate(row);
-            }
-            root.valid.truncate(row);
-            root.append(true);
+        if self.mode.drop || matches!(stop, Stop::Malformed) {
+            self.root.truncate(row);
         }
-        root.write_corrupt_record(row, document);
+        if self.mode.drop {
+            return Ok(());
+        }
+        if let Stop::Malformed = stop {
+            self.root.append(true);
+        }
+        self.root.write_corrupt_record(row, document);
+        Ok(())
     }
-    column.finish()
 }

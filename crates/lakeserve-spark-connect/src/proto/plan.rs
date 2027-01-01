@@ -941,7 +941,7 @@ impl RelationNode {
                     ParseFormat::Unspecified => spec::ParseFormat::Unspecified,
                     ParseFormat::Csv => spec::ParseFormat::Csv,
                     ParseFormat::Json => spec::ParseFormat::Json,
-                    ParseFormat::Xml => return Err(SparkError::unsupported("XML parse relation")),
+                    ParseFormat::Xml => spec::ParseFormat::Xml,
                 };
                 let schema: Option<spec::DataType> = schema.map(|x| x.try_into()).transpose()?;
                 Ok(RelationNode::Query(spec::QueryNode::Parse(spec::Parse {

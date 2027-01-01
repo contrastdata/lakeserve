@@ -2221,7 +2221,7 @@ fn from_ast_data_source(
     schema: Option<spec::Schema>,
     options: Vec<(String, String)>,
 ) -> SqlResult<spec::QueryPlan> {
-    const FILE_FORMATS: [&str; 6] = ["avro", "csv", "json", "orc", "parquet", "text"];
+    const FILE_FORMATS: [&str; 7] = ["avro", "csv", "json", "orc", "parquet", "text", "xml"];
     // The path is also kept in the options, since data sources such as
     // Python data sources read the path from the options.
     // Only the `path` option is a path source; `location` is forwarded

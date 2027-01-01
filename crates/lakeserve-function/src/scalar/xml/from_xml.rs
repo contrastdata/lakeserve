@@ -12,8 +12,9 @@ use datafusion_expr_common::signature::Volatility;
 
 use crate::functions_utils::make_scalar_function;
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, nullable, parse_ddl_schema,
+    ReadMode, SchemaReader, TextOptions, has_variant, nullable, parse_ddl_schema,
 };
+use crate::scalar::xml::infer::formats;
 use crate::scalar::xml::xml_reader::{XmlFormat, read_xml};
 
 #[cfg(test)]
@@ -119,7 +120,7 @@ impl ScalarUDFImpl for SparkFromXml {
 }
 
 /// Fails for a schema with a type that `from_xml` cannot read, as Spark does.
-fn check_schema(data_type: &DataType) -> Result<()> {
+pub(super) fn check_schema(data_type: &DataType) -> Result<()> {
     match data_type {
         DataType::Struct(fields) => fields
             .iter()
@@ -176,8 +177,8 @@ fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
     read_xml(
         as_string_array(documents)?.iter(),
         &data_type,
-        &XmlFormat::try_new(options)?,
-        &TextFormats::try_new(&text_options, session_timezone)?.or_date_format("yyyy-MM-dd"),
+        &XmlFormat::try_new(&text_options)?,
+        &formats(&text_options, session_timezone)?,
         &ReadMode::try_new(&text_options, SparkFromXml::FROM_XML_NAME)?,
     )
 }

@@ -43,7 +43,7 @@ SELECT city, sum(fare) FROM 'trips/*.parquet' GROUP BY city;
 SELECT level, count(*) FROM 'logs/2026-*.jsonl.gz' GROUP BY level;
 ```
 
-- **Formats.** `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl` and `.ndjson`, `.arrow`, `.txt`;
+- **Formats.** `.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl` and `.ndjson`, `.xml`, `.arrow`, `.txt`;
   a compression suffix such as `.gz` is passed over. JSON is one object per line. The full list
   is in [reading files by path](sql-data-sources.md#reading-files-by-path).
 - **Globs and directories.** `*`, `?`, `[abc]` and `{a,b}` match file names in a directory. A
@@ -57,7 +57,8 @@ SELECT level, count(*) FROM 'logs/2026-*.jsonl.gz' GROUP BY level;
   SELECT * FROM read_parquet('a.parquet', 'b.parquet');
   ```
 
-  `read_files`, `read_parquet`, `read_csv`, `read_json`, `read_avro` and `read_iceberg` take one or more paths,
+  `read_files`, `read_parquet`, `read_csv`, `read_json`, `read_xml`, `read_avro` and `read_iceberg`
+  take one or more paths,
   and their named arguments are the format's [read options](sql-data-sources.md).
 - **Where files are.** A path without a scheme is relative to the directory you run the command
   in. `s3://bucket/dir/` reads S3 with the credentials of the AWS environment (`AWS_PROFILE`,

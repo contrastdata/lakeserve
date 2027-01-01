@@ -496,8 +496,9 @@ async fn check_shard(shard: usize) -> Result<()> {
 }
 
 /// The errors for a column where Spark requires a constant too.
-const CONSTANT_REQUIRED: [&str; 14] = [
+const CONSTANT_REQUIRED: [&str; 15] = [
     "NON_FOLDABLE_ARGUMENT",
+    "NON_FOLDABLE_INPUT",
     "must be a foldable",
     "must be a constant",
     "must be a non-null constant string",

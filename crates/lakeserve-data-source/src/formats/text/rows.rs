@@ -70,7 +70,7 @@ impl TextRowsSource {
         let (whole_text, separator) = (reader.whole_text()?, reader.line_separator());
         let separator = separator.map(|separator| separator.as_bytes().into());
         let texts = TextSource::new(text_schema(), whole_text, separator)
-            .with_strict(matches!(reader, TextFileReader::Json(_)))
+            .with_strict(!matches!(reader, TextFileReader::Csv(_)))
             .without_marks();
         Ok(texts.into_opener(Some(batch_size), compression, object_store))
     }

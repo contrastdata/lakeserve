@@ -1,4 +1,4 @@
-//! The rows in a column of texts: `spark.read.json` and `spark.read.csv` of a DataFrame.
+//! The rows in a column of texts: `spark.read.json`, `csv` and `xml` of a DataFrame.
 
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use lakeserve_common::spec;
 use lakeserve_function::scalar::csv::CsvFileReader;
 use lakeserve_function::scalar::json::JsonFileReader;
 use lakeserve_function::scalar::text_files::{TextFileReader, TextTypes};
+use lakeserve_function::scalar::xml::XmlFileReader;
 use lakeserve_logical_plan::text_rows::TextRowsNode;
 
 use crate::error::{PlanError, PlanResult};
@@ -49,6 +50,7 @@ impl PlanResolver<'_> {
         let format = match format {
             spec::ParseFormat::Json => "json",
             spec::ParseFormat::Csv => "csv",
+            spec::ParseFormat::Xml => "xml",
             spec::ParseFormat::Unspecified => {
                 return Err(PlanError::invalid("the format to parse is unspecified"));
             }
@@ -60,9 +62,18 @@ impl PlanResolver<'_> {
 
         // Each text stands by itself, even where a quoted value of it is open at its end.
         options.retain(|(name, _)| !name.eq_ignore_ascii_case("multiLine"));
+        if format == "xml" {
+            options.push(("multiLine".to_string(), "false".to_string()));
+            // A text is one row, whatever the name of its element.
+            let is_row_tag = |(name, _): &(String, String)| name.eq_ignore_ascii_case("rowTag");
+            if !options.iter().any(is_row_tag) {
+                options.push(("rowTag".to_string(), "ROW".to_string()));
+            }
+        }
         let timezone = Arc::clone(&self.config.session_timezone);
         let reader = Arc::new(TextFileReader::try_new(format, options, timezone)?);
-        // JSON that is NULL is an object without fields, and a NULL line of CSV has no record.
+        // JSON that is NULL is an object without fields, XML an element without any, and a NULL line
+        // of CSV has no record.
         let (absent, schema, header) = match reader.as_ref() {
             TextFileReader::Json(reader) => {
                 let schema = match schema {
@@ -85,6 +96,13 @@ impl PlanResolver<'_> {
                     reader.check_header(header, &schema)?;
                 }
                 ("", schema, header)
+            }
+            TextFileReader::Xml(reader) => {
+                let schema = match schema {
+                    Some(schema) => schema,
+                    None => self.infer_xml(reader, input.clone()).await?,
+                };
+                ("<ROW/>", schema, None)
             }
         };
         let text = coalesce(vec![cast_expr(text, DataType::Utf8), lit(absent)]);
@@ -128,6 +146,12 @@ impl PlanResolver<'_> {
         reader: &JsonFileReader,
         texts: LogicalPlan,
     ) -> PlanResult<SchemaRef> {
+        let schema = Arc::new(reader.infer()?);
+        let types = self.read_types(schema.types_of(usize::MAX), texts).await?;
+        Ok(Arc::new(Schema::new(schema.finish(vec![types])?)))
+    }
+
+    async fn infer_xml(&self, reader: &XmlFileReader, texts: LogicalPlan) -> PlanResult<SchemaRef> {
         let schema = Arc::new(reader.infer()?);
         let types = self.read_types(schema.types_of(usize::MAX), texts).await?;
         Ok(Arc::new(Schema::new(schema.finish(vec![types])?)))

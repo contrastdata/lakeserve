@@ -33,13 +33,13 @@ glob, on the local file system or S3 (see [where files are read from](#where-fil
 |---|---|---|
 | A path in quotes, whose extension names the format | `SELECT * FROM 'data/*.parquet'` | Experimental |
 | `read_files(path, ...)`, with the format from `format => '...'` or the extension | `read_files('data/', format => 'json')` | Experimental |
-| `read_parquet`, `read_csv`, `read_json`, `read_avro`, `read_iceberg` | `read_csv('a.csv', 'b.csv', header => false)` | Experimental |
+| `read_parquet`, `read_csv`, `read_json`, `read_xml`, `read_avro`, `read_iceberg` | `read_csv('a.csv', 'b.csv', header => false)` | Experimental |
 | ``<format>.`path` `` | ``SELECT * FROM csv.`data/a.csv` `` | Stable |
 
 - The extension names the format: `.parquet` and `.pq` Parquet, `.csv` CSV, `.tsv` CSV separated by
-  tabs, `.json`, `.jsonl` and `.ndjson` JSON, `.avro` Avro, `.arrow`, `.feather` and `.ipc` Arrow,
-  and `.txt`, `.text` and `.log` text. A compression suffix such as `.gz` is passed over
-  (`events.csv.gz` is CSV). A path without one of these, such as a directory, needs
+  tabs, `.json`, `.jsonl` and `.ndjson` JSON, `.xml` XML, `.avro` Avro, `.arrow`, `.feather` and
+  `.ipc` Arrow, and `.txt`, `.text` and `.log` text. A compression suffix such as `.gz` is passed
+  over (`events.csv.gz` is CSV). A path without one of these, such as a directory, needs
   `read_files(path, format => '...')`.
 - Each further string argument is another path. Named arguments (`key => value`) are the format's
   read options below, with constant values, and `schema => 'id INT, name STRING'` gives the columns
@@ -55,6 +55,7 @@ glob, on the local file system or S3 (see [where files are read from](#where-fil
 | `parquet` | Yes | Yes | Stable |
 | `csv` | Yes | Yes | Stable |
 | `json` | Yes | Yes, newline-delimited | Experimental |
+| `xml` | Yes | No (error) | Experimental |
 | `text` | Yes | Yes | Stable |
 | `binaryFile` | Yes | No (error) | Stable |
 | `avro` | Yes | Yes | Experimental |
@@ -387,6 +388,48 @@ These options are accepted and ignored.
 | `enableDateTimeParsingFallback` (`enable_date_time_parsing_fallback`) | Read | Legacy date and timestamp parsing. | Not implemented |
 | `samplingRatio` (`sampling_ratio`) | Read | Fraction of records used for inference. | Not implemented |
 | `useUnsafeRow` (`use_unsafe_row`) | Read | Spark-internal row representation. | Not implemented |
+
+## XML
+
+Reads XML files, or `com.databricks.spark.xml`, which is another name of the format. It cannot write
+them. Compressed files are recognized as for CSV.
+
+```python
+spark.read.xml("s3://bucket/books/", rowTag="book")
+```
+
+Each element with the name in `rowTag` is a row. Its attributes and the elements in it are columns,
+and an element that repeats is an array. A document that is malformed has its rows up to there and
+one with its text in `_corrupt_record`; a value that is not of the type of its column spoils only
+its own row.
+
+Without a schema, all files are read for the types of the columns first, which are in the order of
+their names.
+
+| Property | Default | Meaning | Status |
+|---|---|---|---|
+| `rowTag` (`row_tag`) | required | The name of the elements that are rows, at any depth of the document. | Experimental |
+| `multiLine` (`multi_line`) | `true` | Reads each file as one document. If `false`, each line is a document with one row, its root element, whatever its name. | Experimental |
+| `inferSchema` (`infer_schema`) | `true` | Infers the types of the columns. If `false`, all values are strings. | Experimental |
+| `attributePrefix` (`attribute_prefix`) | `_` | What the name of a column for an attribute starts with. | Experimental |
+| `valueTag` (`value_tag`) | `_VALUE` | The column for the text of an element that has attributes or elements too. | Experimental |
+| `excludeAttribute` (`exclude_attribute`) | `false` | Leaves attributes out. | Experimental |
+| `ignoreNamespace` (`ignore_namespace`) | `false` | Ignores the prefixes of names. | Experimental |
+| `ignoreSurroundingSpaces` (`ignore_surrounding_spaces`) | `true` | Leaves out whitespace around values. | Experimental |
+| `nullValue` (`null_value`) | none | The text that is read as NULL. | Experimental |
+| `mode` | `PERMISSIVE` | For malformed rows, as for [JSON](#json). | Experimental |
+| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | `_corrupt_record` | The column for the text of such rows, if the schema has it. An inferred schema has it when a document is malformed. | Experimental |
+| `prefersDecimal` (`prefers_decimal`) | `false` | Infers numbers with a fraction as decimals. | Experimental |
+| `preferDate` (`prefer_date`) | `true` | Infers only texts in the format of dates as dates, rather than timestamps too. | Experimental |
+| `dateFormat` (`date_format`) | `yyyy-MM-dd` | Date pattern. | Experimental |
+| `timestampFormat` (`timestamp_format`) | as in a cast | Timestamp pattern. | Experimental |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | as in a cast | Pattern of timestamps without time zone. | Experimental |
+| `timeZone` (`time_zone`) | of the session | The time zone of timestamps that do not name one. | Experimental |
+| `encoding` (`charset`) | `UTF-8` | Character set of the files. Any other than UTF-8 is an error. | Experimental |
+| `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Experimental |
+| `samplingRatio` (`sampling_ratio`) | `1.0` | Fraction of rows used for inference. | Not implemented |
+| `rowValidationXSDPath` (`row_validation_xsd_path`) | none | A schema that rows must conform to. It is an error. | Not implemented |
+| `singleVariantColumn` (`single_variant_column`) | none | A VARIANT column for the whole row. It is an error. | Not implemented |
 
 ## Text
 

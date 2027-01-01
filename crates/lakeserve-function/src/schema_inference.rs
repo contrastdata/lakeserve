@@ -1,3 +1,5 @@
+use crate::scalar::text_format::MAX_DECIMAL_PRECISION;
+
 /// A recursively inferred schema before it is rendered as a Spark type string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InferredType {
@@ -39,6 +41,38 @@ impl InferredType {
         }
     }
 
+    /// Writes the type as a Spark DDL string, or returns `None` for a type that Spark drops: a
+    /// struct without fields and an array of them, and with `drop_nulls` one that only has NULLs.
+    pub(crate) fn ddl(&self, drop_nulls: bool) -> Option<String> {
+        Some(match self {
+            InferredType::Null if drop_nulls => return None,
+            InferredType::Null | InferredType::String => "STRING".to_string(),
+            InferredType::Boolean => "BOOLEAN".to_string(),
+            InferredType::Long => "BIGINT".to_string(),
+            InferredType::Float => "FLOAT".to_string(),
+            InferredType::Decimal(p, s) => format!("DECIMAL({p},{s})"),
+            InferredType::Double => "DOUBLE".to_string(),
+            InferredType::Binary => "BINARY".to_string(),
+            InferredType::Date => "DATE".to_string(),
+            InferredType::Timestamp => "TIMESTAMP".to_string(),
+            InferredType::TimestampNtz => "TIMESTAMP_NTZ".to_string(),
+            InferredType::Array(element) => format!("ARRAY<{}>", element.ddl(drop_nulls)?),
+            InferredType::Struct(fields) => {
+                let fields = fields.iter().filter(|(name, _)| !name.is_empty());
+                let fields: Vec<_> = fields
+                    .filter_map(|(name, t)| {
+                        Some(format!("{}: {}", quote_if_needed(name), t.ddl(drop_nulls)?))
+                    })
+                    .collect();
+                if fields.is_empty() {
+                    return None;
+                }
+                format!("STRUCT<{}>", fields.join(", "))
+            }
+            InferredType::Variant => "VARIANT".to_string(),
+        })
+    }
+
     pub(crate) fn estimated_size(&self) -> usize {
         match self {
             InferredType::Array(element) => {
@@ -75,4 +109,34 @@ fn merge_fields(
         }
     }
     merged
+}
+
+/// Merges two decimal types by keeping enough integer digits and scale to
+/// hold both, falling back to `DOUBLE` when the maximum precision is
+/// exceeded, as Spark does for JSON and XML.
+pub(crate) fn merge_decimals(p1: u8, s1: u8, p2: u8, s2: u8) -> InferredType {
+    let integer_digits = (p1 - s1).max(p2 - s2);
+    let scale = s1.max(s2);
+    if i64::from(integer_digits + scale) > MAX_DECIMAL_PRECISION {
+        InferredType::Double
+    } else {
+        InferredType::Decimal(integer_digits + scale, scale)
+    }
+}
+
+/// Quotes a field name with backticks unless it is a valid identifier,
+/// mirroring Spark's `quoteIfNeeded`.
+fn quote_if_needed(name: &str) -> String {
+    let mut chars = name.chars();
+    let valid = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    };
+    if valid {
+        name.to_string()
+    } else {
+        format!("`{}`", name.replace('`', "``"))
+    }
 }

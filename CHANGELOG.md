@@ -1114,6 +1114,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `PIVOT` and `UNPIVOT` after an alias, as in `FROM (SELECT ...) t PIVOT (...)`, and after a join,
   which they then take as a whole. They were syntax errors.
 
+- XML files are read as in Spark: `spark.read.xml(path, rowTag="book")`, `read_xml`, and tables and
+  views `USING xml`, with an inferred schema or a given one and Spark's
+  [options](docs/sql-data-sources.md#xml). `spark.read.xml` also reads a DataFrame of strings, and
+  `schema_of_xml` gives the schema of a text.
 - `WITH ('key' = 'value', ...)` after the name of a table gives options to one read or insert, as in
   Spark: ``SELECT * FROM csv.`data.csv` WITH ('header' = 'true')`` or
   `INSERT OVERWRITE t WITH ('overwrite-mode' = 'dynamic') VALUES (1)`. A property or option given twice

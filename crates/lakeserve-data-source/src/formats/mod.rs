@@ -6,3 +6,4 @@ pub mod json;
 pub mod noop;
 pub mod parquet;
 pub mod text;
+pub mod xml;
