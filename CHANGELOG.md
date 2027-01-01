@@ -612,6 +612,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `date_trunc`, `sha2`, `encode`, `decode` and `variant_get` accept a column for the unit, length,
   character set or path. `sha2` with another length is NULL.
 
+- `DataFrame.replace` compares numbers as Spark does: `replace(1.5, 9)` also replaced every 1 in columns
+  of integers. Replacing NaN, or a number that a column cannot hold, no longer fails, and
+  `replace` and `fillna` cast the new value as `CAST` does.
+
 - One value that `try_to_binary` could not read made it return NULL for every row of its batch.
 
 - `to_number` and `try_to_number` check the text against the format as Spark does, and return the

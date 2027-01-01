@@ -3,9 +3,9 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::DataType;
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
-    Expr, ExprSchemable, Filter, LogicalPlan, Projection, TryCast, cast, col, is_false, lit, when,
+    Expr, ExprSchemable, Filter, LogicalPlan, Projection, cast, col, is_false, lit, when,
 };
-use datafusion_functions::expr_fn::isnan;
+use datafusion_functions::expr_fn::{coalesce, isnan};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
@@ -74,13 +74,15 @@ impl PlanResolver<'_> {
                 let expr = if let Some(value) = value {
                     let value_type = value.get_type(schema)?;
                     if self.can_cast_fill_na_types(&value_type, field.data_type()) {
-                        let value =
-                            Expr::TryCast(TryCast::new(Box::new(value), field.data_type().clone()));
-                        let is_null_or_nan = column_expr
-                            .clone()
-                            .is_null()
-                            .or(self.is_nan_float(column_expr.clone(), field.data_type()));
-                        when(is_null_or_nan, value).otherwise(column_expr)?
+                        let value = self.cast_literal(value, field.data_type())?;
+                        let filled = coalesce(vec![column_expr.clone(), value.clone()]);
+                        match field.data_type().is_floating() {
+                            true => {
+                                let is_nan = self.is_nan_float(column_expr, field.data_type());
+                                when(is_nan, value).otherwise(filled)?
+                            }
+                            false => filled,
+                        }
                     } else {
                         column_expr
                     }
@@ -106,7 +108,6 @@ impl PlanResolver<'_> {
             (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8 | DataType::LargeUtf8) => true,
             (DataType::Null, _) => true,
             (_, DataType::Null) => true,
-            // Only care about checking numeric types because we do TryCast.
             (_, _) => from_type.is_numeric() && to_type.is_numeric(),
         }
     }

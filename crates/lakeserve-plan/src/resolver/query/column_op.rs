@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion_common::Column;
+use arrow::datatypes::{DataType, Field};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::{
     Expr, ExprSchemable, LogicalPlan, Projection, UNNAMED_TABLE, cast, col, lit,
 };
 use indexmap::IndexMap;
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
+use lakeserve_function::scalar::spark_cast::SparkCastMode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -263,6 +266,42 @@ impl PlanResolver<'_> {
         Self::projection_reusing_input_fields(expr, input)
     }
 
+    /// Whether `column` has the value `replaced`. Spark compares numbers of different types as
+    /// doubles, so that 1.5 is not the 1 of a column of integers.
+    fn equals_replaced(
+        &self,
+        column: Expr,
+        replaced: &Expr,
+        schema: &DFSchemaRef,
+    ) -> PlanResult<Expr> {
+        let column_type = column.get_type(schema)?;
+        let common = match replaced.get_type(schema)? {
+            replaced if replaced == column_type => column_type.clone(),
+            replaced if replaced.is_integer() && column_type.is_integer() => DataType::Int64,
+            replaced if replaced.is_numeric() => DataType::Float64,
+            _ => column_type.clone(),
+        };
+        let column = match common == column_type {
+            true => column,
+            false => cast(column, common.clone()),
+        };
+        Ok(column.eq(self.cast_literal(replaced.clone(), &common)?))
+    }
+
+    /// The constant `value` as a value of `data_type`, which a cast in SQL gives.
+    pub(super) fn cast_literal(&self, value: Expr, data_type: &DataType) -> PlanResult<Expr> {
+        let schema: DFSchemaRef = Arc::new(DFSchema::empty());
+        match value.get_type(&schema)? {
+            given if given == *data_type => return Ok(value),
+            DataType::Null => return Ok(lit(ScalarValue::try_from(data_type)?)),
+            _ => {}
+        }
+        let to = Field::new("value", data_type.clone(), true);
+        let mode = SparkCastMode::new(self.config.ansi_mode);
+        let value = self.cast_explicitly(value, &to, mode, &schema)?;
+        Ok(lit(LiteralEvaluator::new().evaluate(&value)?))
+    }
+
     pub(super) async fn resolve_query_replace(
         &self,
         input: spec::QueryPlan,
@@ -330,15 +369,16 @@ impl PlanResolver<'_> {
                             old.get_type(schema).is_ok_and(|old_type| {
                                 old_type.is_null()
                                     || (old_type.is_numeric() && column_type.is_numeric())
+                                    || (old_type.is_string() && column_type.is_string())
                                     || (old_type == *column_type)
                             })
                         })
                         .map(|(old, new)| {
-                            let old = cast(old.clone(), column_type.clone());
-                            let new = cast(new.clone(), column_type.clone());
-                            (Box::new(column_expr.clone().eq(old)), Box::new(new))
+                            let matches = self.equals_replaced(column_expr.clone(), old, schema)?;
+                            let new = self.cast_literal(new.clone(), column_type)?;
+                            Ok((Box::new(matches), Box::new(new)))
                         })
-                        .collect::<Vec<_>>();
+                        .collect::<PlanResult<Vec<_>>>()?;
 
                     if when_then_expr.is_empty() {
                         column_expr
