@@ -118,8 +118,11 @@ as a user whose file access is limited to what clients may see and change.
   `[^abc]`, `{a,b}`). Names starting with `.`, or with `_` and no `=`, are skipped, except
   `_metadata` and `_common_metadata`.
 - Schema, compression and partition columns are inferred from at most the first 10 non-empty
-  files under each path. `key=value` directories become partition columns, typed as strings
-  unless a user-supplied schema says otherwise.
+  files under each path.
+- `key=value` directories become partition columns. Without a user-supplied schema, a column gets
+  the type that all its values have, as in Spark: `INT`, `BIGINT`, `DECIMAL` for greater integers,
+  `DOUBLE`, `DATE` or `TIMESTAMP`, and otherwise `STRING`. With
+  `spark.sql.sources.partitionColumnTypeInference.enabled=false` it is always a `STRING`.
 - A user-supplied schema matches file columns case-insensitively unless the session is
   case-sensitive.
 - A write takes exactly one path, without a glob, and writes a directory of files. `partitionBy`

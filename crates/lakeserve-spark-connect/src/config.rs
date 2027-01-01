@@ -238,7 +238,7 @@ const ICEBERG_SNAPSHOT_PROPERTY: &str = "spark.sql.iceberg.snapshot-property.";
 pub const EXACT_SPARK_COMPATIBILITY: &str = "spark.lakeserve.sql.exactSparkCompatibility";
 
 /// The Spark settings that Lakeserve reads as booleans, with [`parse_bool`].
-const BOOLEAN_KEYS: [&str; 11] = [
+const BOOLEAN_KEYS: [&str; 12] = [
     SparkConfigKey::SPARK_SQL_EXECUTION_ARROW_USE_LARGE_VAR_TYPES,
     SparkConfigKey::SPARK_SQL_ANSI_ENABLED,
     SparkConfigKey::SPARK_SQL_LEGACY_TYPE_COERCION_DATETIME_TO_STRING_ENABLED,
@@ -248,6 +248,7 @@ const BOOLEAN_KEYS: [&str; 11] = [
     SparkConfigKey::SPARK_SQL_GROUP_BY_ORDINAL,
     SparkConfigKey::SPARK_SQL_ORDER_BY_ORDINAL,
     SparkConfigKey::SPARK_SQL_CASE_SENSITIVE,
+    SparkConfigKey::SPARK_SQL_SOURCES_PARTITION_COLUMN_TYPE_INFERENCE_ENABLED,
     SparkConfigKey::SPARK_SQL_LEGACY_ALLOW_PARAMETERLESS_COUNT,
     SparkConfigKey::SPARK_SQL_LEGACY_SIZE_OF_NULL,
 ];
@@ -530,6 +531,13 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
         }
         if let Some(value) = read(config, SparkConfigKey::SPARK_SQL_CASE_SENSITIVE, parse_bool) {
             output.case_sensitive = value;
+        }
+        if let Some(value) = read(
+            config,
+            SparkConfigKey::SPARK_SQL_SOURCES_PARTITION_COLUMN_TYPE_INFERENCE_ENABLED,
+            parse_bool,
+        ) {
+            output.infer_partition_types = value;
         }
 
         if let Some(value) = read(

@@ -58,6 +58,9 @@ pub struct PlanConfig {
     /// Whether identifiers (e.g. column names) are matched case-sensitively.
     /// Spark defaults to case-insensitive matching (`spark.sql.caseSensitive=false`).
     pub case_sensitive: bool,
+    /// Whether a partition column of files read by their path gets a type after its values
+    /// (`spark.sql.sources.partitionColumnTypeInference.enabled`), and is not just a string.
+    pub infer_partition_types: bool,
     pub group_by_aliases: bool,
     pub group_by_ordinal: bool,
     pub order_by_ordinal: bool,
@@ -144,6 +147,7 @@ impl Default for PlanConfig {
             map_key_dedup_policy: MapKeyDedupPolicy::Exception,
             cross_join_enabled: true,
             case_sensitive: false,
+            infer_partition_types: true,
             group_by_aliases: true,
             group_by_ordinal: true,
             order_by_ordinal: true,

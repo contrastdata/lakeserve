@@ -120,7 +120,7 @@ impl PlanResolver<'_> {
                             bucket_by: None,
                             sort_order: vec![],
                             options: vec![],
-                            read_case_sensitive: self.config.case_sensitive,
+                            settings: self.read_settings(),
                         },
                     )
                     .await?;

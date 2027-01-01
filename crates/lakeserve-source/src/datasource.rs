@@ -210,12 +210,35 @@ pub struct SourceInfo {
     /// The layers of options for the data source.
     /// A later layer can override earlier ones.
     pub options: Vec<OptionLayer>,
+    pub settings: ReadSettings,
+}
+
+/// What the settings of a session say of its reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadSettings {
     /// Whether reads match the requested columns case-sensitively against the
     /// physical file schema. Spark defaults to case-insensitive matching
     /// (`spark.sql.caseSensitive=false`). This only affects formats that
     /// reconcile a requested schema against files on read (e.g. Parquet); it is
     /// inert for formats that resolve their schema from metadata.
-    pub read_case_sensitive: bool,
+    pub case_sensitive: bool,
+    /// Whether a partition column that only directories name, such as `p=1`, gets a type that
+    /// all its values have (`spark.sql.sources.partitionColumnTypeInference.enabled`). It is a
+    /// string otherwise.
+    pub infer_partition_types: bool,
+    /// Whether the text of a timestamp without a time zone stands for one of that type
+    /// (`spark.sql.timestampType=TIMESTAMP_NTZ`), and not for one in the session's time zone.
+    pub infer_timestamp_ntz: bool,
+}
+
+impl Default for ReadSettings {
+    fn default() -> Self {
+        Self {
+            case_sensitive: false,
+            infer_partition_types: true,
+            infer_timestamp_ntz: false,
+        }
+    }
 }
 
 impl SourceInfo {

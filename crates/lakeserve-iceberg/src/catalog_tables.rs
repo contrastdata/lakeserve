@@ -148,7 +148,7 @@ pub async fn load_iceberg_table(ctx: &SessionContext, table: &[String]) -> Resul
         bucket_by: None,
         sort_order: vec![],
         options: vec![OptionLayer::TablePropertyList { items: properties }],
-        read_case_sensitive: false,
+        settings: Default::default(),
     };
     let state = ctx.state();
     let session: &dyn Session = &state;

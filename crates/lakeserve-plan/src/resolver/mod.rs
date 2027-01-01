@@ -3,9 +3,9 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, TableSchemaVersion};
-use lakeserve_source::datasource::OptionLayer;
+use lakeserve_source::datasource::{OptionLayer, ReadSettings};
 
-use crate::config::PlanConfig;
+use crate::config::{DefaultTimestampType, PlanConfig};
 
 mod command;
 mod constraint;
@@ -48,6 +48,17 @@ impl<'a> PlanResolver<'a> {
             ctx,
             config,
             buffered_target: None,
+        }
+    }
+
+    fn read_settings(&self) -> ReadSettings {
+        ReadSettings {
+            case_sensitive: self.config.case_sensitive,
+            infer_partition_types: self.config.infer_partition_types,
+            infer_timestamp_ntz: matches!(
+                self.config.default_timestamp_type,
+                DefaultTimestampType::TimestampNtz
+            ),
         }
     }
 

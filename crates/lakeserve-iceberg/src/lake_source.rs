@@ -1989,7 +1989,7 @@ async fn resolve_iceberg_read(
         bucket_by: _,
         sort_order: _,
         options,
-        read_case_sensitive: _,
+        settings: _,
     } = info;
 
     match read_purpose {

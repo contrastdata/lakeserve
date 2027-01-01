@@ -237,7 +237,7 @@ impl PlanResolver<'_> {
             options: vec![OptionLayer::TablePropertyList {
                 items: target.properties.clone(),
             }],
-            read_case_sensitive: self.config.case_sensitive,
+            settings: self.read_settings(),
         };
         self.append_source(target)?
             .producer_checkpoint(&self.ctx.state(), info, producer)

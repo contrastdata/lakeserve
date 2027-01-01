@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- A partition column of files read by their path has the type of its values, as in Spark: `day` is a
+  DATE in `day=2024-01-02`, and `n` an INT in `n=1`, so that `ORDER BY n` and `n + 1` work as for a
+  stored column. They were strings. `spark.sql.sources.partitionColumnTypeInference.enabled=false`
+  gives strings, as does a schema that says so. Tables keep the types they were created with.
+
 - [Table maintenance](docs/maintenance.md#when-it-looks-at-a-table) first looks at its tables 60
   seconds after a server starts, so that a compaction does not compete with the first queries. A
   table whose small files slow or refuse inserts is still looked at sooner. Set

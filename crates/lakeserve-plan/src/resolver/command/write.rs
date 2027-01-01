@@ -779,7 +779,7 @@ impl PlanResolver<'_> {
                         options: vec![OptionLayer::TablePropertyList {
                             items: properties.to_vec(),
                         }],
-                        read_case_sensitive: self.config.case_sensitive,
+                        settings: self.read_settings(),
                     };
                     if let Some(lake_source) = registry
                         .get_lake_source_if_supported(&format)

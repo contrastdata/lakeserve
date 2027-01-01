@@ -16,7 +16,7 @@ use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::catalog::{LakehouseFormat, LakehouseOperation, TableKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
+use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, ReadSettings, SourceInfo};
 use lakeserve_source::lakeprocedure::{
     LakeProcedureAccess, LakeProcedureCall, LakeProcedureExecutionTarget, LakeProcedureResolution,
     LakeProcedureRootPlacement, LakeProcedureTableTarget, LakeProcedureTarget,
@@ -294,7 +294,10 @@ async fn prepare_table_target(
         bucket_by: None,
         sort_order: vec![],
         options: vec![OptionLayer::TablePropertyList { items: properties }],
-        read_case_sensitive: true,
+        settings: ReadSettings {
+            case_sensitive: true,
+            ..Default::default()
+        },
     })))
 }
 

@@ -290,10 +290,12 @@ pub fn infer_partitions(files: &[ListingFileSample<'_>]) -> Result<Vec<String>> 
 /// `listing_table_hive_default_partition_name` (`__HIVE_DEFAULT_PARTITION__`) is read as NULL.
 /// A non-nullable field would let the optimizer fold `x IS NULL` to an empty relation and
 /// count NULL rows as values.
-pub fn inferred_partition_fields(names: impl IntoIterator<Item = String>) -> Vec<FieldRef> {
-    names
+pub fn inferred_partition_fields(
+    columns: impl IntoIterator<Item = (String, DataType)>,
+) -> Vec<FieldRef> {
+    columns
         .into_iter()
-        .map(|name| Arc::new(Field::new(name, DataType::Utf8, true)))
+        .map(|(name, data_type)| Arc::new(Field::new(name, data_type, true)))
         .collect()
 }
 
@@ -534,7 +536,8 @@ mod tests {
 
     #[test]
     fn test_inferred_partition_fields_are_nullable() {
-        let fields = inferred_partition_fields(["x".to_string(), "y".to_string()]);
+        let fields =
+            inferred_partition_fields(["x", "y"].map(|name| (name.to_string(), DataType::Utf8)));
         assert_eq!(fields.len(), 2);
         for field in fields {
             assert!(field.is_nullable());

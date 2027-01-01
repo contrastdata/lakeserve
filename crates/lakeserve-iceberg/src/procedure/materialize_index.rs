@@ -136,7 +136,7 @@ pub(super) async fn plan(
         );
     }
     let verify = optional_bool(invocation, "verify")?.unwrap_or(false);
-    let case_sensitive = info.read_case_sensitive;
+    let case_sensitive = info.settings.case_sensitive;
     let (table, _) = load_iceberg_read_table(session, info, IcebergReadPurpose::DataScan).await?;
     let metadata = table.metadata();
     let Some(uuid) = metadata
