@@ -953,7 +953,7 @@ async fn a_committed_merge_keeps_its_combined_vector_and_removes_unused_inputs()
         StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url).expect("store");
     let inputs = write_deletion_vectors(
         &store,
-        &url,
+        &url.clone().into(),
         (0..2)
             .map(|row| DeletionVector {
                 referenced_data_file: format!("{url}a.parquet"),

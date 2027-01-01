@@ -26,7 +26,6 @@ use lakeserve_common_datafusion::schema_evolution::{
 };
 use object_store::path::Path as ObjectPath;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use url::Url;
 
 use crate::equality_index::{IndexConfig, IndexWriter};
 use crate::operations::write::arrow_parquet::{ArrowParquetWriter, ParquetObjectSink};
@@ -40,6 +39,7 @@ use crate::operations::write::variant_shredding::{
     VariantShreddingPlan, apply_variant_shredding_plan, build_variant_shredding_plan,
     unshred_shredded_variants_for_write,
 };
+use crate::physical_plan::write_location::DataLocation;
 use crate::physical_plan::write_requirements::partition_value_column;
 use crate::spec::DataFile;
 use crate::spec::schema::Schema as IcebergSchema;
@@ -146,7 +146,7 @@ pub struct IcebergTableWriter {
     pub store: Arc<dyn object_store::ObjectStore>,
     pub config: WriterConfig,
     pub generator: DefaultLocationGenerator,
-    pub data_url: Url,
+    location: DataLocation,
     /// Partition writers by the row-encoded partition values.
     writers: HashMap<Box<[u8]>, PartitionWriter>,
     memory: WriterMemory,
@@ -172,14 +172,14 @@ impl IcebergTableWriter {
         root: ObjectPath,
         config: WriterConfig,
         partition_spec_id: i32,
-        data_url: Url,
+        location: DataLocation,
         memory: WriterMemory,
     ) -> Self {
         Self {
-            generator: DefaultLocationGenerator::new(root),
+            generator: DefaultLocationGenerator::new(root, location.layout.clone()),
             store,
             config,
-            data_url,
+            location,
             writers: HashMap::new(),
             memory,
             equality_index: None,
@@ -754,7 +754,8 @@ impl IcebergTableWriter {
             .next_data_path_with_index(Some(partition_dir), index.map(|index| index.config()))?;
         self.uncommitted.push(&self.store, path.clone());
         let file_path = self
-            .data_url
+            .location
+            .url
             .join(&format!("./{relative}"))
             .map_err(|error| error.to_string())?
             .to_string();

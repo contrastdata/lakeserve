@@ -21,6 +21,7 @@ use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
+use url::Url;
 
 use super::*;
 use crate::datasource::type_converter::iceberg_schema_to_arrow;
@@ -115,7 +116,7 @@ fn writer_in(
         ObjectPath::from("table/data"),
         config,
         0,
-        Url::parse("memory:///table/data/").unwrap(),
+        Url::parse("memory:///table/data/").unwrap().into(),
         WriterMemory::new(
             "IcebergWriter[0]",
             &pool,

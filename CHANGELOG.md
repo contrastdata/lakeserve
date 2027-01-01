@@ -831,6 +831,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `GROUP BY session_window(ts, '5 minutes')`, which groups rows that follow each other within a gap. The
   gap can depend on the row. It was rejected as not implemented.
 
+- Iceberg tables with `write.object-storage.enabled` [spread their files over hashed
+  directories](docs/iceberg.md#table-properties), as Iceberg does, so that an object store serves
+  more requests at once. The property was ignored.
+
 - Scans of local Parquet files that a text index, equality index or page statistics narrow to some
   rows now keep the [decoded columns](docs/monitoring.md#decoded-parquet-batches) they read, as full
   scans do. A grouped count over an indexed text search no longer decodes its grouping column on

@@ -4,10 +4,10 @@ use bytes::Bytes;
 use datafusion_common::{Result, exec_err};
 use object_store::ObjectStoreExt;
 use roaring::{RoaringBitmap, RoaringTreemap};
-use url::Url;
 
 use super::StoreContext;
 use crate::operations::write::uncommitted::UncommittedFiles;
+use crate::physical_plan::write_location::DataLocation;
 use crate::spec::{DataContentType, DataFile, DataFileFormat, Literal};
 use crate::utils::external_error;
 
@@ -100,7 +100,7 @@ pub(crate) const TARGET_PUFFIN_SIZE: usize = 64 * 1024 * 1024;
 
 pub(crate) async fn write_deletion_vectors(
     store_ctx: &StoreContext,
-    data_url: &Url,
+    location: &DataLocation,
     vectors: Vec<DeletionVector>,
     target_size: usize,
 ) -> Result<Vec<DataFile>> {
@@ -133,7 +133,7 @@ pub(crate) async fn write_deletion_vectors(
             && bytes.len() + blob.len() + footer_size + descriptor_size + 32 > target_size
         {
             files.extend(
-                publish_puffin(store_ctx, data_url, bytes, blobs, entries, &mut uploads).await?,
+                publish_puffin(store_ctx, location, bytes, blobs, entries, &mut uploads).await?,
             );
             bytes = PUFFIN_MAGIC.to_vec();
             blobs = Vec::new();
@@ -173,7 +173,7 @@ pub(crate) async fn write_deletion_vectors(
     }
     if !entries.is_empty() {
         files.extend(
-            publish_puffin(store_ctx, data_url, bytes, blobs, entries, &mut uploads).await?,
+            publish_puffin(store_ctx, location, bytes, blobs, entries, &mut uploads).await?,
         );
     }
     uploads.hand_on();
@@ -182,7 +182,7 @@ pub(crate) async fn write_deletion_vectors(
 
 async fn publish_puffin(
     store_ctx: &StoreContext,
-    data_url: &Url,
+    location: &DataLocation,
     mut bytes: Vec<u8>,
     blobs: Vec<serde_json::Value>,
     mut entries: Vec<DataFile>,
@@ -200,8 +200,7 @@ async fn publish_puffin(
     bytes.extend_from_slice(PUFFIN_MAGIC);
     let file_size_in_bytes = bytes.len() as u64;
     let name = format!("deletion-vector-{}.puffin", uuid::Uuid::new_v4());
-    let file_path = data_url.join(&name).map_err(external_error)?.to_string();
-    let path = object_store::path::Path::from(name);
+    let (path, file_path) = location.new_file(&name)?;
     uploads
         .create(&store_ctx.prefixed, path, Bytes::from(bytes).into())
         .await?;
@@ -215,6 +214,8 @@ async fn publish_puffin(
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use url::Url;
+
     use super::*;
     use crate::spec::PrimitiveLiteral;
 
@@ -247,7 +248,8 @@ mod tests {
                 positions: RoaringTreemap::from_iter([0]),
             })
             .collect();
-        let mut write = Box::pin(write_deletion_vectors(&store, &url, vectors, 1));
+        let location = url.clone().into();
+        let mut write = Box::pin(write_deletion_vectors(&store, &location, vectors, 1));
         assert!(poll!(&mut write).is_pending());
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -277,7 +279,9 @@ mod tests {
                         positions: RoaringTreemap::from_iter([id as u64, 65536 + id as u64]),
                     })
                     .collect();
-                let files = write_deletion_vectors(&store, &url, vectors, target_size).await?;
+                let files =
+                    write_deletion_vectors(&store, &url.clone().into(), vectors, target_size)
+                        .await?;
                 assert_eq!(files.len(), 2);
                 assert_eq!(files[0].file_path == files[1].file_path, target_size != 1);
                 for (id, file) in files.iter().enumerate() {
@@ -326,7 +330,7 @@ mod tests {
                 }
             }
             assert!(
-                write_deletion_vectors(&store, &url, vec![], TARGET_PUFFIN_SIZE)
+                write_deletion_vectors(&store, &url.clone().into(), vec![], TARGET_PUFFIN_SIZE)
                     .await?
                     .is_empty()
             );

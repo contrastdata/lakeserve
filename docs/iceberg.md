@@ -206,6 +206,8 @@ commits a write, and an invalid value is an error.
 | `write.metadata.metrics.max-inferred-column-defaults` | `100` | If `write.metadata.metrics.default` is unset and the table has more fields, only this many get `truncate(16)` and the rest `none`. Sort order columns always keep bounds. | Stable |
 | `write.data.path` | `<table location>/data` | Where data files are written. | Stable |
 | `write.folder-storage.path` | unset | Older name of `write.data.path`, used when that is unset. | Stable |
+| `write.object-storage.enabled` | `false` | `true` puts new data and delete files below directories named by a hash of the file's name, as Iceberg does: `0110/0001/1010/11011000/<partition>/<file>`. An object store limits the requests for keys that start alike, and this spreads them. Files written before stay where they are. Writes fail if the older `write.object-storage.path` is set too. | Experimental |
+| `write.object-storage.partitioned-paths` | `true` | `false` leaves the partition out of the hashed paths. | Experimental |
 | `write.metadata.compression-codec` | `none` | `none` or `gzip` (written as `.gz.metadata.json`) for new metadata files. | Stable |
 | `write.metadata.previous-versions-max` | `100` | Earlier metadata files kept in the metadata log. | Stable |
 | `write.metadata.delete-after-commit.enabled` | `false` | `true` deletes the metadata files a commit drops from the metadata log. | Stable |
@@ -252,7 +254,7 @@ Lakeserve stores and ignores these. Other engines apply them as Iceberg defines.
 | `write.orc.*`, `write.delete.orc.*` | Iceberg's | ORC data and delete files. | Not implemented |
 | `write.manifest.compression-codec`, `write.manifest.compression-level`, `write.manifest-lists.enabled` | Iceberg's | Manifest file compression. | Not implemented |
 | `write.metadata.path` | `<table location>/metadata` | Where metadata files are written. | Not implemented |
-| `write.object-storage.enabled`, `write.object-storage.partitioned-paths`, `write.object-storage.path` | Iceberg's | Hashed object-storage file layout. | Not implemented |
+| `write.object-storage.path` | unset | Older name of a data location. Writes of a table with `write.object-storage.enabled` fail if it is set, as in Iceberg. Use `write.data.path`. | Not implemented |
 | `write.location-provider.impl` | unset | Custom location provider. | Not implemented |
 | `write.summary.partition-limit` | `0` | Partition summaries in snapshot summaries. | Not implemented |
 | `write.upsert.enabled` | `false` | Upsert writes. | Not implemented |

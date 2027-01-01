@@ -73,7 +73,7 @@ pub(crate) async fn merge_duplicate_deletion_vectors(
             StoreContext::new(store.base.clone(), &directory).map_err(|error| error.to_string())?;
         let mut files = write_deletion_vectors(
             &directory_store,
-            &directory,
+            &directory.into(),
             vec![DeletionVector {
                 referenced_data_file: path,
                 partition_spec_id: first.partition_spec_id,
@@ -112,7 +112,7 @@ mod tests {
         };
         let files = write_deletion_vectors(
             &store,
-            &url,
+            &url.clone().into(),
             vec![
                 vector("memory:///table/data/a.parquet", &[1, 2]),
                 vector("memory:///table/data/b.parquet", &[0]),

@@ -12,7 +12,7 @@ use url::Url;
 use crate::datasource::type_converter::{arrow_schema_to_iceberg, iceberg_schema_to_arrow};
 use crate::operations::CommitBranch;
 use crate::operations::helpers::{SchemaFor, check_schema_format_version};
-use crate::physical_plan::write_location;
+use crate::physical_plan::write_location::{self, DataLocation, FileLayout};
 use crate::physical_plan::writer_options::IcebergWriterExecOptions;
 use crate::schema_evolution::{SchemaEvolver, SchemaMode};
 use crate::spec::partition::{PartitionSpec, UnboundPartitionSpec};
@@ -72,6 +72,8 @@ pub struct IcebergWriteContext {
     pub writer_schema: IcebergSchema,
     pub writer_partition_spec: Option<PartitionSpec>,
     pub data_location: String,
+    #[serde(default)]
+    pub file_layout: FileLayout,
     pub commit_writer_schema: bool,
     pub commit_writer_partition_spec: bool,
     pub requirements: Vec<TableRequirement>,
@@ -128,6 +130,14 @@ impl IcebergWriteContext {
             ))
         })
     }
+
+    /// The data location, with where files go below it.
+    pub(crate) fn file_location(&self) -> Result<DataLocation> {
+        Ok(DataLocation {
+            url: self.data_location()?,
+            layout: self.file_layout.clone(),
+        })
+    }
 }
 
 pub(crate) fn input_schema_with_logical_metadata(
@@ -175,6 +185,7 @@ pub fn prepare_iceberg_write_context(
         writer_schema,
         writer_partition_spec,
         data_location,
+        file_layout,
         commit_writer_schema,
         commit_writer_partition_spec,
         requirements,
@@ -186,6 +197,8 @@ pub fn prepare_iceberg_write_context(
             &table_metadata.properties,
             table_url,
         )?;
+        let file_layout =
+            FileLayout::from_properties(&table_metadata.properties, table_url, &data_location)?;
         let variant_shredding = options.variant_shredding_config(&table_metadata.properties)?;
         let schema_outcome = SchemaEvolver::evolve(table_metadata, input_schema, schema_mode)?;
         // Also catches a table a catalog created with a schema its version cannot hold, before
@@ -254,6 +267,7 @@ pub fn prepare_iceberg_write_context(
             schema_outcome.iceberg_schema,
             partition_spec,
             data_location,
+            file_layout,
             commit_writer_schema,
             commit_writer_partition_spec,
             requirements,
@@ -300,10 +314,13 @@ pub fn prepare_iceberg_write_context(
             &metadata_properties,
             table_url,
         )?;
+        let file_layout =
+            FileLayout::from_properties(&metadata_properties, table_url, &data_location)?;
         (
             writer_schema,
             partition_spec,
             data_location,
+            file_layout,
             true,
             true,
             Vec::new(),
@@ -321,6 +338,7 @@ pub fn prepare_iceberg_write_context(
         writer_schema,
         writer_partition_spec,
         data_location: data_location.to_string(),
+        file_layout,
         commit_writer_schema,
         commit_writer_partition_spec,
         requirements,

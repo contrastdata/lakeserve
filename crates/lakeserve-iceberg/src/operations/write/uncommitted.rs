@@ -348,7 +348,7 @@ mod tests {
         use crate::operations::write::file_writer::location_generator::DefaultLocationGenerator;
 
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let locations = DefaultLocationGenerator::new(Path::from("table/data"));
+        let locations = DefaultLocationGenerator::new(Path::from("table/data"), Default::default());
         let (_, plain) = locations.next_data_path(Some("hour=10")).unwrap();
         assert!(sidecar_path(&plain).is_none());
         for kind in [Analyzer::String, Analyzer::Integer, Analyzer::Text] {

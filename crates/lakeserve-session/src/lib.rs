@@ -99,6 +99,7 @@ mod tests {
     mod metadata_columns;
     mod metadata_tables;
 
+    mod object_storage_layout;
     mod ordered_aggregates_over_windows;
     mod percentile_frequency;
     mod pipe_syntax;

@@ -16,16 +16,19 @@ use object_store::path::Path as ObjectPath;
 use uuid::Uuid;
 
 use crate::equality_index::IndexConfig;
+use crate::physical_plan::write_location::FileLayout;
 
 pub struct DefaultLocationGenerator {
     base: ObjectPath,
+    layout: FileLayout,
     counter: AtomicU64,
 }
 
 impl DefaultLocationGenerator {
-    pub fn new(base: ObjectPath) -> Self {
+    pub fn new(base: ObjectPath, layout: FileLayout) -> Self {
         Self {
             base,
+            layout,
             counter: AtomicU64::new(0),
         }
     }
@@ -50,10 +53,7 @@ impl DefaultLocationGenerator {
             Some(index) => format!("part-{uuid}-{id:020}.{}.parquet", index.marker()),
             None => format!("part-{uuid}-{id:020}.parquet"),
         };
-        let relative_path = match partition_dir {
-            Some(dir) if !dir.is_empty() => format!("{}/{}", dir.trim_matches('/'), file),
-            _ => file,
-        };
+        let relative_path = self.layout.path(partition_dir, &file);
         let full_path = if self.base.as_ref().is_empty() {
             relative_path.clone()
         } else {

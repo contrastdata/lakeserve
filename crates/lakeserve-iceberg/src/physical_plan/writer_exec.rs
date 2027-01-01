@@ -684,7 +684,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 | PhysicalSinkMode::OverwritePartitions => {}
             }
 
-            let data_location = write_context.data_location()?;
+            let data_location = write_context.file_location()?;
             let preserve_lineage = (row_level_mode.is_some() || options.rewrite_lineage)
                 && write_context
                     .base_table
@@ -753,8 +753,8 @@ impl ExecutionPlan for IcebergWriterExec {
                 max_rows,
             };
 
-            let data_object_store = WriterStore::new(&context, &data_location)?;
-            let writer_root = crate::utils::url_to_object_path(&data_location)
+            let data_object_store = WriterStore::new(&context, &data_location.url)?;
+            let writer_root = crate::utils::url_to_object_path(&data_location.url)
                 .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             let memory = WriterMemory::new(
                 &format!("IcebergWriter[{partition}]"),
@@ -802,7 +802,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 None
             };
 
-            let data_store_ctx = StoreContext::new(data_object_store.clone(), &data_location)?;
+            let data_store_ctx = StoreContext::new(data_object_store.clone(), &data_location.url)?;
             // The files written here, until they are passed on to the commit.
             let mut uncommitted = UncommittedFiles::default();
             let deletion_vectors =

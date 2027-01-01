@@ -7,11 +7,9 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch as ArrowRecordBatch;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_common::{DataFusionError, Result};
-use object_store::path::Path as ObjectPath;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
-use url::Url;
 
 use crate::io::StoreContext;
 use crate::operations::write::arrow_parquet::{ArrowParquetWriter, ParquetObjectSink};
@@ -19,7 +17,7 @@ use crate::operations::write::base_writer::DataFileWriter;
 use crate::operations::write::memory::{SpillablePages, WriterMemory};
 use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::physical_plan::write_context::IcebergBaseWriteContext;
-use crate::physical_plan::write_location;
+use crate::physical_plan::write_location::DataLocation;
 use crate::row_level_metadata::{
     MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN, ReplacedDeletes,
     RowLevelFileMetadata,
@@ -217,7 +215,7 @@ impl PositionDeleteAccumulator {
         self,
         table_store: &StoreContext,
         data_store: &StoreContext,
-        data_url: &Url,
+        location: &DataLocation,
         memory: &MemoryReservation,
     ) -> Result<Vec<DataFile>> {
         if self.rows_by_group.is_empty() {
@@ -264,7 +262,7 @@ impl PositionDeleteAccumulator {
         }
         crate::io::deletion_vector::write_deletion_vectors(
             data_store,
-            data_url,
+            location,
             vectors,
             crate::io::deletion_vector::TARGET_PUFFIN_SIZE,
         )
@@ -308,7 +306,7 @@ impl PositionDeleteAccumulator {
         &mut self,
         table_store: &StoreContext,
         data_store_ctx: &StoreContext,
-        data_url: &Url,
+        location: &DataLocation,
         properties: &WriterProperties,
         target_file_size: u64,
         memory: &mut WriterMemory,
@@ -348,7 +346,7 @@ impl PositionDeleteAccumulator {
             }
             let mut files = PositionDeleteFiles {
                 data_store_ctx,
-                data_url,
+                location,
                 target: &rows.target,
                 referenced_data_file: referenced_data_file.as_deref(),
                 properties,
@@ -432,7 +430,7 @@ const DELETE_BATCH_ROWS: usize = 8192;
 /// The rolling delete files of one group of positions.
 struct PositionDeleteFiles<'a> {
     data_store_ctx: &'a StoreContext,
-    data_url: &'a Url,
+    location: &'a DataLocation,
     target: &'a PositionDeleteTarget,
     referenced_data_file: Option<&'a str>,
     properties: &'a WriterProperties,
@@ -495,9 +493,7 @@ impl PositionDeleteFiles<'_> {
             ],
         )?;
         if let Some(output_memory) = output_memory {
-            let relative = write_location::parquet_file_name("delete");
-            let path = write_location::manifest_file_path(self.data_url, &relative);
-            let object = ObjectPath::from(relative);
+            let (object, path) = self.location.new_parquet_file("delete")?;
             self.uncommitted
                 .push(&self.data_store_ctx.prefixed, object.clone());
             let output = ParquetObjectSink::new(
@@ -586,6 +582,8 @@ fn position_delete_arrow_schema() -> Schema {
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
+    use url::Url;
+
     use super::*;
     use crate::spec::{PartitionSpec, PrimitiveLiteral, Transform};
 
@@ -601,7 +599,7 @@ mod tests {
             let path = "file:///table/data/source.parquet";
             let previous = crate::io::deletion_vector::write_deletion_vectors(
                 &store,
-                &url,
+                &url.clone().into(),
                 vec![crate::io::deletion_vector::DeletionVector {
                     referenced_data_file: path.to_string(),
                     partition_spec_id: 0,
@@ -664,7 +662,7 @@ mod tests {
             let memory =
                 datafusion::execution::memory_pool::MemoryConsumer::new("deletes").register(&pool);
             let files = accumulator
-                .finish_deletion_vectors(&store, &store, &url, &memory)
+                .finish_deletion_vectors(&store, &store, &url.clone().into(), &memory)
                 .await
                 .expect("DV without manifests");
             assert_eq!(files.len(), 1);
@@ -732,7 +730,7 @@ mod tests {
             .flush(
                 &store,
                 &store,
-                &url,
+                &url.clone().into(),
                 &WriterProperties::default(),
                 u64::MAX,
                 &mut memory,
@@ -767,7 +765,7 @@ mod tests {
             .flush(
                 &store,
                 &store,
-                &url,
+                &url.clone().into(),
                 &WriterProperties::default(),
                 u64::MAX,
                 &mut memory,
@@ -838,7 +836,7 @@ mod tests {
             .flush(
                 &store,
                 &store,
-                &url,
+                &url.clone().into(),
                 &WriterProperties::default(),
                 u64::MAX,
                 &mut memory,
@@ -861,7 +859,7 @@ mod tests {
                     .flush(
                         &store,
                         &store,
-                        &url,
+                        &url.clone().into(),
                         &WriterProperties::default(),
                         u64::MAX,
                         &mut memory,
