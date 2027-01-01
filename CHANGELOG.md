@@ -375,6 +375,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
   `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
 
+- Arguments by name for the functions for which Spark has names, as in
+  `mask(lowerChar => 'q', str => 'AbC-1')`. The names were ignored, so that arguments in another order
+  than the function's took each other's place.
+
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.

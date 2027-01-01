@@ -36,6 +36,7 @@ mod tests {
     use lakeserve_system_store::catalog::SystemCatalog;
 
     mod aggregate_arguments;
+    mod arguments_by_name;
     mod batch_shapes;
     mod case_nullability;
     mod cast_functions;
@@ -71,6 +72,7 @@ mod tests {
     mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
+
     mod pipe_syntax;
 
     mod percentile_frequency;
