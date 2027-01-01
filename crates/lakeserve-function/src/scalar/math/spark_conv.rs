@@ -90,6 +90,9 @@ pub fn spark_convert(number: &str, from: i32, to: i32) -> Option<String> {
     }
     // `UTF8String#trim` strips the ASCII space only.
     let number = number.trim_matches(' ');
+    if number.is_empty() {
+        return None;
+    }
     let (mut negative, digits) = match number.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, number),

@@ -324,6 +324,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
 
+- `regexp_replace` with a start position. It was refused.
+
+- `left` and `right` of a negative length give an empty string: `left('abcd', -2)` was `ab`.
+
+- `concat_ws` takes arrays of other types than strings, and `nanvl(1D, 1 / 0D)` does not compute the
+  value that it does not need.
+
 - On a server without a disk for its block cache, a join could hang when it read several hundred
   small pieces of its files at a time. Reads that waited for the other side of the join kept that
   side from reading.
