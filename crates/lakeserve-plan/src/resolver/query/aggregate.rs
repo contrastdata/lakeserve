@@ -5,10 +5,11 @@ use datafusion::functions_aggregate::{bit_and_or_xor, bool_and_or, count, min_ma
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchemaRef, DataFusionError, Result as DataFusionResult, ScalarValue,
+    Column, DFSchema, DFSchemaRef, DataFusionError, Result as DataFusionResult, ScalarValue,
 };
-use datafusion_expr::expr_rewriter::normalize_col;
-use datafusion_expr::logical_plan::{FetchType, SkipType};
+use datafusion_expr::expr::{Exists, InSubquery};
+use datafusion_expr::expr_rewriter::{normalize_col, strip_outer_reference};
+use datafusion_expr::logical_plan::{FetchType, SkipType, Subquery};
 use datafusion_expr::utils::{enumerate_grouping_sets, find_aggregate_exprs};
 use datafusion_expr::{
     Aggregate, AggregateUDF, Expr, ExprSchemable, Extension, GroupingSet, LogicalPlan,
@@ -113,11 +114,18 @@ impl PlanResolver<'_> {
             aggregate: projections,
             having,
             with_grouping_expressions,
+            is_pipe,
         } = aggregate;
 
         let input = self
             .resolve_query_plan_with_hidden_fields(*input, state)
             .await?;
+        let key_count = grouping.len();
+        let (grouping, projections) = if is_pipe {
+            self.pipe_aggregate_keys(&input, grouping, projections, state)?
+        } else {
+            (grouping, projections)
+        };
         let schema = input.schema();
         let mut scope = state.enter_aggregate_subquery_scope();
         let state = scope.state();
@@ -211,7 +219,10 @@ impl PlanResolver<'_> {
         } else {
             (input, projections)
         };
-        let grouping = if infer_grouping {
+        if is_pipe {
+            Self::check_pipe_aggregates(projections.get(key_count..).unwrap_or_default())?;
+        }
+        let grouping = if infer_grouping || is_pipe {
             grouping
         } else {
             self.resolve_grouping_positions(grouping, &projections)?
@@ -284,6 +295,87 @@ impl PlanResolver<'_> {
             with_grouping_expressions,
             state,
         )
+    }
+
+    /// The grouping expressions of a `|> AGGREGATE` and its columns, of which they are the first. A
+    /// number is the position of a column of the input, unless it has an alias.
+    fn pipe_aggregate_keys(
+        &self,
+        input: &LogicalPlan,
+        mut grouping: Vec<spec::Expr>,
+        mut projections: Vec<spec::Expr>,
+        state: &PlanResolverState,
+    ) -> PlanResult<(Vec<spec::Expr>, Vec<spec::Expr>)> {
+        let unsupported = |case: &str| {
+            PlanError::unsupported(format!(
+                "[UNSUPPORTED_FEATURE.PIPE_OPERATOR_AGGREGATE_UNSUPPORTED_CASE] The SQL pipe operator syntax with aggregation (using |> AGGREGATE) does not support {case}."
+            ))
+        };
+        let only_key = grouping.len() == 1;
+        let columns = input
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| state.get_field_info(field.name()))
+            .filter(|field| !field.as_ref().is_ok_and(|field| field.is_hidden()))
+            .map(|field| Ok(field?.name().to_string()))
+            .collect::<PlanResult<Vec<_>>>()?;
+        for (key, projection) in grouping.iter_mut().zip(&mut projections) {
+            match key {
+                spec::Expr::UnresolvedAttribute { name, .. }
+                    if only_key
+                        && matches!(name.parts(), [name] if name.as_ref().eq_ignore_ascii_case("all")) =>
+                {
+                    return Err(unsupported("GROUP BY ALL"));
+                }
+                spec::Expr::Rollup(_) => return Err(unsupported("GROUP BY ROLLUP")),
+                spec::Expr::Cube(_) => return Err(unsupported("GROUP BY CUBE")),
+                spec::Expr::GroupingSets(_) => return Err(unsupported("GROUPING SETS")),
+                spec::Expr::Literal(spec::Literal::Int32 {
+                    value: Some(position),
+                }) if self.config.group_by_ordinal
+                    && !matches!(projection, spec::Expr::Alias { .. }) =>
+                {
+                    let position = *position;
+                    let name = usize::try_from(position)
+                        .ok()
+                        .and_then(|position| columns.get(position.checked_sub(1)?))
+                        .ok_or_else(|| {
+                            PlanError::AnalysisError(format!(
+                                "[GROUP_BY_POS_OUT_OF_RANGE] GROUP BY position {position} is not in select list (valid range is [1, {}]).",
+                                columns.len()
+                            ))
+                        })?;
+                    let column = spec::Expr::UnresolvedAttribute {
+                        name: spec::ObjectName::bare(name.as_str()),
+                        plan_id: None,
+                        is_metadata_column: false,
+                    };
+                    *projection = column.clone();
+                    *key = column;
+                }
+                _ => {}
+            }
+        }
+        Ok((grouping, projections))
+    }
+
+    /// Fails for an expression of `|> AGGREGATE` with no aggregate function, or with a window.
+    fn check_pipe_aggregates(projections: &[NamedExpr]) -> PlanResult<()> {
+        for NamedExpr { name, expr, .. } in projections {
+            let name = name.join(", ");
+            if expr.exists(|expr| Ok(matches!(expr, Expr::WindowFunction(_))))? {
+                return Err(PlanError::unsupported(format!(
+                    "[UNSUPPORTED_FEATURE.PIPE_OPERATOR_AGGREGATE_UNSUPPORTED_CASE] The SQL pipe operator syntax with aggregation (using |> AGGREGATE) does not support window functions; please update the query to move the window functions to a subsequent |> SELECT operator instead: {name}."
+                )));
+            }
+            if find_aggregate_exprs(std::slice::from_ref(expr)).is_empty() {
+                return Err(PlanError::AnalysisError(format!(
+                    "[PIPE_OPERATOR_AGGREGATE_EXPRESSION_CONTAINS_NO_AGGREGATE_FUNCTION] Non-grouping expression {name} is provided as an argument to the |> AGGREGATE pipe operator but does not contain any aggregate function; please update it to include an aggregate function and then retry the query again."
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `exprs` with each integer literal in place of a grouping expression, also one of a
@@ -577,6 +669,10 @@ impl PlanResolver<'_> {
         if let Some(having) = having.as_ref() {
             aggregate_candidates.push(having.clone());
         }
+        aggregate_candidates.extend(Self::outer_aggregates(
+            &aggregate_candidates,
+            input.schema(),
+        )?);
         let aggregate_exprs = find_aggregate_exprs(&aggregate_candidates);
         let (named_aggregate_exprs, renamed) = Self::name_aggregates_apart(&aggregate_exprs, state);
         let plan = LogicalPlanBuilder::from(input)
@@ -632,6 +728,7 @@ impl PlanResolver<'_> {
                 } = x;
                 let expr = Self::rename_aggregates(expr, &renamed)?;
                 let expr = Self::rebase_expression(expr, &aggregate_or_grouping_exprs, &plan)?;
+                let expr = Self::rebase_outer_aggregates(expr, &renamed, &plan)?;
                 Ok(NamedExpr {
                     name,
                     expr,
@@ -650,6 +747,7 @@ impl PlanResolver<'_> {
                     self.rewrite_partition_expressions(plan, vec![having], state)?;
                 let having = Self::rename_aggregates(having.one()?, &renamed)?;
                 let having = Self::rebase_expression(having, &aggregate_or_grouping_exprs, &plan)?;
+                let having = Self::rebase_outer_aggregates(having, &renamed, &plan)?;
                 LogicalPlanBuilder::from(plan).having(having)?.build()?
             }
             None => plan,
@@ -1660,6 +1758,82 @@ impl PlanResolver<'_> {
             .data()?)
     }
 
+    /// The aggregations of the rows of `input` that the subqueries in `exprs` refer to, as in
+    /// `HAVING max(b) = (SELECT 20 WHERE max(b) = 20)`.
+    fn outer_aggregates(exprs: &[Expr], input: &DFSchema) -> PlanResult<Vec<Expr>> {
+        let mut found = vec![];
+        for expr in exprs {
+            expr.apply(|expr| {
+                let Some(subquery) = subquery_of(expr) else {
+                    return Ok(TreeNodeRecursion::Continue);
+                };
+                subquery.subquery.apply(|node| {
+                    if computes_aggregates(node) {
+                        return Ok(TreeNodeRecursion::Continue);
+                    }
+                    node.apply_expressions(|expr| {
+                        expr.apply(|expr| {
+                            if is_outer_aggregate(expr) {
+                                let aggregate = strip_outer_reference(expr.clone());
+                                if aggregate.column_refs().iter().all(|x| input.has_column(x)) {
+                                    found.push(aggregate);
+                                }
+                                return Ok(TreeNodeRecursion::Jump);
+                            }
+                            Ok(TreeNodeRecursion::Continue)
+                        })
+                    })
+                })
+            })?;
+        }
+        Ok(found)
+    }
+
+    /// `expr` whose subqueries read the [`Self::outer_aggregates`] from the columns of `plan`, the
+    /// aggregation.
+    fn rebase_outer_aggregates(
+        expr: Expr,
+        renamed: &[(Expr, String)],
+        plan: &LogicalPlan,
+    ) -> PlanResult<Expr> {
+        let rebase = |expr: Expr| {
+            if !is_outer_aggregate(&expr) {
+                return Ok(Transformed::no(expr));
+            }
+            let aggregate = strip_outer_reference(expr.clone());
+            let name = match renamed.iter().find(|(from, _)| *from == aggregate) {
+                Some((_, name)) => name.clone(),
+                None => aggregate.schema_name().to_string(),
+            };
+            let column = Column::from_name(name);
+            Ok(match plan.schema().qualified_field_from_column(&column) {
+                Ok((_, field)) => {
+                    Transformed::yes(Expr::OuterReferenceColumn(Arc::clone(field), column))
+                }
+                Err(_) => Transformed::no(expr),
+            })
+        };
+        Ok(expr
+            .transform_down(|mut expr| {
+                let Some(subquery) = subquery_of_mut(&mut expr) else {
+                    return Ok(Transformed::no(expr));
+                };
+                let rebased = subquery.subquery.as_ref().clone().transform_down(|node| {
+                    if computes_aggregates(&node) {
+                        return Ok(Transformed::no(node));
+                    }
+                    node.map_expressions(|expr| expr.transform_down(rebase))
+                })?;
+                if !rebased.transformed {
+                    return Ok(Transformed::no(expr));
+                }
+                subquery.outer_ref_columns = rebased.data.all_out_ref_exprs();
+                subquery.subquery = Arc::new(rebased.data);
+                Ok(Transformed::yes(expr))
+            })
+            .data()?)
+    }
+
     // Modification of DataFusion's `expr_as_column_expr`
     fn expr_as_column_expr(expr: &Expr, plan: &LogicalPlan) -> PlanResult<Expr> {
         match expr {
@@ -1679,6 +1853,34 @@ impl PlanResolver<'_> {
             ))),
         }
     }
+}
+
+fn subquery_of(expr: &Expr) -> Option<&Subquery> {
+    match expr {
+        Expr::ScalarSubquery(subquery)
+        | Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. }) => Some(subquery),
+        _ => None,
+    }
+}
+
+fn subquery_of_mut(expr: &mut Expr) -> Option<&mut Subquery> {
+    match expr {
+        Expr::ScalarSubquery(subquery)
+        | Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. }) => Some(subquery),
+        _ => None,
+    }
+}
+
+/// Whether the aggregate functions in the expressions of `node` are its own.
+fn computes_aggregates(node: &LogicalPlan) -> bool {
+    matches!(node, LogicalPlan::Aggregate(_) | LogicalPlan::Window(_))
+}
+
+/// Whether `expr` aggregates rows of an outer query only.
+fn is_outer_aggregate(expr: &Expr) -> bool {
+    matches!(expr, Expr::AggregateFunction(_)) && expr.contains_outer() && !expr.any_column_refs()
 }
 
 #[cfg(test)]

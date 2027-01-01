@@ -8,6 +8,7 @@ use lakeserve_catalog::provider::{
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
+    TableKind,
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
@@ -17,52 +18,38 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
+/// The columns of a table, and how they are spread over its files.
+#[derive(Default)]
+struct TableLayout {
+    columns: Vec<CreateTableColumnOptions>,
+    constraints: Vec<CatalogTableConstraint>,
+    partition_by: Vec<CatalogPartitionField>,
+    sort_by: Vec<CatalogTableSort>,
+    bucket_by: Option<CatalogTableBucketBy>,
+}
+
 impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_catalog_create_table(
         &self,
         table: spec::ObjectName,
-        definition: spec::TableDefinition,
+        mut definition: spec::TableDefinition,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let spec::TableDefinition {
-            external,
             columns,
-            comment,
             constraints,
-            location,
-            file_format,
-            row_format,
             partition_by,
             sort_by,
             bucket_by,
-            cluster_by,
-            mode,
-            options,
-            properties,
-        } = definition;
-
-        check_collation(&properties)?;
-        let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
-        if row_format.is_some() {
-            return Err(PlanError::todo("ROW FORMAT in CREATE TABLE statement"));
-        }
-        if !cluster_by.is_empty() {
-            return Err(PlanError::todo("CLUSTER BY in CREATE TABLE statement"));
-        }
-        let mut columns = self.resolve_table_columns(columns, state)?;
-        let constraints = self.resolve_table_constraints(constraints)?;
-        let defaults = self
-            .ctx
-            .extension::<CatalogManager>()?
-            .table_creation_defaults(table.parts())?;
-        let location = match location {
-            Some(location) => Some(location),
-            None if defaults.assigns_location => None,
-            None => Some(self.resolve_default_table_location(&table).await?),
-        };
-        let format = self.resolve_catalog_data_source_format(file_format, &defaults)?;
-        let partition_by =
-            self.resolve_catalog_table_partition_by(partition_by, &mut columns, state)?;
+            ..
+        } = &mut definition;
+        let mut columns = self.resolve_table_columns(std::mem::take(columns), state)?;
+        let constraints = self.resolve_table_constraints(std::mem::take(constraints))?;
+        let partition_by = self.resolve_catalog_table_partition_by(
+            std::mem::take(partition_by),
+            &mut columns,
+            state,
+        )?;
         for partition in &partition_by {
             if columns.iter().any(|column| {
                 column.identity.is_some() && column.name.eq_ignore_ascii_case(&partition.column)
@@ -73,8 +60,102 @@ impl PlanResolver<'_> {
                 )));
             }
         }
-        let sort_by = self.resolve_catalog_table_sort(sort_by)?;
-        let bucket_by = self.resolve_catalog_table_bucket_by(bucket_by)?;
+        let layout = TableLayout {
+            columns,
+            constraints,
+            partition_by,
+            sort_by: self.resolve_catalog_table_sort(std::mem::take(sort_by))?,
+            bucket_by: self.resolve_catalog_table_bucket_by(bucket_by.take())?,
+        };
+        self.create_table(table, layout, definition).await
+    }
+
+    /// `CREATE TABLE ... LIKE`: a table with the columns and the layout of `source`, which can be a
+    /// view. As in Spark, its comment, its properties and its rows stay behind.
+    pub(in super::super) async fn resolve_catalog_create_table_like(
+        &self,
+        table: spec::ObjectName,
+        source: spec::ObjectName,
+        mut definition: spec::TableDefinition,
+    ) -> PlanResult<LogicalPlan> {
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let source = manager.get_table_or_view(source.parts()).await?;
+        let columns = source.kind.columns().into_iter().map(|column| {
+            let identity = column.identity.map(|identity| CatalogTableColumnIdentity {
+                high_water_mark: None,
+                ..identity
+            });
+            CreateTableColumnOptions {
+                name: column.name,
+                data_type: column.data_type,
+                nullable: column.nullable,
+                comment: column.comment,
+                default: column.default,
+                generated_always_as: column.generated_always_as,
+                identity,
+            }
+        });
+        let mut layout = TableLayout {
+            columns: columns.collect(),
+            ..Default::default()
+        };
+        if let TableKind::Table {
+            format,
+            constraints,
+            partition_by,
+            sort_by,
+            bucket_by,
+            ..
+        } = source.kind
+        {
+            layout.constraints = constraints;
+            layout.partition_by = partition_by;
+            layout.sort_by = sort_by;
+            layout.bucket_by = bucket_by;
+            definition
+                .file_format
+                .get_or_insert(spec::TableFileFormat::General { format });
+        }
+        self.create_table(table, layout, definition).await
+    }
+
+    /// Creates a table with the columns and the layout, and with what else `definition` says.
+    async fn create_table(
+        &self,
+        table: spec::ObjectName,
+        layout: TableLayout,
+        definition: spec::TableDefinition,
+    ) -> PlanResult<LogicalPlan> {
+        let spec::TableDefinition {
+            external,
+            comment,
+            location,
+            file_format,
+            row_format,
+            cluster_by,
+            mode,
+            options,
+            properties,
+            ..
+        } = definition;
+        check_collation(&properties)?;
+        let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
+        if row_format.is_some() {
+            return Err(PlanError::todo("ROW FORMAT in CREATE TABLE statement"));
+        }
+        if !cluster_by.is_empty() {
+            return Err(PlanError::todo("CLUSTER BY in CREATE TABLE statement"));
+        }
+        let defaults = self
+            .ctx
+            .extension::<CatalogManager>()?
+            .table_creation_defaults(table.parts())?;
+        let location = match location {
+            Some(location) => Some(location),
+            None if defaults.assigns_location => None,
+            None => Some(self.resolve_default_table_location(&table).await?),
+        };
+        let format = self.resolve_catalog_data_source_format(file_format, &defaults)?;
         let properties = with_default_owner(
             &format,
             defaults.table_properties(
@@ -85,7 +166,13 @@ impl PlanResolver<'_> {
                     .collect(),
             ),
         );
-
+        let TableLayout {
+            columns,
+            constraints,
+            partition_by,
+            sort_by,
+            bucket_by,
+        } = layout;
         let command = CatalogCommand::CreateTable {
             table: table.into(),
             options: CreateTableOptions {

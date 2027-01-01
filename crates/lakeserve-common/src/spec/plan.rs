@@ -159,6 +159,12 @@ pub enum QueryNode {
     Project {
         input: Option<Box<QueryPlan>>,
         expressions: Vec<Expr>,
+        /// The clause of a `|>`, which cannot have an aggregate function.
+        pipe: Option<PipeClause>,
+    },
+    /// The input of a `|>` operator, which sees no columns but the input's own.
+    PipeInput {
+        input: Box<QueryPlan>,
     },
     Filter {
         input: Box<QueryPlan>,
@@ -465,6 +471,12 @@ pub enum CommandNode {
     CreateTable {
         table: ObjectName,
         #[serde(flatten)]
+        definition: TableDefinition,
+    },
+    /// `CREATE TABLE ... LIKE source`.
+    CreateTableLike {
+        table: ObjectName,
+        source: ObjectName,
         definition: TableDefinition,
     },
     CreateTableAsSelect {
@@ -900,6 +912,29 @@ pub struct Aggregate {
     pub having: Option<Expr>,
     /// Whether the grouping expressions should be added to the projection.
     pub with_grouping_expressions: bool,
+    /// Whether this is a `|> AGGREGATE`. The first of its aggregate expressions are the grouping
+    /// expressions, in which a number is the position of an input column. The others have to have an
+    /// aggregate function.
+    pub is_pipe: bool,
+}
+
+/// A clause of a `|>` that computes columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PipeClause {
+    Select,
+    Extend,
+    Set,
+}
+
+impl PipeClause {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Select => "SELECT",
+            Self::Extend => "EXTEND",
+            Self::Set => "SET",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

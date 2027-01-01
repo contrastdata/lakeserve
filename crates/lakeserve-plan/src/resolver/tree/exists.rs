@@ -9,7 +9,10 @@ use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
-use datafusion_common::{Column, Result, ScalarValue, not_impl_err, plan_datafusion_err};
+use datafusion_common::{
+    Column, DataFusionError, Result, ScalarValue, not_impl_err, plan_datafusion_err,
+};
+use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::expr_rewriter::strip_outer_reference;
 use datafusion_expr::logical_plan::{FetchType, SkipType};
 use datafusion_expr::utils::{conjunction, split_conjunction};
@@ -40,6 +43,28 @@ impl TreeNodeRewriter for ExistsRewriter<'_> {
     type Node = Expr;
 
     fn f_up(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        let (Expr::InSubquery(InSubquery { subquery, .. }) | Expr::Exists(Exists { subquery, .. })) =
+            &expr
+        else {
+            return Ok(Transformed::no(expr));
+        };
+        if subquery.outer_ref_columns.is_empty() {
+            return self.rewrite_predicate(expr);
+        }
+        // The optimizer decorrelates those that this cannot.
+        let plan = self.plan.clone();
+        match self.rewrite_predicate(expr.clone()) {
+            Err(error) if matches!(error.find_root(), DataFusionError::NotImplemented(_)) => {
+                self.plan = plan;
+                Ok(Transformed::no(expr))
+            }
+            result => result,
+        }
+    }
+}
+
+impl ExistsRewriter<'_> {
+    fn rewrite_predicate(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
         if let Expr::InSubquery(query) = expr {
             let inner = query.subquery.subquery;
             if inner.schema().fields().len() != 1 {
@@ -94,11 +119,16 @@ impl TreeNodeRewriter for ExistsRewriter<'_> {
                 return Ok(Transformed::yes(membership(matched, unknown)?));
             }
             if Self::scalar_aggregate_has_filter(&inner) == Some(false) {
+                // As in Spark, neither IN nor NOT IN is NULL here: both are false for a NULL.
                 // A global aggregate produces exactly one row even when its
                 // correlated input is empty. Let scalar decorrelation preserve
                 // that row before applying the membership comparison.
                 let equal = (*query.expr).eq(expr_fn::scalar_subquery(inner));
-                return Ok(Transformed::yes(if query.negated { !equal } else { equal }));
+                return Ok(Transformed::yes(if query.negated {
+                    equal.is_false()
+                } else {
+                    equal.is_true()
+                }));
             }
             if Self::scalar_aggregate_has_filter(&inner) == Some(true) {
                 // A scalar subquery uses NULL both for a missing row and for
@@ -128,9 +158,9 @@ impl TreeNodeRewriter for ExistsRewriter<'_> {
                 let equal = (*query.expr).eq(value);
                 return Ok(Transformed::yes(
                     when(packed.is_null(), lit(query.negated)).otherwise(if query.negated {
-                        !equal
+                        equal.is_false()
                     } else {
-                        equal
+                        equal.is_true()
                     })?,
                 ));
             }
@@ -185,9 +215,7 @@ impl TreeNodeRewriter for ExistsRewriter<'_> {
             result
         }))
     }
-}
 
-impl ExistsRewriter<'_> {
     fn count_rows(&mut self, query: LogicalPlan, skip: usize) -> Result<Expr> {
         let output = self.state.register_field_name("");
         let skip = i64::try_from(skip).map_err(|error| plan_datafusion_err!("{error}"))?;

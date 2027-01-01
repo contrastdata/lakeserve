@@ -94,7 +94,9 @@
                 "a",
                 "b",
                 "my.tickets"
-              ]
+              ],
+              "extended": false,
+              "verify": false
             },
             "planId": null
           }

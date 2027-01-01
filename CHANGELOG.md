@@ -375,6 +375,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
   `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
 
+- Arguments by name for the functions for which Spark has names, as in
+  `mask(lowerChar => 'q', str => 'AbC-1')`. The names were ignored, so that arguments in another order
+  than the function's took each other's place.
+
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
@@ -428,6 +432,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the query, or was NULL with `try_cast`.
 
 - BINARY values in an array, map or struct are cast to a STRING as their text, not as hex bytes.
+
+- `WHERE` sees the columns of a `LATERAL VIEW`, as in `SELECT x FROM t LATERAL VIEW explode(a) v AS x
+  WHERE x > 1`. It failed because the filter ran before the view.
+
+- `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
+  not implemented.
 
 - `from_json`, `from_csv`, `from_xml`, `to_json`, `to_csv` and `to_xml` with a column in their
   options used the options of the first row for every row of a batch. They are refused when the
@@ -738,6 +748,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
 
+- [Pipe syntax](docs/sql-reference.md#queries): `FROM t |> WHERE v > 10 |> AGGREGATE sum(v) AS s
+  GROUP BY k |> ORDER BY s DESC`, with the operators of Spark 4.1: `SELECT`, `EXTEND`, `SET`,
+  `DROP`, `AS`, `WHERE`, `AGGREGATE`, joins, set operations, `PIVOT`, `UNPIVOT`, `TABLESAMPLE`,
+  `ORDER BY`, `LIMIT` and the like.
+
+- Correlated subqueries of more forms: `(SELECT a WHERE a > 1)` that reads only the outer row,
+  `EXISTS` and `IN` with an aggregate, `HAVING`, `LIMIT` or a set operation, subqueries with a CTE, a
+  window or nested aggregates, and those in `HAVING`. They failed with "Physical plan does not
+  support logical expression".
+
 - `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
   first request creates `otel_traces`. Table formats can supply rows of their own. See
@@ -773,8 +793,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
+- `CREATE TABLE t LIKE source`, which copies the columns, partitioning and format of a table, or the
+  columns of a view. It was rejected as not implemented.
+
 - A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
   result for every element. It was refused.
+
+- `FROM source INSERT INTO a SELECT ... INSERT INTO b SELECT ...`, which inserts into several tables,
+  each with its own `SELECT` and `WHERE` of the source. It was a syntax error.
 
 - New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
   columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
@@ -805,9 +831,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   time waiting, writing and publishing, and refusals due to table limits and small files.
   Maintenance checks a pressured table before the next catalog scan and shares slots
   among ready tables of equal priority in order of their last check.
-- `FROM source INSERT INTO a SELECT ... INSERT INTO b SELECT ...`, which inserts into several tables,
-  each with its own `SELECT` and `WHERE` of the source. It was a syntax error.
-
 - The server warns when other files on the block cache's disks leave it less than half its size,
   and logs when it has its space again. The cache keeps a fifth of each disk free, so on a disk
   that other files fill it shrinks to 1 GiB, and queries found little of what they read cached

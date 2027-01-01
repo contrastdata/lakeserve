@@ -168,7 +168,9 @@ impl PlanResolver<'_> {
         {
             return Err(PlanError::invalid("alias expression expected for column"));
         }
-        let (input, resolved) = self.resolve_projection_list(input, aliases, state).await?;
+        let (input, resolved) = self
+            .resolve_projection_list(input, aliases, None, state)
+            .await?;
         let mut aliases: IndexMap<String, AliasEntry> = resolved
             .into_iter()
             .map(|named| {

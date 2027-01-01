@@ -117,6 +117,7 @@ define_operator!(Tilde, [Tilde]);
 define_operator!(ExclamationMark, [ExclamationMark]);
 define_operator!(DoubleEquals, [Equals, Equals]);
 define_operator!(DoubleVerticalBar, [VerticalBar, VerticalBar]);
+define_operator!(Pipe, [VerticalBar, GreaterThan]);
 define_operator!(DoubleColon, [Colon, Colon]);
 define_operator!(DoubleLessThan, [LessThan, LessThan]);
 define_operator!(DoubleGreaterThan, [GreaterThan, GreaterThan]);
