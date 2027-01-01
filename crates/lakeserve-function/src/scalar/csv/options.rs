@@ -1,9 +1,8 @@
-use std::ops::Range;
-
-use datafusion::arrow::array::{Array, MapArray, StringArray};
+use datafusion::arrow::array::{Array, MapArray};
 use datafusion::error::Result;
 use datafusion_common::exec_err;
-use lakeserve_common::spec::{ARROW_MAP_KEY_FIELD_NAME, ARROW_MAP_VALUE_FIELD_NAME};
+
+use crate::scalar::text_format::TextOptions;
 
 /// Which CSV expression function is reading the options.
 ///
@@ -14,6 +13,8 @@ pub(super) enum CsvFunction {
     From,
     To,
     SchemaOf,
+    /// A read of files.
+    Read,
 }
 
 impl CsvFunction {
@@ -22,6 +23,7 @@ impl CsvFunction {
             Self::From => "from_csv",
             Self::To => "to_csv",
             Self::SchemaOf => "schema_of_csv",
+            Self::Read => "read_csv",
         }
     }
 }
@@ -98,69 +100,21 @@ const VALID_CODECS: [&str; 7] = [
     "gzip",
 ];
 
-/// The key and value columns of the options map, together with the entry range of its first row.
-///
-/// The options argument is one map for the whole batch, but `make_scalar_function` pads a scalar
-/// argument to one value per row, so the flattened entries repeat that map once per row. Only the
-/// first row is read: the rest are copies, and walking them would validate the same option once
-/// per row of the batch.
-fn first_row_entries(map: &MapArray) -> Option<(&StringArray, &StringArray, Range<usize>)> {
-    if map.is_empty() || map.is_null(0) {
-        return None;
-    }
-    let keys = map
-        .entries()
-        .column_by_name(ARROW_MAP_KEY_FIELD_NAME)?
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    let values = map
-        .entries()
-        .column_by_name(ARROW_MAP_VALUE_FIELD_NAME)?
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    let offsets = map.value_offsets();
-    let start = *offsets.first()? as usize;
-    let end = *offsets.get(1)? as usize;
-    Some((keys, values, start..end))
-}
-
-/// Returns the effective value of the `key` option, or `None` when the map does not carry it.
+/// The options in the argument of a function.
 ///
 /// Spark reads CSV options through a `CaseInsensitiveMap`, so `SEP` selects the same option as
-/// `sep` and a later case-variant of a key shadows an earlier one: the last match wins. A null
-/// value yields `None` rather than an empty string.
-pub(super) fn find_option<'a>(map: &'a MapArray, key: &str) -> Option<&'a str> {
-    let (keys, values, entries) = first_row_entries(map)?;
-    keys.iter()
-        .zip(values.iter())
-        .take(entries.end)
-        .skip(entries.start)
-        .filter_map(|(entry_key, entry_value)| match entry_key {
-            Some(entry_key) if entry_key.eq_ignore_ascii_case(key) => Some(entry_value),
-            _ => None,
-        })
-        .next_back()
-        .flatten()
-}
-
-/// Returns the effective value of an option that has a fallback alias.
-///
-/// Spark reads the `primary` key, falling back to `alias`
-/// (`parameters.get(primary).orElse(alias)`), and validates or uses only that effective value: a
-/// shadowed invalid `alias` is ignored when `primary` is present. All of the `sep`/`delimiter`,
-/// `encoding`/`charset`, and `compression`/`codec` precedence pairs go through here.
-pub(super) fn find_option_with_alias<'a>(
-    map: &'a MapArray,
-    primary: &str,
-    alias: &str,
-) -> Option<&'a str> {
-    find_option(map, primary).or_else(|| find_option(map, alias))
+/// `sep` and a later case-variant of a key shadows an earlier one: the last match wins.
+pub(super) fn options_of(map: Option<&MapArray>) -> TextOptions {
+    let mut entries = TextOptions::from_map(map).entries().to_vec();
+    entries.reverse();
+    TextOptions::new(entries)
 }
 
 /// Returns the text between two values, which is a comma by default. As in Spark's
 /// `CSVExprUtils.toDelimiterStr`, a backslash and a letter such as `\\t` can stand for a character.
-pub(super) fn separator(map: &MapArray) -> Result<String> {
-    let text = find_option_with_alias(map, "sep", "delimiter").unwrap_or(",");
+pub(super) fn separator(options: &TextOptions) -> Result<String> {
+    let text = options.get("sep").or(options.get("delimiter"));
+    let text = text.unwrap_or(",");
     if text.is_empty() {
         return exec_err!("Delimiter cannot be empty");
     }
@@ -194,29 +148,28 @@ pub(super) fn separator(map: &MapArray) -> Result<String> {
 /// while building the options, not while parsing a row. Value validation, by contrast, is lazy
 /// (see [`validate_options`]).
 pub(super) fn reject_null_entries(map: &MapArray, function: CsvFunction) -> Result<()> {
-    let Some((keys, values, entries)) = first_row_entries(map) else {
+    if map.is_empty() || map.is_null(0) {
         return Ok(());
-    };
-    for (key, value) in keys
+    }
+    // The map is the same in all rows.
+    if map
+        .value(0)
+        .columns()
         .iter()
-        .zip(values.iter())
-        .take(entries.end)
-        .skip(entries.start)
+        .any(|column| column.null_count() > 0)
     {
-        if key.is_none() || value.is_none() {
-            return exec_err!(
-                "Failed preparing of the function `{}` for call. Please, double check function's arguments.",
-                function.name()
-            );
-        }
+        return exec_err!(
+            "Failed preparing of the function `{}` for call. Please, double check function's arguments.",
+            function.name()
+        );
     }
     Ok(())
 }
 
-/// Rejects an invalid value for any CSV option present in `map`.
+/// Rejects an invalid value for any CSV option present in `options`.
 ///
 /// Read-driven, matching Spark: each canonical option is validated by reading its effective value
-/// from the case-insensitive map (last case-variant wins, via [`find_option`]), not by scanning raw
+/// from the case-insensitive map (last case-variant wins, via [`options_of`]), not by scanning raw
 /// entries. A shadowed value (an earlier case-variant, or the losing side of an alias such as
 /// `delimiter` when `sep` is present) is never read and therefore never validated.
 ///
@@ -225,15 +178,15 @@ pub(super) fn reject_null_entries(map: &MapArray, function: CsvFunction) -> Resu
 /// not seen when every input row is NULL. Callers therefore invoke this only when the input has at
 /// least one non-null row; the structural NULL-entry check ([`reject_null_entries`]) runs
 /// unconditionally instead. Unknown keys are ignored, also matching Spark.
-pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<()> {
+pub(super) fn validate_options(options: &TextOptions, function: CsvFunction) -> Result<()> {
     for option in BOOL_OPTIONS {
-        if let Some(value) = find_option(map, option) {
+        if let Some(value) = options.get(option) {
             parse_bool_option(Some(value), option, false)?;
         }
     }
     // Read with Scala's `String.toBoolean`, which quotes the value instead of naming the option.
     for option in TO_BOOLEAN_OPTIONS {
-        if let Some(value) = find_option(map, option)
+        if let Some(value) = options.get(option)
             && !fold_eq(value, "true")
             && !fold_eq(value, "false")
         {
@@ -243,16 +196,16 @@ pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<
     // Spark measures the value with Java's `String.length`, which counts UTF-16 code units:
     // an emoji is two units and is rejected, while `ñ` is one and is accepted.
     for option in SINGLE_CHAR_OPTIONS {
-        if let Some(value) = find_option(map, option)
+        if let Some(value) = options.get(option)
             && value.encode_utf16().count() > 1
         {
             return exec_err!("{option} cannot be more than one character.");
         }
     }
     // Spark reads `sep`, falling back to `delimiter`; only the value it would read is validated.
-    separator(map)?;
+    separator(options)?;
     for option in INT_OPTIONS {
-        if let Some(value) = find_option(map, option)
+        if let Some(value) = options.get(option)
             && value.parse::<i32>().is_err()
         {
             return exec_err!("{option} should be an integer. Found {value}.");
@@ -260,18 +213,18 @@ pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<
     }
     // `inputBufferSize` (`.toInt`) and `samplingRatio` (`.toDouble`) both report the raw value.
     for option in TO_INT_OPTIONS {
-        if let Some(value) = find_option(map, option)
+        if let Some(value) = options.get(option)
             && value.parse::<i32>().is_err()
         {
             return exec_err!("For input string: \"{value}\"");
         }
     }
-    if let Some(value) = find_option(map, SAMPLING_RATIO_OPTION)
+    if let Some(value) = options.get(SAMPLING_RATIO_OPTION)
         && value.parse::<f64>().is_err()
     {
         return exec_err!("For input string: \"{value}\"");
     }
-    if let Some(value) = find_option(map, UNESCAPED_QUOTE_HANDLING_OPTION)
+    if let Some(value) = options.get(UNESCAPED_QUOTE_HANDLING_OPTION)
         && !UNESCAPED_QUOTE_HANDLING_VALUES
             .iter()
             .any(|x| fold_eq(value, x))
@@ -286,7 +239,7 @@ pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<
     // The writer requires at most one Unicode character, which Spark measures as at most two UTF-16
     // code units, so `ab` (two units) is accepted but `abc` (three) is not. The reader ignores it.
     if function == CsvFunction::To
-        && let Some(value) = find_option(map, LINE_SEP_OPTION)
+        && let Some(value) = options.get(LINE_SEP_OPTION)
     {
         if value.is_empty() {
             return exec_err!("requirement failed: '{LINE_SEP_OPTION}' cannot be an empty string.");
@@ -300,7 +253,7 @@ pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<
     // An unrecognized mode is not an error: Spark warns and falls back to PERMISSIVE. Only
     // `from_csv` rejects `DROPMALFORMED`.
     if function == CsvFunction::From
-        && let Some(value) = find_option(map, MODE_OPTION)
+        && let Some(value) = options.get(MODE_OPTION)
         && fold_eq(value, DROP_MALFORMED_MODE)
     {
         return exec_err!(
@@ -310,7 +263,7 @@ pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<
     // Spark reads `encoding`, falling back to its alias `charset`; only the value it would read is
     // validated, so a bad `charset` is ignored when `encoding` is present. Matched
     // case-insensitively (Spark lower-cases with `Locale.ROOT`) against a set narrower than Java's.
-    if let Some(value) = find_option_with_alias(map, "encoding", "charset")
+    if let Some(value) = options.get("encoding").or(options.get("charset"))
         && !VALID_CHARSETS.iter().any(|c| value.eq_ignore_ascii_case(c))
     {
         return exec_err!(
@@ -319,7 +272,7 @@ pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<
     }
     // Spark reads `compression`, falling back to its alias `codec`; only the effective value is
     // validated against the registered codecs, case-insensitively.
-    if let Some(value) = find_option_with_alias(map, "compression", "codec")
+    if let Some(value) = options.get("compression").or(options.get("codec"))
         && !VALID_CODECS.iter().any(|c| value.eq_ignore_ascii_case(c))
     {
         return exec_err!(

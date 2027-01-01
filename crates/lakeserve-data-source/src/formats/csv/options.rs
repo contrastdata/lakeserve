@@ -15,7 +15,7 @@ use crate::utils::char_to_u8;
 impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
     fn build_partial_options(self) -> DataSourceResult<CsvReadPartialOptions> {
         Ok(CsvReadPartialOptions {
-            delimiter: Some(self.delimiter as char),
+            delimiter: Some((self.delimiter as char).to_string()),
             quote: Some(Some(self.quote as char)),
             // DataFusion's default is no escape character. It is not taken as a setting, so that
             // Spark's default `\` applies unless an option says otherwise.
@@ -26,11 +26,10 @@ impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
             null_regex: self.null_regex,
             line_sep: Some(self.terminator.map(|b| b as char)),
             infer_schema: None,
-            schema_infer_max_records: self.schema_infer_max_rec,
+            schema_infer_max_records: self.schema_infer_max_rec.map(Some),
             multi_line: self.newlines_in_values,
             allow_truncated_rows: self.truncated_rows,
-            mode: None,
-            path_glob_filter: None,
+            ..CsvReadPartialOptions::default()
         })
     }
 }
@@ -50,7 +49,9 @@ impl BuildPartialOptions<CsvWritePartialOptions> for CsvOptions {
 }
 
 impl CsvReadOptions {
-    pub fn into_table_options(self) -> DataSourceResult<CsvOptions> {
+    /// The options that differ from Spark's defaults in how the text is read, by their names in
+    /// Spark.
+    pub(super) fn text_options(&self) -> DataSourceResult<Vec<(String, String)>> {
         let CsvReadOptions {
             delimiter,
             quote,
@@ -60,24 +61,150 @@ impl CsvReadOptions {
             null_value,
             null_regex,
             line_sep,
-            infer_schema,
-            schema_infer_max_records,
+            infer_schema: _,
+            schema_infer_max_records: _,
             multi_line,
             allow_truncated_rows,
             mode,
             path_glob_filter: _,
+            positive_inf,
+            negative_inf,
+            date_format,
+            timestamp_format,
+            timestamp_ntz_format,
+            ignore_leading_white_space,
+            ignore_trailing_white_space,
+            enforce_schema,
+            nan_value,
+            column_name_of_corrupt_record,
+            char_to_escape_quote_escaping,
+            empty_value,
+            time_zone,
+            encoding,
+            prefer_date,
+            column_pruning,
         } = self;
+        if !null_value.is_empty() && !null_regex.is_empty() {
+            return Err(DataSourceError::InvalidOption {
+                key: "null_value/null_regex".to_string(),
+                value: "CSV `null_value` and `null_regex` cannot be both set".to_string(),
+                cause: None,
+            });
+        }
+        let character = |character: &Option<char>, default: Option<char>| {
+            (*character != default).then(|| character.map(String::from).unwrap_or_default())
+        };
+        let text = |text: &str, default| (text != default).then(|| text.to_string());
+        let flag = |flag: bool, default| (flag != default).then(|| flag.to_string());
+        let mode = match mode {
+            ParseMode::Permissive => None,
+            ParseMode::DropMalformed => Some("DROPMALFORMED".to_string()),
+            ParseMode::FailFast => Some("FAILFAST".to_string()),
+        };
+        let options = [
+            ("sep", text(delimiter, ",")),
+            ("quote", character(quote, Some('"'))),
+            ("escape", character(escape, Some('\\'))),
+            ("comment", character(comment, None)),
+            ("header", flag(*header, false)),
+            ("nullValue", text(null_value, "")),
+            ("nullRegex", text(null_regex, "")),
+            ("lineSep", character(line_sep, None)),
+            ("multiLine", flag(*multi_line, false)),
+            ("allowTruncatedRows", flag(*allow_truncated_rows, true)),
+            ("mode", mode),
+            ("positiveInf", positive_inf.clone()),
+            ("negativeInf", negative_inf.clone()),
+            ("dateFormat", date_format.clone()),
+            ("timestampFormat", timestamp_format.clone()),
+            ("timestampNTZFormat", timestamp_ntz_format.clone()),
+            (
+                "ignoreLeadingWhiteSpace",
+                ignore_leading_white_space.clone(),
+            ),
+            (
+                "ignoreTrailingWhiteSpace",
+                ignore_trailing_white_space.clone(),
+            ),
+            ("enforceSchema", enforce_schema.clone()),
+            ("nanValue", nan_value.clone()),
+            (
+                "columnNameOfCorruptRecord",
+                column_name_of_corrupt_record.clone(),
+            ),
+            (
+                "charToEscapeQuoteEscaping",
+                char_to_escape_quote_escaping.clone(),
+            ),
+            ("emptyValue", empty_value.clone()),
+            ("timeZone", time_zone.clone()),
+            ("encoding", encoding.clone()),
+            ("preferDate", prefer_date.clone()),
+            ("columnPruning", column_pruning.clone()),
+        ];
+        let options = options.into_iter();
+        Ok(options
+            .filter_map(|(name, value)| Some((name.to_string(), value?)))
+            .collect())
+    }
+
+    /// The options of the reader of files whose columns are all strings, or `None` if one of them
+    /// needs the reader of the values that Spark reads.
+    pub(super) fn into_table_options(self) -> DataSourceResult<Option<CsvOptions>> {
+        let CsvReadOptions {
+            delimiter,
+            quote,
+            escape,
+            comment,
+            header,
+            null_value,
+            null_regex,
+            line_sep,
+            infer_schema: _,
+            schema_infer_max_records: _,
+            multi_line,
+            allow_truncated_rows,
+            mode,
+            path_glob_filter: _,
+            // These say how values of other types are written.
+            positive_inf: _,
+            negative_inf: _,
+            nan_value: _,
+            date_format: _,
+            timestamp_format: _,
+            timestamp_ntz_format: _,
+            time_zone: _,
+            prefer_date: _,
+            encoding: _,
+            // The column is read by the other reader.
+            column_name_of_corrupt_record: _,
+            ignore_leading_white_space,
+            ignore_trailing_white_space,
+            enforce_schema,
+            char_to_escape_quote_escaping,
+            empty_value,
+            column_pruning,
+        } = self;
+        let mut others = [
+            ignore_leading_white_space,
+            ignore_trailing_white_space,
+            enforce_schema,
+            char_to_escape_quote_escaping,
+            empty_value,
+            column_pruning,
+        ]
+        .into_iter();
+        let mut separator = delimiter.chars();
+        let (Some(delimiter), None) = (separator.next(), separator.next()) else {
+            return Ok(None);
+        };
+        if others.any(|option| option.is_some()) || mode == ParseMode::DropMalformed {
+            return Ok(None);
+        }
         // The reader treats a value as null when the pattern matches it anywhere, and treats only
         // empty values as null without a pattern. Empty values stay null with either option, as
         // Spark reads an empty unquoted value as null whatever `nullValue` is.
         let null_regex = match (null_value.as_str(), null_regex.as_str()) {
-            (nv, nr) if !nv.is_empty() && !nr.is_empty() => {
-                return Err(DataSourceError::InvalidOption {
-                    key: "null_value/null_regex".to_string(),
-                    value: "CSV `null_value` and `null_regex` cannot be both set".to_string(),
-                    cause: None,
-                });
-            }
             (nv, _) if !nv.is_empty() => Some(format!("^(?:{})?$", regex::escape(nv))),
             (_, nr) if !nr.is_empty() => {
                 // The pattern is checked as it is used: one that is valid alone may not be
@@ -139,24 +266,7 @@ impl CsvReadOptions {
                 })
             })
             .transpose()?;
-        // The reader cannot drop rows, so a mode that would drop them is rejected rather than
-        // read as another mode.
-        if mode == ParseMode::DropMalformed {
-            return Err(DataSourceError::InvalidOption {
-                key: "mode".to_string(),
-                value: "DROPMALFORMED".to_string(),
-                cause: Some(
-                    "the CSV reader does not support this mode; use PERMISSIVE or FAILFAST"
-                        .to_string(),
-                ),
-            });
-        }
-        let schema_infer_max_rec = if infer_schema {
-            Some(schema_infer_max_records)
-        } else {
-            Some(0)
-        };
-        Ok(CsvOptions {
+        Ok(Some(CsvOptions {
             has_header: Some(header),
             delimiter,
             quote,
@@ -164,11 +274,10 @@ impl CsvReadOptions {
             escape,
             comment,
             null_regex,
-            schema_infer_max_rec,
             newlines_in_values: Some(multi_line),
             truncated_rows: Some(allow_truncated_rows && mode == ParseMode::Permissive),
             ..CsvOptions::default()
-        })
+        }))
     }
 }
 
@@ -263,10 +372,22 @@ impl ResolveOptions for CsvWriteOptions {
 #[cfg(test)]
 mod tests {
     use datafusion::prelude::SessionContext;
+    use datafusion_common::config::CsvOptions;
     use datafusion_common::parsers::CompressionTypeVariant;
 
+    use crate::error::{DataSourceError, DataSourceResult};
     use crate::options::r#gen::{CsvReadOptions, CsvWriteOptions};
     use crate::options::{ResolveOptions, option_list};
+
+    fn table_options(options: CsvReadOptions) -> DataSourceResult<CsvOptions> {
+        options.text_options()?;
+        let options = options.into_table_options()?;
+        options.ok_or_else(|| DataSourceError::InvalidOption {
+            key: String::new(),
+            value: String::new(),
+            cause: None,
+        })
+    }
 
     #[test]
     fn test_resolve_csv_read_options() -> datafusion_common::Result<()> {
@@ -286,7 +407,7 @@ mod tests {
             ("compression", "bzip2"),
         ]);
         let options = CsvReadOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
+            .and_then(table_options)
             .map_err(datafusion_common::DataFusionError::from)?;
         assert_eq!(options.delimiter, b'!');
         assert_eq!(options.quote, b'(');
@@ -296,71 +417,40 @@ mod tests {
         assert_eq!(options.null_value, None);
         assert_eq!(options.null_regex, Some("^(?:MEOW)?$".to_string()));
         assert_eq!(options.terminator, Some(b'@'));
-        // `inferSchema` defaults to `false` (Spark parity), which collapses
-        // `schema_infer_max_rec` to `Some(0)` regardless of the user-supplied
-        // `schema_infer_max_records` value above.
-        assert_eq!(options.schema_infer_max_rec, Some(0));
         assert_eq!(options.newlines_in_values, Some(true));
         // As in Spark, the compression of a file read is that of its extension.
         assert_eq!(options.compression, CompressionTypeVariant::UNCOMPRESSED);
 
-        let kv = option_list(&[("inferSchema", "false")]);
-        let options = CsvReadOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
-            .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.schema_infer_max_rec, Some(0));
-
-        let kv = option_list(&[("inferSchema", "true")]);
-        let options = CsvReadOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
-            .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.schema_infer_max_rec, Some(1000));
-
-        let kv = option_list(&[("infer_schema", "false")]);
-        let options = CsvReadOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
-            .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.schema_infer_max_rec, Some(0));
-
-        let kv = option_list(&[
-            ("inferSchema", "false"),
-            ("schema_infer_max_records", "500"),
-        ]);
-        let options = CsvReadOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
-            .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.schema_infer_max_rec, Some(0));
-
         let kv = option_list(&[("null_value", "MEOW"), ("null_regex", "MEOW")]);
-        let result = CsvReadOptions::resolve(&state, vec![kv]).and_then(|o| o.into_table_options());
+        let result = CsvReadOptions::resolve(&state, vec![kv]).and_then(table_options);
         assert!(result.is_err());
 
         let kv = option_list(&[("null_regex", "MEOW")]);
         let options = CsvReadOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
+            .and_then(table_options)
             .map_err(datafusion_common::DataFusionError::from)?;
         assert_eq!(options.null_value, None);
         assert_eq!(options.null_regex, Some("^$|(?:MEOW)".to_string()));
 
         let kv = option_list(&[("nullValue", "1.5*")]);
         let options = CsvReadOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
+            .and_then(table_options)
             .map_err(datafusion_common::DataFusionError::from)?;
         assert_eq!(options.null_regex, Some(r"^(?:1\.5\*)?$".to_string()));
 
         let options = CsvReadOptions::resolve(&state, vec![])
-            .and_then(|o| o.into_table_options())
+            .and_then(table_options)
             .map_err(datafusion_common::DataFusionError::from)?;
         assert_eq!(options.null_regex, None);
         assert_eq!(options.quote, b'"');
 
         let kv = option_list(&[("nullRegex", "(")]);
-        let result = CsvReadOptions::resolve(&state, vec![kv]).and_then(|o| o.into_table_options());
+        let result = CsvReadOptions::resolve(&state, vec![kv]).and_then(table_options);
         assert!(result.is_err());
 
         let kv = option_list(&[("quote", "")]);
         let options = CsvReadOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
+            .and_then(table_options)
             .map_err(datafusion_common::DataFusionError::from)?;
         assert_eq!(options.quote, b'\0');
 
@@ -393,16 +483,15 @@ mod tests {
         ];
         for (kv, expected) in cases {
             let options = CsvReadOptions::resolve(&state, vec![option_list(kv)])
-                .and_then(|o| o.into_table_options())
+                .and_then(table_options)
                 .map_err(datafusion_common::DataFusionError::from)?;
             assert_eq!(options.truncated_rows, Some(*expected), "{kv:?}");
         }
 
-        // The reader cannot drop malformed rows, so `DROPMALFORMED` is rejected.
+        // This reader cannot drop malformed rows.
         for mode in ["DROPMALFORMED", "dropMalformed"] {
             let kv = option_list(&[("mode", mode)]);
-            let result =
-                CsvReadOptions::resolve(&state, vec![kv]).and_then(|o| o.into_table_options());
+            let result = CsvReadOptions::resolve(&state, vec![kv]).and_then(table_options);
             assert!(result.is_err(), "{mode}");
         }
 
@@ -454,7 +543,7 @@ mod tests {
 
         let read = |kv: &[(&str, &str)]| {
             CsvReadOptions::resolve(&state, vec![option_list(kv)])
-                .and_then(|o| o.into_table_options())
+                .and_then(table_options)
                 .map_err(datafusion_common::DataFusionError::from)
         };
         let write = |kv: &[(&str, &str)]| {
@@ -485,7 +574,7 @@ mod tests {
         let mut state = state;
         state.table_options_mut().csv.escape = Some(b'~');
         let options = CsvReadOptions::resolve(&state, vec![])
-            .and_then(|o| o.into_table_options())
+            .and_then(table_options)
             .map_err(datafusion_common::DataFusionError::from)?;
         assert_eq!(options.escape, Some(b'~'));
         Ok(())

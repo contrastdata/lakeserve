@@ -24,6 +24,29 @@
       parser: crate::options::parsers::parse_optional_string
 
 # TODO: Delimiter can be one or more characters
+
+- key: delimiter
+  description: |
+    Sets the separator between the values of a row, of one or more characters.
+  default:
+    value: ","
+    parser: crate::options::parsers::parse_string
+  supported: true
+  rust_type: String
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - delimiter
+        - sep
+      parser: crate::options::parsers::parse_string
+    - type: table_property
+      keys:
+        - option.delimiter
+        - option.sep
+      parser: crate::options::parsers::parse_string
+
 - key: delimiter
   description: |
     Sets a single character separator for each field and value.
@@ -33,7 +56,6 @@
   supported: true
   rust_type: char
   scopes:
-    - read
     - write
   origins:
     - type: option
@@ -236,11 +258,12 @@
 - key: schema_infer_max_records
   description: |
     The maximum number of rows to read from CSV files for schema inference if needed.
+    By default, all rows are read, as in Spark.
   default:
-    value: "1000"
-    parser: crate::options::parsers::parse_usize
+    value: ""
+    parser: crate::options::parsers::parse_optional_usize
   supported: true
-  rust_type: usize
+  rust_type: "Option<usize>"
   scopes:
     - read
   origins:
@@ -248,12 +271,12 @@
       keys:
         - schema_infer_max_records
         - schemaInferMaxRecords
-      parser: crate::options::parsers::parse_usize
+      parser: crate::options::parsers::parse_optional_usize
     - type: table_property
       keys:
         - option.schema_infer_max_records
         - option.schemaInferMaxRecords
-      parser: crate::options::parsers::parse_usize
+      parser: crate::options::parsers::parse_optional_usize
 
 - key: multi_line
   description: |
@@ -381,10 +404,10 @@
   description: |
     Sets the string representation of a positive infinity value.
   default:
-    value: "Inf"
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -392,21 +415,21 @@
       keys:
         - positive_inf
         - positiveInf
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.positive_inf
         - option.positiveInf
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: negative_inf
   description: |
     Sets the string representation of a negative infinity value.
   default:
-    value: "-Inf"
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -414,12 +437,34 @@
       keys:
         - negative_inf
         - negativeInf
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.negative_inf
         - option.negativeInf
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
+
+- key: date_format
+  description: |
+    Sets the string that indicates a date format. Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - date_format
+        - dateFormat
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.date_format
+        - option.dateFormat
+      parser: crate::options::parsers::parse_optional_string
 
 - key: date_format
   description: |
@@ -430,7 +475,6 @@
   supported: false
   rust_type: String
   scopes:
-    - read
     - write
   origins:
     - type: option
@@ -448,12 +492,33 @@
   description: |
     Sets the string that indicates a timestamp format. Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
   default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - timestamp_format
+        - timestampFormat
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.timestamp_format
+        - option.timestampFormat
+      parser: crate::options::parsers::parse_optional_string
+
+- key: timestamp_format
+  description: |
+    Sets the string that indicates a timestamp format. Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
+  default:
     value: "yyyy-MM-dd'T'HH:mm:ss[.SSS][XXX]"
     parser: crate::options::parsers::parse_string
   supported: false
   rust_type: String
   scopes:
-    - read
     - write
   origins:
     - type: option
@@ -472,12 +537,34 @@
     Sets the string that indicates a timestamp without timezone format.
     Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
   default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - timestamp_ntz_format
+        - timestampNTZFormat
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.timestamp_ntz_format
+        - option.timestampNTZFormat
+      parser: crate::options::parsers::parse_optional_string
+
+- key: timestamp_ntz_format
+  description: |
+    Sets the string that indicates a timestamp without timezone format.
+    Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
+  default:
     value: "yyyy-MM-dd'T'HH:mm:ss[.SSS]"
     parser: crate::options::parsers::parse_string
   supported: false
   rust_type: String
   scopes:
-    - read
     - write
   origins:
     - type: option
@@ -495,10 +582,10 @@
   description: |
     A flag indicating whether or not leading whitespaces from values being read should be skipped.
   default:
-    value: "false"
-    parser: crate::options::parsers::parse_bool
-  supported: false
-  rust_type: bool
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -506,12 +593,34 @@
       keys:
         - ignore_leading_white_space
         - ignoreLeadingWhiteSpace
-      parser: crate::options::parsers::parse_bool
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.ignore_leading_white_space
         - option.ignoreLeadingWhiteSpace
-      parser: crate::options::parsers::parse_bool
+      parser: crate::options::parsers::parse_optional_string
+
+- key: ignore_trailing_white_space
+  description: |
+    A flag indicating whether or not trailing whitespaces from values being read/written should be skipped.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - ignore_trailing_white_space
+        - ignoreTrailingWhiteSpace
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.ignore_trailing_white_space
+        - option.ignoreTrailingWhiteSpace
+      parser: crate::options::parsers::parse_optional_string
 
 - key: ignore_trailing_white_space
   description: |
@@ -522,7 +631,6 @@
   supported: false
   rust_type: bool
   scopes:
-    - read
     - write
   origins:
     - type: option
@@ -545,10 +653,10 @@
     implemented). Though the default value is true, it is recommended to disable the `enforce_schema` option to avoid
     incorrect results. CSV built-in functions ignore this option.
   default:
-    value: "true"
-    parser: crate::options::parsers::parse_bool
-  supported: false
-  rust_type: bool
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -556,21 +664,21 @@
       keys:
         - enforce_schema
         - enforceSchema
-      parser: crate::options::parsers::parse_bool
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.enforce_schema
         - option.enforceSchema
-      parser: crate::options::parsers::parse_bool
+      parser: crate::options::parsers::parse_optional_string
 
 - key: nan_value
   description: |
     Sets the string representation of a non-number value.
   default:
-    value: "NaN"
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -578,12 +686,12 @@
       keys:
         - nan_value
         - nanValue
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.nan_value
         - option.nanValue
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: max_columns
   description: |
@@ -638,9 +746,6 @@
       - `DROPMALFORMED`: Ignores the whole corrupted records. This mode is unsupported in the CSV built-in functions.
       - `FAILFAST`: Throws an exception when it meets corrupted records.
     An unknown mode is treated as `PERMISSIVE`.
-    Lakeserve does not support `DROPMALFORMED` and rejects it. In the `PERMISSIVE` mode, Lakeserve only
-    reads rows that have fewer columns than the schema requires, filling the missing columns with nulls;
-    other malformed rows fail the read. In the `FAILFAST` mode, every malformed row fails the read.
   default:
     value: "PERMISSIVE"
     parser: crate::options::parsers::parse_parse_mode
@@ -664,9 +769,9 @@
     Defaults to the configuration option `sql.column_name_of_corrupt_record` (to be implemented).
   default:
     value: ""
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -674,12 +779,35 @@
       keys:
         - column_name_of_corrupt_record
         - columnNameOfCorruptRecord
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.column_name_of_corrupt_record
         - option.columnNameOfCorruptRecord
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
+
+- key: char_to_escape_quote_escaping
+  description: |
+    Sets a single character used for escaping the escape for the quote character.
+    The default value is the escape character when escape and quote characters are different, \\0 otherwise.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - char_to_escape_quote_escaping
+        - charToEscapeQuoteEscaping
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.char_to_escape_quote_escaping
+        - option.charToEscapeQuoteEscaping
+      parser: crate::options::parsers::parse_optional_string
 
 - key: char_to_escape_quote_escaping
   description: |
@@ -691,7 +819,6 @@
   supported: false
   rust_type: String
   scopes:
-    - read
     - write
   origins:
     - type: option
@@ -732,11 +859,32 @@
     Sets the string representation of an empty value.
   default:
     value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - empty_value
+        - emptyValue
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.empty_value
+        - option.emptyValue
+      parser: crate::options::parsers::parse_optional_string
+
+- key: empty_value
+  description: |
+    Sets the string representation of an empty value.
+  default:
+    value: ""
     parser: crate::options::parsers::parse_string
   supported: false
   rust_type: String
   scopes:
-    - read
     - write
   origins:
     - type: option
@@ -813,11 +961,38 @@
     Defaults to the configuration option `session.time_zone` (to be implemented).
   default:
     value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - time_zone
+        - timeZone
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.time_zone
+        - option.timeZone
+      parser: crate::options::parsers::parse_optional_string
+
+- key: time_zone
+  description: |
+    Sets the string that indicates a time zone ID to be used to format timestamps in the CSV data sources or
+    partition values. The following formats of timeZone are supported:
+      - Region-based zone ID: It should have the form 'area/city', such as 'America/Los_Angeles'.
+      - Zone offset: It should be in the format '(+|-)HH:mm', for example '-08:00' or '+01:00'.
+        Also 'UTC' and 'Z' are supported as aliases of '+00:00'.
+    Other short names like 'CST' are not recommended to use because they can be ambiguous.
+    Defaults to the configuration option `session.time_zone` (to be implemented).
+  default:
+    value: ""
     parser: crate::options::parsers::parse_string
   supported: false
   rust_type: String
   scopes:
-    - read
     - write
   origins:
     - type: option
@@ -858,10 +1033,10 @@
   description: |
     For reading, decodes the CSV files by the given encoding type. CSV built-in functions ignore this option.
   default:
-    value: "UTF-8"
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -869,12 +1044,12 @@
       keys:
         - encoding
         - charset
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.encoding
         - option.charset
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: prefer_date
   description: |
@@ -883,10 +1058,10 @@
     timestamps, try inferring them as `TimestampType` if timestamp format not specified, otherwise infer them as
     `StringType`.
   default:
-    value: "true"
-    parser: crate::options::parsers::parse_bool
-  supported: false
-  rust_type: bool
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -894,12 +1069,12 @@
       keys:
         - prefer_date
         - preferDate
-      parser: crate::options::parsers::parse_bool
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.prefer_date
         - option.preferDate
-      parser: crate::options::parsers::parse_bool
+      parser: crate::options::parsers::parse_optional_string
 
 - key: enable_date_time_parsing_fallback
   description: |
@@ -1015,3 +1190,25 @@
         - option.ignore_leading_white_space
         - option.ignoreLeadingWhiteSpace
       parser: crate::options::parsers::parse_bool
+
+- key: column_pruning
+  description: |
+    Leaves out of the check of a row the columns that a query does not need, as Spark does by default.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes:
+    - read
+  origins:
+    - type: option
+      keys:
+        - column_pruning
+        - columnPruning
+      parser: crate::options::parsers::parse_optional_string
+    - type: table_property
+      keys:
+        - option.column_pruning
+        - option.columnPruning
+      parser: crate::options::parsers::parse_optional_string

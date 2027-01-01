@@ -11,7 +11,7 @@ mod to_json;
 
 mod common;
 
-pub use files::{JsonFileReader, JsonFileSchema};
+pub use files::{JsonFileReader, JsonFileSchema, JsonRows};
 pub use from_json::SparkFromJson;
 pub use get_json_object::SparkGetJsonObject;
 pub use json_as_text::{JsonAsText, json_as_text_udf};

@@ -12,7 +12,7 @@ use datafusion_expr_common::signature::Volatility;
 
 use crate::functions_utils::make_scalar_function;
 use crate::scalar::csv::options::{
-    CsvFunction, find_option, parse_bool_option, reject_null_entries, separator, validate_options,
+    CsvFunction, options_of, parse_bool_option, reject_null_entries, separator, validate_options,
 };
 use crate::scalar::value_text::{
     ColumnWriter, DateTimeFormats, WriteValue, decoded, list_elements, map_elements,
@@ -66,35 +66,37 @@ impl SparkToCsvOptions {
 
     /// Build `SparkToCsvOptions` from a DataFusion `MapArray` of key-value pairs.
     fn from_map(map: &MapArray) -> Result<Self> {
-        validate_options(map, CsvFunction::To)?;
+        let options = options_of(Some(map));
+        validate_options(&options, CsvFunction::To)?;
 
-        let sep = separator(map)?;
+        let sep = separator(&options)?;
 
-        let quote = parse_char_option(find_option(map, Self::QUOTE_OPTION), Self::QUOTE_DEFAULT);
-        let escape = parse_char_option(find_option(map, Self::ESCAPE_OPTION), Self::ESCAPE_DEFAULT);
+        let quote = parse_char_option(options.get(Self::QUOTE_OPTION), Self::QUOTE_DEFAULT);
+        let escape = parse_char_option(options.get(Self::ESCAPE_OPTION), Self::ESCAPE_DEFAULT);
         let escape_quotes = parse_bool_option(
-            find_option(map, Self::ESCAPE_QUOTES_OPTION),
+            options.get(Self::ESCAPE_QUOTES_OPTION),
             Self::ESCAPE_QUOTES_OPTION,
             true,
         )?;
         let quote_all = parse_bool_option(
-            find_option(map, Self::QUOTE_ALL_OPTION),
+            options.get(Self::QUOTE_ALL_OPTION),
             Self::QUOTE_ALL_OPTION,
             false,
         )?;
-        let null_value = find_option(map, Self::NULL_VALUE_OPTION);
+        let null_value = options.get(Self::NULL_VALUE_OPTION);
         let null_value_set = null_value.is_some();
         let null_value = null_value.unwrap_or_default().to_string();
-        let empty_value = find_option(map, Self::EMPTY_VALUE_OPTION)
+        let empty_value = options
+            .get(Self::EMPTY_VALUE_OPTION)
             .unwrap_or(Self::EMPTY_VALUE_DEFAULT)
             .to_string();
         let ignore_leading_whitespace = parse_bool_option(
-            find_option(map, Self::IGNORE_LEADING_WHITESPACE_OPTION),
+            options.get(Self::IGNORE_LEADING_WHITESPACE_OPTION),
             Self::IGNORE_LEADING_WHITESPACE_OPTION,
             true,
         )?;
         let ignore_trailing_whitespace = parse_bool_option(
-            find_option(map, Self::IGNORE_TRAILING_WHITESPACE_OPTION),
+            options.get(Self::IGNORE_TRAILING_WHITESPACE_OPTION),
             Self::IGNORE_TRAILING_WHITESPACE_OPTION,
             true,
         )?;
@@ -110,7 +112,7 @@ impl SparkToCsvOptions {
             empty_value,
             ignore_leading_whitespace,
             ignore_trailing_whitespace,
-            formats: DateTimeFormats::try_new(|name| find_option(map, name).map(str::to_string))?,
+            formats: DateTimeFormats::try_new(|name| options.get(name).map(str::to_string))?,
         })
     }
 }

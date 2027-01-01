@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray};
+use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Fields, Schema, SchemaRef};
-use datafusion_common::cast::as_struct_array;
 use datafusion_common::{Result, internal_err, not_impl_err};
 
 use crate::scalar::json::infer::{InferOptions, RowInference};
 use crate::scalar::json::json_reader::{Scanner, Syntax, read_rows};
+use crate::scalar::text_columns::rows_to_batch;
 use crate::scalar::text_format::{
     ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_ddl_schema,
 };
@@ -25,20 +25,7 @@ impl JsonFileReader {
     /// Checks the options, whose names are those of Spark.
     pub fn try_new(options: Vec<(String, String)>, session_timezone: Arc<str>) -> Result<Self> {
         let options = TextOptions::new(options);
-        if let Some(encoding) = options.get("encoding")
-            && !["UTF-8", "UTF8", "US-ASCII"]
-                .iter()
-                .any(|name| encoding.eq_ignore_ascii_case(name))
-        {
-            return not_impl_err!("JSON files in the encoding {encoding}. They are read as UTF-8");
-        }
-        if let Some(separator) = options.get("lineSep")
-            && !(separator.len() == 1 || separator == "\r\n")
-        {
-            return not_impl_err!(
-                "the line separator {separator:?} of JSON files. It is one ASCII character"
-            );
-        }
+        options.check_text_of_files("JSON")?;
         let reader = Self {
             options,
             session_timezone,
@@ -72,10 +59,7 @@ impl JsonFileReader {
 
     /// What ends a line, or `None` for any of Java's line ends.
     pub fn line_separator(&self) -> Option<u8> {
-        match self.options.get("lineSep")?.as_bytes() {
-            [separator] => Some(*separator),
-            _ => None,
-        }
+        self.options.line_separator()
     }
 
     fn syntax(&self) -> Result<Syntax> {
@@ -88,24 +72,17 @@ impl JsonFileReader {
         TextFormats::try_new(&self.options, &self.session_timezone)
     }
 
-    /// Reads texts into the rows of a schema. A text has no row, one or many.
-    pub fn read(&self, texts: &StringArray, schema: SchemaRef) -> Result<RecordBatch> {
+    /// Reads the texts of a file into the rows of a schema.
+    pub fn rows(&self, schema: SchemaRef) -> Result<JsonRows> {
         if let Some(field) = schema.fields().iter().find(|f| has_variant(f.data_type())) {
             return not_impl_err!("the VARIANT column `{}` of JSON files", field.name());
         }
-        let rows: ArrayRef = read_rows(
-            texts.iter().map(Option::unwrap_or_default),
-            schema.fields(),
-            self.syntax()?,
-            &self.formats()?,
-            &ReadMode::of_files(&self.options),
-        )?;
-        let rows = as_struct_array(&rows)?;
-        let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
-        let columns = rows.columns().to_vec();
-        Ok(RecordBatch::try_new_with_options(
-            schema, columns, &options,
-        )?)
+        Ok(JsonRows {
+            syntax: self.syntax()?,
+            formats: self.formats()?,
+            mode: ReadMode::of_files(&self.options),
+            schema,
+        })
     }
 
     /// An empty schema, to which texts of the files are added.
@@ -117,6 +94,29 @@ impl JsonFileReader {
             session_timezone: Arc::clone(&self.session_timezone),
             rows: RowInference::new(),
         })
+    }
+}
+
+/// Reads the rows of one file, or of a part of it.
+pub struct JsonRows {
+    syntax: Syntax,
+    formats: TextFormats,
+    mode: ReadMode,
+    /// The columns that are read.
+    schema: SchemaRef,
+}
+
+impl JsonRows {
+    /// Reads texts into rows. A text has no row, one or many.
+    pub fn read(&self, texts: &StringArray) -> Result<RecordBatch> {
+        let rows: ArrayRef = read_rows(
+            texts.iter().map(Option::unwrap_or_default),
+            self.schema.fields(),
+            self.syntax,
+            &self.formats,
+            &self.mode,
+        )?;
+        rows_to_batch(&rows, &self.schema)
     }
 }
 
@@ -180,7 +180,9 @@ mod tests {
             return internal_err!("{schema}");
         };
         let texts = StringArray::from_iter_values(texts);
-        let batch = reader(options)?.read(&texts, Arc::new(Schema::new(fields)))?;
+        let batch = reader(options)?
+            .rows(Arc::new(Schema::new(fields)))?
+            .read(&texts)?;
         let columns = batch.columns().iter();
         let columns: Vec<_> = columns
             .map(|column| {
@@ -263,7 +265,7 @@ mod tests {
         );
         // The rows are counted without their fields.
         let texts = StringArray::from_iter_values(texts);
-        let batch = reader(&[])?.read(&texts, Arc::new(Schema::empty()))?;
+        let batch = reader(&[])?.rows(Arc::new(Schema::empty()))?.read(&texts)?;
         assert_eq!(batch.num_rows(), 8);
         Ok(())
     }

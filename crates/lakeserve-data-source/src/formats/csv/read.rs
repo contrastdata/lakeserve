@@ -1,39 +1,88 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use bytes::Bytes;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::Session;
-use datafusion::datasource::file_format::csv::CsvFormat;
+use datafusion::common::runtime::SpawnedTask;
+use datafusion_common::cast::as_string_array;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion_datasource::PartitionedFile;
+use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
-use futures::stream::{self, BoxStream};
-use futures::{StreamExt, TryStreamExt};
-use object_store::delimited::newline_delimited_stream;
-use object_store::{Error as ObjectStoreError, ObjectStoreExt};
+use datafusion_datasource::file_stream::FileOpener;
+use futures::{StreamExt, TryStreamExt, stream};
+use lakeserve_function::scalar::csv::{CsvFileReader, CsvFileTypes};
+use lakeserve_function::scalar::text_files::TextFileReader;
+use object_store::ObjectMeta;
 
-use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
 use super::source::CsvSource;
+use crate::formats::text::rows::TextRowsSource;
+use crate::formats::text::source::TextOpener;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
-use crate::listing::utils::{
-    NanosecondTimestamps, infer_listing_compression, try_merge_normalized,
-};
+use crate::listing::utils::infer_listing_compression;
 use crate::options::r#gen::CsvReadOptions;
+
+/// How many bytes of a file are read by one task for its types.
+const INFERRED_PIECE_SIZE: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CsvReadFormat {
     pub(super) options: CsvReadOptions,
+    pub(super) reader: Arc<TextFileReader>,
+}
+
+impl CsvReadFormat {
+    fn csv_reader(&self) -> Result<&CsvFileReader> {
+        match self.reader.as_ref() {
+            TextFileReader::Csv(reader) => Ok(reader),
+            TextFileReader::Json(_) => internal_err!("CSV files are not read as JSON"),
+        }
+    }
+
+    /// The parts of a file that are read on their own.
+    fn pieces(
+        &self,
+        object: &ObjectMeta,
+        compression: CompressionTypeVariant,
+    ) -> Result<Vec<PartitionedFile>> {
+        let file = PartitionedFile::from(object.clone());
+        if !self.reader.can_split()? || compression != CompressionTypeVariant::UNCOMPRESSED {
+            return Ok(vec![file]);
+        }
+        let starts = (0..object.size).step_by(INFERRED_PIECE_SIZE as usize);
+        let piece = |start: u64| {
+            let end = object.size.min(start + INFERRED_PIECE_SIZE);
+            file.clone().with_range(start as i64, end as i64)
+        };
+        Ok(starts.map(piece).collect())
+    }
+}
+
+/// Reads the types of a part of a file.
+async fn read_types(
+    texts: Arc<TextOpener>,
+    file: PartitionedFile,
+    mut types: CsvFileTypes,
+) -> Result<CsvFileTypes> {
+    let mut batches = texts.open(file)?.await?;
+    while !types.is_done()
+        && let Some(batch) = batches.try_next().await?
+    {
+        types.read(as_string_array(batch.column(0))?)?;
+    }
+    types.finish()?;
+    Ok(types)
 }
 
 #[async_trait::async_trait]
 impl ReadFormat for CsvReadFormat {
     fn reads_as(&self, other: &dyn ReadFormat) -> bool {
-        let Self { options } = self;
+        let Self { options, reader } = self;
         (other as &dyn Any)
             .downcast_ref::<Self>()
-            .is_some_and(|other| *options == other.options)
+            .is_some_and(|other| *options == other.options && *reader == other.reader)
     }
 
     async fn infer_compression(
@@ -51,99 +100,108 @@ impl ReadFormat for CsvReadFormat {
         files: &[ListingFileSample<'_>],
         compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
-        let mut options = self.options.clone().into_table_options()?;
-        options.compression = compression;
-
-        let csv_format = CsvFormat::default().with_options(options.clone());
-
-        let mut schemas: Vec<Schema> = vec![];
-        let Some(mut records_to_read) = options.schema_infer_max_rec else {
-            // `into_table_options` always sets `schema_infer_max_records` to `Some`
-            unreachable!();
-        };
-
-        'outer: for group in files {
+        let mut schema = self.csv_reader()?.infer()?;
+        let mut objects = vec![];
+        let mut has_names = false;
+        for group in files {
+            let texts = TextRowsSource::open_texts(
+                &self.reader,
+                ctx.config().batch_size(),
+                compression.into(),
+                Arc::clone(&group.store),
+            )?;
+            let texts = Arc::new(texts);
             for object in &group.objects {
-                let stream = group.store.get(&object.location).await?;
-                let stream: BoxStream<'static, Result<Bytes>> = stream
-                    .into_stream()
-                    .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))
-                    .boxed();
-
-                let stream =
-                    FileCompressionType::from(options.compression).convert_stream(stream)?;
-                let stream = decode_csv_input_stream(stream, CsvInputDecoder::new(&options));
-                let stream = if options.newlines_in_values.unwrap_or(false) {
-                    newline_delimited_stream(stream.map_err(|error| match error {
-                        DataFusionError::ObjectStore(error) => *error,
-                        error => ObjectStoreError::Generic {
-                            store: "CSV schema inference",
-                            source: Box::new(error),
-                        },
-                    }))
-                    .map_err(DataFusionError::from)
-                    .boxed()
-                } else {
-                    // Without `multiLine`, the decoder ends a quoted value at the end of its line,
-                    // so that every line ends a record, whatever quotes and escapes it has.
-                    line_delimited_stream(stream, options.terminator.unwrap_or(b'\n'))
-                };
-                let (schema, records_read) = csv_format
-                    .infer_schema_from_stream(ctx, records_to_read, stream)
-                    .await
-                    .map_err(|err| {
-                        DataFusionError::Context(
-                            format!("Error when processing CSV file {}", object.location),
-                            Box::new(err),
-                        )
-                    })?;
-
-                records_to_read = records_to_read.saturating_sub(records_read);
-                schemas.push(schema);
-                if records_to_read == 0 {
-                    break 'outer;
+                if !has_names {
+                    let file = PartitionedFile::from(object.clone());
+                    let mut batches = texts.open(file)?.await?;
+                    while !has_names && let Some(batch) = batches.try_next().await? {
+                        has_names = schema.read_names(as_string_array(batch.column(0))?)?;
+                    }
                 }
+                objects.push((Arc::clone(&texts), object));
             }
         }
-
-        let mut schema = try_merge_normalized(schemas, NanosecondTimestamps::WidenToMicrosecond)?;
+        let schema = Arc::new(schema);
         if !self.options.infer_schema {
-            schema = super::convert_string_columns(schema);
+            return Ok(Arc::new(Schema::new(schema.finish(&[])?)));
         }
-        schema = super::rename_default_csv_columns(schema);
-
-        Ok(Arc::new(schema))
+        let mut types = vec![];
+        if let Some(mut limit) = self.options.schema_infer_max_records {
+            for (texts, object) in objects {
+                let file = PartitionedFile::from(object.clone());
+                let read = read_types(texts, file, schema.types_of(true, limit)).await?;
+                limit = read.limit();
+                types.push(read);
+            }
+        } else {
+            let mut pieces = vec![];
+            for (texts, object) in objects {
+                for piece in self.pieces(object, compression)? {
+                    pieces.push((Arc::clone(&texts), piece));
+                }
+            }
+            let schema = &schema;
+            let tasks = pieces.into_iter().map(|(texts, piece)| {
+                let from_start = piece.range.as_ref().is_none_or(|range| range.start == 0);
+                let types = schema.types_of(from_start, usize::MAX);
+                let task = SpawnedTask::spawn(read_types(texts, piece, types));
+                async move {
+                    let types = task.join_unwind().await;
+                    types.map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?
+                }
+            });
+            types = stream::iter(tasks)
+                .buffered(ctx.config().target_partitions().max(1))
+                .try_collect()
+                .await?;
+        }
+        Ok(Arc::new(Schema::new(schema.finish(&types)?)))
     }
 
-    async fn scan(&self, ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {
-        let mut options = self
-            .options
-            .clone()
-            .into_table_options()
-            .map_err(DataFusionError::from)?;
-        options.compression = input.compression;
+    async fn infer_names(
+        &self,
+        ctx: &dyn Session,
+        files: &[ListingFileSample<'_>],
+        compression: CompressionTypeVariant,
+    ) -> Result<SchemaRef> {
+        let mut names = self.clone();
+        names.options.infer_schema = false;
+        names.infer_schema(ctx, files, compression).await
+    }
 
-        // Consult configuration options for default values
-        let has_header = options
-            .has_header
-            .unwrap_or_else(|| ctx.config_options().catalog.has_header);
-        let newlines_in_values = options
-            .newlines_in_values
-            .unwrap_or_else(|| ctx.config_options().catalog.newlines_in_values);
+    async fn scan(&self, _ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {
+        let fields = input.schema.file_schema().fields();
+        let all_strings = fields.iter().all(|f| f.data_type() == &DataType::Utf8);
+        let corrupt_record = self.options.column_name_of_corrupt_record.as_deref();
+        let corrupt_record = corrupt_record.unwrap_or("_corrupt_record");
+        // The fast reader knows strings alone, and keeps `\r\n` in quoted values.
+        let needs_rows = !all_strings
+            || self.options.multi_line
+            || fields.iter().any(|f| f.name() == corrupt_record);
+        let options = match needs_rows {
+            true => None,
+            false => self.options.clone().into_table_options()?,
+        };
+        let source: Arc<dyn FileSource> = match options {
+            Some(mut options) => {
+                options.compression = input.compression;
+                Arc::new(CsvSource::new(input.schema).with_csv_options(options))
+            }
+            None => Arc::new(TextRowsSource::try_new(
+                input.schema,
+                Arc::clone(&self.reader),
+            )?),
+        };
 
-        options.has_header = Some(has_header);
-        options.newlines_in_values = Some(newlines_in_values);
-
-        let source = CsvSource::new(input.schema).with_csv_options(options.clone());
-
-        let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
+        let config = FileScanConfigBuilder::new(input.object_store_url, source)
             .with_file_groups(input.file_groups)
             .with_constraints(input.constraints)
             .with_statistics(input.statistics)
             .with_projection_indices(input.projection)?
             .with_limit(input.limit)
             .with_output_ordering(input.output_ordering)
-            .with_file_compression_type(FileCompressionType::from(options.compression))
+            .with_file_compression_type(FileCompressionType::from(input.compression))
             .with_preserve_order(input.preserve_order)
             .with_output_partitioning(input.output_partitioning)
             .build();
@@ -156,50 +214,13 @@ impl ReadFormat for CsvReadFormat {
     }
 }
 
-/// Splits the stream after its last line end in each piece, so that every piece but the last
-/// ends with a line end.
-fn line_delimited_stream(
-    input: BoxStream<'static, Result<Bytes>>,
-    line_end: u8,
-) -> BoxStream<'static, Result<Bytes>> {
-    stream::unfold(
-        (input, Vec::new(), false),
-        move |(mut input, mut rest, finished)| async move {
-            if finished {
-                return None;
-            }
-            loop {
-                match input.try_next().await {
-                    Ok(Some(bytes)) => {
-                        let Some(end) = memchr::memrchr(line_end, &bytes) else {
-                            rest.extend_from_slice(&bytes);
-                            continue;
-                        };
-                        let mut piece = std::mem::take(&mut rest);
-                        piece.extend_from_slice(&bytes[..=end]);
-                        rest.extend_from_slice(&bytes[end + 1..]);
-                        return Some((Ok(Bytes::from(piece)), (input, rest, false)));
-                    }
-                    Ok(None) if rest.is_empty() => return None,
-                    Ok(None) => {
-                        let piece = Bytes::from(std::mem::take(&mut rest));
-                        return Some((Ok(piece), (input, rest, true)));
-                    }
-                    Err(error) => return Some((Err(error), (input, rest, true))),
-                }
-            }
-        },
-    )
-    .boxed()
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{AsArray, RecordBatch};
     use datafusion::arrow::compute::concat_batches;
-    use datafusion::arrow::datatypes::{DataType, Int64Type};
+    use datafusion::arrow::datatypes::{DataType, Int32Type};
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::physical_plan::collect;
     use datafusion::prelude::SessionContext;
@@ -288,9 +309,9 @@ pub(super) mod tests {
 
             let options = [options, &[("inferSchema", "true")][..]].concat();
             let batch = read(&options, DATA).await?;
-            assert_eq!(batch.column(1).data_type(), &DataType::Int64, "{options:?}");
+            assert_eq!(batch.column(1).data_type(), &DataType::Int32, "{options:?}");
             assert_eq!(strings(&batch, 0), [Some("a"), None, None], "{options:?}");
-            let numbers: Vec<_> = batch.column(1).as_primitive::<Int64Type>().iter().collect();
+            let numbers: Vec<_> = batch.column(1).as_primitive::<Int32Type>().iter().collect();
             assert_eq!(numbers, [Some(1), None, Some(3)], "{options:?}");
         }
         Ok(())
@@ -327,7 +348,6 @@ pub(super) mod tests {
                 ("nullRegex", "(?x)NA # the marker"),
                 ("inferSchema", "true"),
             ][..],
-            &[("mode", "DROPMALFORMED")][..],
         ] {
             assert!(read(options, DATA).await.is_err(), "{options:?}");
         }
@@ -471,6 +491,41 @@ a\b,3
             assert_eq!(batch.num_columns(), 3, "{options:?}");
             assert_eq!(strings(&batch, 0), [Some("\"x")], "{options:?}");
             assert_eq!(strings(&batch, 1), [Some("y\"")], "{options:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_csv_names_need_no_types() -> Result<()> {
+        let state = SessionContext::new().state();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("data.csv");
+        store
+            .put(&path, PutPayload::from_static(b"a,b\n1,2\n"))
+            .await?;
+        let object = store.head(&path).await?;
+        let url = ListingTableUrl::parse("memory:///data.csv")?;
+        let files = [ListingFileSample {
+            url: &url,
+            store,
+            objects: vec![object],
+        }];
+        let options = [("header", "true"), ("inferSchema", "true")];
+        let format = CsvFormatFactory::read(&state, vec![option_list(&options)])?;
+        let compression = CompressionTypeVariant::UNCOMPRESSED;
+        for (schema, data_type) in [
+            (
+                format.infer_names(&state, &files, compression).await?,
+                DataType::Utf8,
+            ),
+            (
+                format.infer_schema(&state, &files, compression).await?,
+                DataType::Int32,
+            ),
+        ] {
+            let fields = schema.fields().iter();
+            let actual = fields.map(|field| (field.name().as_str(), field.data_type()));
+            assert!(actual.eq([("a", &data_type), ("b", &data_type)]));
         }
         Ok(())
     }

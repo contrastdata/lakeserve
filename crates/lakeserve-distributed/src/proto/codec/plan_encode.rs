@@ -373,24 +373,26 @@ impl RemoteExecutionCodec {
                             },
                         ),
                     })
-                } else if let Some(json_source) = file_source.downcast_ref::<JsonTextSource>() {
+                } else if let Some(rows_source) = file_source.downcast_ref::<TextRowsSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
                         self,
                         proto_converter,
                     )?)?;
-                    let options = json_source.reader().options().iter();
-                    NodeKind::JsonText(r#gen::JsonTextExecNode {
+                    let reader = rows_source.reader();
+                    let options = reader.options().iter();
+                    NodeKind::TextRows(r#gen::TextRowsExecNode {
                         base_config,
                         file_compression_type: self
                             .try_encode_file_compression_type(file_scan.file_compression_type)?,
                         options: options
-                            .map(|(name, value)| r#gen::JsonTextOption {
+                            .map(|(name, value)| r#gen::TextRowsOption {
                                 name: name.clone(),
                                 value: value.clone(),
                             })
                             .collect(),
-                        session_timezone: json_source.reader().session_timezone().to_string(),
+                        session_timezone: reader.session_timezone().to_string(),
+                        format: reader.format().to_string(),
                     })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(

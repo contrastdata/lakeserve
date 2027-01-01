@@ -73,6 +73,16 @@ pub trait ReadFormat: Any + Debug + Send + Sync + 'static {
         compression: CompressionTypeVariant,
     ) -> Result<SchemaRef>;
 
+    /// The file schema when only the names of its columns matter, whatever types it has.
+    async fn infer_names(
+        &self,
+        ctx: &dyn Session,
+        files: &[ListingFileSample<'_>],
+        compression: CompressionTypeVariant,
+    ) -> Result<SchemaRef> {
+        self.infer_schema(ctx, files, compression).await
+    }
+
     /// Infer file-level metadata needed for planning.
     /// The metadata includes statistics and ordering. The listing planner
     /// sets `parallel` when a bounded task on this runtime may do the work.
@@ -249,7 +259,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     None
                 } else {
                     read_format
-                        .infer_schema(ctx, &sampled_files, compression)
+                        .infer_names(ctx, &sampled_files, compression)
                         .await
                         .ok()
                 };

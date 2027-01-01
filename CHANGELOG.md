@@ -126,6 +126,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The column of a cast of a cast is named as in Spark: `CAST(CAST(s AS INT) AS BIGINT)`, and `s`
   before. The cast of a column still has the column's name.
 
+- CSV files with types are read as Spark reads them. A value that is not one of its column's type
+  reads as NULL, and `mode` decides what becomes of its row; it failed the query. `inferSchema`
+  infers `INT`, `DECIMAL`, `DATE` and `TIMESTAMP` where Spark does (whole numbers were all `BIGINT`),
+  and from all rows rather than the first 1000, so a large file is read twice. Set
+  `schemaInferMaxRecords` or give a schema to avoid that. Extra fields of a row are left out; they
+  failed the query.
+
 - An interval of days, hours or minutes that is cast to an integer or a DECIMAL is a number of those,
   as in Spark. `CAST(INTERVAL '26' HOUR AS INT)` is 26, and was 93600, the seconds.
 

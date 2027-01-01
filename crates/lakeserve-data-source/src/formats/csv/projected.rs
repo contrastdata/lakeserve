@@ -4,7 +4,8 @@
 //! every field-end offset. For wide `inferSchema=false` files, this decoder instead uses `memchr`
 //! to find record ends without a quote byte, then a SWAR (SIMD Within A Register) byte-equality
 //! scan (one 64-bit mask per 64-byte block) to visit delimiters through the largest projected col.
-//! Records containing quotes are delegated from their start to `csv_core`, arrow-csv's parser.
+//! Records with quotes are read value by value, unless one of them has more than the two quotes
+//! around a value: those are delegated from their start to `csv_core`, arrow-csv's parser.
 //! Field-count validation, header skipping, truncated-row padding, and null handling follow arrow.
 //!
 //! It preserves Spark's comment handling in two departures from arrow-csv caused by `csv_core` DFA quirks:
@@ -16,6 +17,7 @@
 //! `StringArray::try_from_binary` revalidates projected values (one pass over the projected bytes).
 
 use std::io::BufRead;
+use std::ops::Range;
 use std::sync::Arc;
 
 use csv_core::{ReadRecordResult, Reader, ReaderBuilder, Terminator};
@@ -41,6 +43,7 @@ pub struct ProjectedCsvOptions {
     pub comment: Option<u8>,
     pub terminator: Option<u8>,
     pub has_header: bool,
+    // Whether a record can have fewer fields, which are padded, or more, which are dropped
     pub truncated_rows: bool,
     // arrow `ReaderBuilder::with_null_regex`: values it matches are null, else empty values are
     pub null_regex: Option<Regex>,
@@ -52,7 +55,9 @@ pub struct ProjectedCsvDecoder {
     schema: SchemaRef,
     // The delimiter splatted into every byte, for `eq_mask`
     delimiter_pattern: u64,
+    delimiter: u8,
     quote: u8,
+    escape: Option<u8>,
     comment: Option<u8>,
     terminator: Option<u8>,
     num_columns: usize,
@@ -72,6 +77,8 @@ pub struct ProjectedCsvDecoder {
     pending: Vec<u8>,
     // End offsets of the delimiters of current fast-path record up to the largest projected col
     ends: Vec<usize>,
+    // The values of the current record with quotes up to the largest projected column
+    values: Vec<Range<usize>>,
     // `slow` is set while it owns the current record.
     // It's never cloned: `csv_core::Reader::clone` drops part of the DFA (reader.rs:1307-1313).
     slow: bool,
@@ -123,7 +130,9 @@ impl ProjectedCsvDecoder {
         Ok(Self {
             schema: projected,
             delimiter_pattern: u64::from(delimiter) * 0x0101_0101_0101_0101,
+            delimiter,
             quote,
+            escape,
             comment,
             terminator,
             num_columns: schema.fields().len(),
@@ -135,6 +144,7 @@ impl ProjectedCsvDecoder {
                 .map(|_| BinaryBuilder::with_capacity(batch_size, batch_size * 16))
                 .collect(),
             ends: Vec::with_capacity(wanted.last().map_or(0, |&(column, _)| column + 1)),
+            values: Vec::new(),
             wanted,
             rows: 0,
             to_skip: usize::from(has_header),
@@ -156,6 +166,14 @@ impl ProjectedCsvDecoder {
         match self.terminator {
             Some(t) => byte == t,
             None => byte == b'\n' || byte == b'\r',
+        }
+    }
+
+    #[inline]
+    fn find_terminator(&self, haystack: &[u8]) -> Option<usize> {
+        match self.terminator {
+            Some(t) => memchr::memchr(t, haystack),
+            None => memchr::memchr2(b'\n', b'\r', haystack),
         }
     }
 
@@ -246,6 +264,48 @@ impl ProjectedCsvDecoder {
         result
     }
 
+    // As `process_line` for a line with quotes. Returns whether it is read: not if a quoted value
+    // has another quote or an escape in it, or is followed by anything but a delimiter.
+    fn process_quoted_line(&mut self, line: &[u8]) -> Result<bool, ArrowError> {
+        let needed = self.wanted.last().map_or(0, |&(column, _)| column + 1);
+        let mut values = std::mem::take(&mut self.values);
+        values.clear();
+        let mut num_fields = 0;
+        let mut next = Some(0);
+        while let Some(mut start) = next {
+            let end = if line.get(start) == Some(&self.quote) {
+                start += 1;
+                let escape = self.escape.unwrap_or(self.quote);
+                match memchr::memchr2(self.quote, escape, &line[start..]) {
+                    Some(length) if line[start + length] == self.quote => start + length,
+                    _ => break,
+                }
+            } else {
+                let length = memchr::memchr(self.delimiter, &line[start..]);
+                length.map_or(line.len(), |length| start + length)
+            };
+            num_fields += 1;
+            if values.len() < needed {
+                values.push(start..end);
+            }
+            // the delimiter comes after the closing quote, if there is one
+            let end = end + usize::from(line.get(end) == Some(&self.quote));
+            next = match line.get(end) {
+                None => None,
+                Some(&byte) if byte == self.delimiter => Some(end + 1),
+                Some(_) => break,
+            };
+        }
+        let result = match next {
+            None => self
+                .emit_record(num_fields, |_, column| &line[values[column].clone()])
+                .map(|()| true),
+            Some(_) => Ok(false),
+        };
+        self.values = values;
+        result
+    }
+
     // Validates the field count like arrow `RecordDecoder` and appends the projected fields.
     // `field(w, column)` returns the bytes of file `column` (`w`-th projected col in file order).
     #[inline]
@@ -253,8 +313,7 @@ impl ProjectedCsvDecoder {
     where
         F: Fn(usize, usize) -> &'a [u8],
     {
-        if num_fields != self.num_columns && !(self.truncated_rows && num_fields < self.num_columns)
-        {
+        if num_fields != self.num_columns && !self.truncated_rows {
             return Err(ArrowError::CsvError(format!(
                 "incorrect number of fields for line {}, expected {} got {}",
                 self.line_number, self.num_columns, num_fields
@@ -352,11 +411,7 @@ impl Decoder for ProjectedCsvDecoder {
                 continue;
             }
             if self.in_comment {
-                let end = match self.terminator {
-                    Some(t) => memchr::memchr(t, &buf[pos..]),
-                    None => memchr::memchr2(b'\n', b'\r', &buf[pos..]),
-                };
-                match end {
+                match self.find_terminator(&buf[pos..]) {
                     Some(i) => {
                         pos += i + 1;
                         self.in_comment = false;
@@ -386,8 +441,17 @@ impl Decoder for ProjectedCsvDecoder {
                     pos = buf.len();
                 }
                 Some(i) if buf[pos + i] == self.quote => {
-                    // the record contains the quote byte: csv_core parses it from the
-                    // record start, continuing with `buf[pos..]` on the next iteration
+                    if self.pending.is_empty()
+                        && let Some(length) = self.find_terminator(&buf[pos + i..])
+                    {
+                        let end = pos + i + length;
+                        if self.process_quoted_line(&buf[pos..end])? {
+                            pos = end + 1;
+                            continue;
+                        }
+                    }
+                    // csv_core parses the record from its start, continuing with `buf[pos..]` on
+                    // the next iteration
                     self.slow = true;
                     self.slow_out_len = 0;
                     self.slow_ends_len = 0;
@@ -645,13 +709,17 @@ mod tests {
                 ..options(3, &p)
             },
         );
-        assert_matches_arrow(
-            b"a,b,c\n1,2,3,4\n",
-            ProjectedCsvOptions {
-                truncated_rows: true,
-                ..options(3, &p)
-            },
-        );
+        // Arrow refuses more fields than columns; Spark drops them.
+        let truncated = ProjectedCsvOptions {
+            truncated_rows: true,
+            ..options(3, &p)
+        };
+        let read = |input: &[u8]| {
+            ProjectedCsvDecoder::try_new(truncated.clone())
+                .map_err(|e| e.to_string())
+                .and_then(|d| run(d, input, 64))
+        };
+        assert_eq!(read(b"a,b,c\n1,2,3,4\n"), read(b"a,b,c\n1,2,3\n"));
         assert_matches_arrow(
             b"#c\na,b,c\n#x\n1,2,3\n#tail\n",
             ProjectedCsvOptions {
@@ -923,5 +991,30 @@ mod tests {
             assert_eq!(rows, 1);
         }
         Ok(())
+    }
+
+    /// Reads every text of five of these characters, also in a quoted value.
+    #[test]
+    fn test_projected_decoder_reads_quotes_as_arrow() {
+        const CHARACTERS: [u8; 4] = *b"a,\"\n";
+        for (start, escape) in [("", None), ("a,\"", None), ("\"", Some(b'a'))] {
+            let options = ProjectedCsvOptions {
+                has_header: false,
+                truncated_rows: true,
+                escape,
+                batch_size: 8,
+                ..options(8, &[0, 1, 7])
+            };
+            for number in 0..CHARACTERS.len().pow(5) {
+                let digit = |place| number / CHARACTERS.len().pow(place) % CHARACTERS.len();
+                let mut input = start.as_bytes().to_vec();
+                input.extend((0..5).map(|place| CHARACTERS[digit(place)]));
+                let actual = ProjectedCsvDecoder::try_new(options.clone())
+                    .map_err(|e| e.to_string())
+                    .and_then(|d| run(d, &input, 64));
+                let expected = run(ArrowDecoder(arrow_decoder(&options)), &input, 64);
+                assert_eq!(actual, expected, "{:?}", String::from_utf8_lossy(&input));
+            }
+        }
     }
 }

@@ -120,6 +120,11 @@ struct LossyUtf8Decoder {
     incomplete: Vec<u8>,
 }
 
+/// The text of bytes, with U+FFFD where Java replaces what is not UTF-8.
+pub(crate) fn repaired_utf8(bytes: &[u8]) -> Bytes {
+    LossyUtf8Decoder::default().repair(bytes.to_vec(), true)
+}
+
 impl LossyUtf8Decoder {
     fn decode_bytes(&mut self, input: Bytes) -> Bytes {
         if self.incomplete.is_empty() && std::str::from_utf8(&input).is_ok() {

@@ -29,6 +29,7 @@ pub struct TextSource {
     table_schema: TableSchema,
     whole_text: bool,
     line_sep: Option<u8>,
+    lossy: bool,
     batch_size: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
     projection: SplitProjection,
@@ -46,6 +47,7 @@ impl TextSource {
             table_schema,
             whole_text,
             line_sep,
+            lossy: false,
             batch_size: None,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -73,6 +75,12 @@ impl TextSource {
         self
     }
 
+    /// Sets whether invalid UTF-8 is replaced with U+FFFD, rather than an error.
+    pub(crate) fn with_lossy(mut self, lossy: bool) -> Self {
+        self.lossy = lossy;
+        self
+    }
+
     /// Opens files for a source that reads their text in another way.
     pub(crate) fn into_opener(
         mut self,
@@ -93,7 +101,9 @@ impl TextSource {
             DataFusionError::Internal("batch_size must be set before calling builder()".to_string())
         })?;
         let schema = Arc::clone(self.table_schema.file_schema());
-        let mut format = Format::default().with_whole_text(self.whole_text);
+        let mut format = Format::default()
+            .with_whole_text(self.whole_text)
+            .with_lossy(self.lossy);
         if let Some(line_sep) = self.line_sep {
             format = format.with_line_sep(line_sep);
         }

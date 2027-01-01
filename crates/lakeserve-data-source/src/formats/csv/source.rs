@@ -3,17 +3,15 @@ use std::io::{BufReader, Read};
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::csv;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::datasource::file_format::csv::CsvDecoder;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
 use datafusion::physical_plan::{DisplayFormatType, apply_expression_roots};
 use datafusion_common::config::CsvOptions;
-use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
+use datafusion_common::{DataFusionError, Result, exec_datafusion_err, internal_err};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{DecoderDeserializer, deserialize_stream};
 use datafusion_datasource::file::FileSource;
@@ -31,6 +29,7 @@ use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOpti
 
 type CsvBatchReader = Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
 
+/// Scans CSV files whose columns are all read as strings.
 #[derive(Debug, Clone)]
 pub struct CsvSource {
     options: CsvOptions,
@@ -102,13 +101,10 @@ impl CsvSource {
     }
 
     fn open<R: Read + Send + 'static>(&self, reader: R) -> Result<CsvBatchReader> {
-        match self.projected_decoder()? {
-            Some(decoder) => Ok(Box::new(DecoderBatchReader::new(
-                BufReader::new(reader),
-                decoder,
-            ))),
-            None => Ok(Box::new(self.builder()?.build(reader)?)),
-        }
+        Ok(Box::new(DecoderBatchReader::new(
+            BufReader::new(reader),
+            self.decoder()?,
+        )))
     }
 
     fn batch_size(&self) -> Result<usize> {
@@ -117,16 +113,14 @@ impl CsvSource {
         })
     }
 
-    /// The projected decoder covers all-string file schemas (the Spark default
-    /// `inferSchema=false`); typed columns keep the arrow decoder.
-    fn projected_decoder(&self) -> Result<Option<ProjectedCsvDecoder>> {
+    fn decoder(&self) -> Result<ProjectedCsvDecoder> {
         let schema = self.table_schema.file_schema();
-        let all_strings = schema
+        if let Some(other) = schema
             .fields()
             .iter()
-            .all(|field| field.data_type() == &DataType::Utf8);
-        if !all_strings {
-            return Ok(None);
+            .find(|f| f.data_type() != &DataType::Utf8)
+        {
+            return internal_err!("the column `{}` is no STRING", other.name());
         }
         let decoder = ProjectedCsvDecoder::try_new(ProjectedCsvOptions {
             schema: Arc::clone(schema),
@@ -141,32 +135,7 @@ impl CsvSource {
             null_regex: self.null_regex()?,
             batch_size: self.batch_size()?,
         })?;
-        Ok(Some(decoder))
-    }
-
-    fn builder(&self) -> Result<csv::ReaderBuilder> {
-        let mut builder = csv::ReaderBuilder::new(Arc::clone(self.table_schema.file_schema()))
-            .with_delimiter(self.delimiter())
-            .with_batch_size(self.batch_size()?)
-            .with_header(self.has_header())
-            .with_quote(self.quote())
-            .with_truncated_rows(self.truncate_rows())
-            .with_projection(self.projection.file_indices.clone());
-
-        if let Some(terminator) = self.terminator() {
-            builder = builder.with_terminator(terminator);
-        }
-        if let Some(escape) = self.escape() {
-            builder = builder.with_escape(escape);
-        }
-        if let Some(comment) = self.comment() {
-            builder = builder.with_comment(comment);
-        }
-        if let Some(null_regex) = self.null_regex()? {
-            builder = builder.with_null_regex(null_regex);
-        }
-
-        Ok(builder)
+        Ok(decoder)
     }
 }
 
@@ -306,12 +275,11 @@ impl FileOpener for CsvOpener {
                 )
                 .await?
                 .map_err(DataFusionError::from);
-                let decoder = config.builder()?.build_decoder();
+                let decoder = config.decoder()?;
                 let input = file_compression_type.convert_stream(aligned_stream.boxed())?;
                 let input =
                     decode_csv_input_stream(input, CsvInputDecoder::new(&config.options)).fuse();
-                let stream =
-                    deserialize_stream(input, DecoderDeserializer::new(CsvDecoder::new(decoder)));
+                let stream = deserialize_stream(input, DecoderDeserializer::new(decoder));
                 return Ok(stream.map_err(DataFusionError::from).boxed());
             }
 
@@ -342,18 +310,8 @@ impl FileOpener for CsvOpener {
                     let input =
                         decode_csv_input_stream(input, CsvInputDecoder::new(&config.options))
                             .fuse();
-                    let stream = match config.projected_decoder()? {
-                        Some(decoder) => {
-                            deserialize_stream(input, DecoderDeserializer::new(decoder))
-                        }
-                        None => {
-                            let decoder = config.builder()?.build_decoder();
-                            deserialize_stream(
-                                input,
-                                DecoderDeserializer::new(CsvDecoder::new(decoder)),
-                            )
-                        }
-                    };
+                    let decoder = config.decoder()?;
+                    let stream = deserialize_stream(input, DecoderDeserializer::new(decoder));
 
                     Ok(stream.map_err(DataFusionError::from).boxed())
                 }

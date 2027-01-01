@@ -468,11 +468,12 @@ impl RemoteExecutionCodec {
                     .build();
                 Ok(Arc::new(DataSourceExec::new(Arc::new(source))))
             }
-            NodeKind::JsonText(r#gen::JsonTextExecNode {
+            NodeKind::TextRows(r#gen::TextRowsExecNode {
                 base_config,
                 file_compression_type,
                 options,
                 session_timezone,
+                format,
             }) => {
                 let file_compression_type: FileCompressionType =
                     self.try_decode_file_compression_type(file_compression_type)?;
@@ -481,13 +482,16 @@ impl RemoteExecutionCodec {
                 let options = options
                     .into_iter()
                     .map(|option| (option.name, option.value));
-                let reader =
-                    JsonFileReader::try_new(options.collect(), Arc::from(session_timezone))?;
+                let reader = TextFileReader::try_new(
+                    &format,
+                    options.collect(),
+                    Arc::from(session_timezone),
+                )?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(JsonTextSource::try_new(table_schema, Arc::new(reader))?),
+                    Arc::new(TextRowsSource::try_new(table_schema, Arc::new(reader))?),
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)

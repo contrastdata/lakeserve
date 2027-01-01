@@ -54,7 +54,7 @@ message ExtendedPhysicalPlanNode {
     IcebergMetadataRelationExecNode iceberg_metadata_relation = 40;
     InputFileMetadataExecNode input_file_metadata = 41;
     PartitionedUnionExecNode partitioned_union = 42;
-    JsonTextExecNode json_text = 43;
+    TextRowsExecNode text_rows = 43;
   }
 }
 
@@ -732,14 +732,16 @@ message TextExecNode {
   optional bytes line_sep = 4;
 }
 
-message JsonTextExecNode {
+// A scan of text files with the options of Spark's reader of their format
+message TextRowsExecNode {
   bytes base_config = 1;
   CompressionTypeVariant file_compression_type = 2;
-  repeated JsonTextOption options = 3;
+  repeated TextRowsOption options = 3;
   string session_timezone = 4;
+  string format = 5;
 }
 
-message JsonTextOption {
+message TextRowsOption {
   string name = 1;
   string value = 2;
 }

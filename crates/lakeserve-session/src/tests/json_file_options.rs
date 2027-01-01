@@ -1,8 +1,7 @@
 //! The options of a read of JSON files. The expected rows are those of Spark 4.1.
 
-use std::fs;
-
 use super::tables::{Result, Tables, rows_of};
+use super::text_files::TextFiles;
 
 const BAD: &str = r#"{"a": 1, "b": "x"}
 {"a": "q", "b": "y"}
@@ -19,32 +18,9 @@ const DATES: &str = r#"{"d": "02/01/2024", "t": "02/01/2024 03:04", "n": 1.50, "
 {"d": "03/01/2024", "t": "2024-01-02T03:04:05Z", "n": 22.125, "i": null, "x": false}
 "#;
 
-struct Files(Tables);
-
-impl Files {
-    fn new(files: &[(&str, &str)]) -> Result<Self> {
-        let tables = Tables::new()?;
-        for (name, text) in files {
-            let path = tables.dir.path().join(name);
-            fs::create_dir_all(path.parent().unwrap_or(&path))?;
-            fs::write(path, text)?;
-        }
-        Ok(Self(tables))
-    }
-
-    /// The rows of `select` from a file or folder that is read with `options`.
-    async fn rows(&self, select: &str, name: &str, options: &str) -> Result<Vec<String>> {
-        let path = self.0.dir.path().join(name);
-        let path = path.display();
-        let comma = if options.is_empty() { "" } else { ", " };
-        let sql = format!("SELECT {select} FROM read_json('{path}'{comma}{options})");
-        rows_of(&self.0.sql(&sql).await?)
-    }
-}
-
 #[tokio::test]
 async fn malformed_lines_are_read_by_the_mode() -> Result<()> {
-    let files = Files::new(&[("bad.json", BAD)])?;
+    let files = TextFiles::new("json", &[("bad.json", BAD)])?;
     // The text of a malformed line has a column of its own, unless the line is dropped.
     assert_eq!(
         files.rows("*", "bad.json", "mode => 'PERMISSIVE'").await?,
@@ -98,11 +74,14 @@ async fn malformed_lines_are_read_by_the_mode() -> Result<()> {
 
 #[tokio::test]
 async fn a_table_keeps_the_options_and_its_schema() -> Result<()> {
-    let files = Files::new(&[("bad/p=1/a.json", BAD), ("bad/p=2/b.json", "{\"a\": 9}\n")])?;
-    let path = files.0.dir.path().join("bad");
+    let files = TextFiles::new(
+        "json",
+        &[("bad/p=1/a.json", BAD), ("bad/p=2/b.json", "{\"a\": 9}\n")],
+    )?;
+    let path = files.tables.dir.path().join("bad");
     let path = path.display();
     files
-        .0
+        .tables
         .sql(&format!(
             "CREATE TABLE bad (a INT, _corrupt_record STRING, p INT) USING json \
              OPTIONS (mode 'PERMISSIVE') PARTITIONED BY (p) LOCATION '{path}'"
@@ -111,7 +90,7 @@ async fn a_table_keeps_the_options_and_its_schema() -> Result<()> {
     assert_eq!(
         rows_of(
             &files
-                .0
+                .tables
                 .sql("SELECT p, a, _corrupt_record FROM bad WHERE a IS NULL OR a > 5 ORDER BY ALL")
                 .await?
         )?,
@@ -129,16 +108,19 @@ async fn a_table_keeps_the_options_and_its_schema() -> Result<()> {
 
 #[tokio::test]
 async fn a_file_is_one_document_with_multi_line() -> Result<()> {
-    let files = Files::new(&[
-        ("one.json", "{\n \"a\": 1,\n \"b\": [1,\n 2]\n}\n"),
-        (
-            "many.json",
-            "[\n {\"a\": 1, \"b\": \"x\"},\n {\"a\": 2}\n]\n",
-        ),
-        ("some/bad.json", "{\"a\": \n"),
-        ("some/good.json", "{\"a\": 9}"),
-        ("lines.json", "{\"a\": 1}|{\"a\": 2}|{\"a\": 3}"),
-    ])?;
+    let files = TextFiles::new(
+        "json",
+        &[
+            ("one.json", "{\n \"a\": 1,\n \"b\": [1,\n 2]\n}\n"),
+            (
+                "many.json",
+                "[\n {\"a\": 1, \"b\": \"x\"},\n {\"a\": 2}\n]\n",
+            ),
+            ("some/bad.json", "{\"a\": \n"),
+            ("some/good.json", "{\"a\": 9}"),
+            ("lines.json", "{\"a\": 1}|{\"a\": 2}|{\"a\": 3}"),
+        ],
+    )?;
     let multi_line = "multiLine => true";
     assert_eq!(
         files.rows("a, b[1]", "one.json", multi_line).await?,
@@ -160,7 +142,7 @@ async fn a_file_is_one_document_with_multi_line() -> Result<()> {
     );
     // An array with more elements than a batch has rows.
     let many: Vec<_> = (0..20_000).map(|a| format!("{{\"a\": {a}}}")).collect();
-    let files = Files::new(&[("many.json", &format!("[{}]", many.join(",\n")))])?;
+    let files = TextFiles::new("json", &[("many.json", &format!("[{}]", many.join(",\n")))])?;
     assert_eq!(
         files
             .rows("count(*), sum(a)", "many.json", multi_line)
@@ -172,13 +154,16 @@ async fn a_file_is_one_document_with_multi_line() -> Result<()> {
 
 #[tokio::test]
 async fn options_say_how_values_are_written() -> Result<()> {
-    let files = Files::new(&[
-        ("dates.json", DATES),
-        (
-            "loose.json",
-            "{'a': 1, b: 'x'}\n/* c */ {\"a\": 007, \"b\": \"q\\w\"} // end\n{\"a\": NaN}\n",
-        ),
-    ])?;
+    let files = TextFiles::new(
+        "json",
+        &[
+            ("dates.json", DATES),
+            (
+                "loose.json",
+                "{'a': 1, b: 'x'}\n/* c */ {\"a\": 007, \"b\": \"q\\w\"} // end\n{\"a\": NaN}\n",
+            ),
+        ],
+    )?;
     for (options, types) in [
         (
             "primitivesAsString => true",

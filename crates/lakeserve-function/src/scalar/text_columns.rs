@@ -5,14 +5,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, BooleanBufferBuilder, ListArray,
-    MapArray, PrimitiveArray, StringArray, StructArray, new_empty_array,
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, BooleanBufferBuilder,
+    ListArray, MapArray, PrimitiveArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
+    new_empty_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, FieldRef, Fields, Float32Type, Float64Type, Int8Type,
-    Int16Type, Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType,
+    Int16Type, Int32Type, Int64Type, SchemaRef, TimeUnit, TimestampMicrosecondType,
 };
+use datafusion_common::cast::as_struct_array;
 use datafusion_common::{Result, ScalarValue, exec_err};
 
 /// The values of a column of a primitive type.
@@ -131,6 +133,14 @@ impl Struct {
             column.append_null();
         }
         self.valid.append(valid);
+    }
+
+    /// Drops the rows after the first `len`, and any part of the row after them.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        for column in &mut self.columns {
+            column.truncate(len);
+        }
+        self.valid.truncate(len);
     }
 
     /// Names the field that takes the text of a malformed row, if there is one.
@@ -324,12 +334,7 @@ impl Column {
                 offsets.truncate(len + 1);
                 valid.truncate(len);
             }
-            Self::Struct(column) => {
-                for column in &mut column.columns {
-                    column.truncate(len);
-                }
-                column.valid.truncate(len);
-            }
+            Self::Struct(column) => column.truncate(len),
             Self::Other(_, values) => values.truncate(len),
         )
     }
@@ -385,6 +390,16 @@ fn strings(mut bytes: Bytes) -> Result<StringArray> {
     let offsets = finish_offsets(bytes.offsets, bytes.data.len())?;
     let nulls = nulls(&mut bytes.valid);
     Ok(StringArray::try_new(offsets, bytes.data.into(), nulls)?)
+}
+
+/// The rows of a file, whose columns are the fields of a struct.
+pub(crate) fn rows_to_batch(rows: &ArrayRef, schema: &SchemaRef) -> Result<RecordBatch> {
+    let rows = as_struct_array(rows)?;
+    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+    let (schema, columns) = (Arc::clone(schema), rows.columns().to_vec());
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
 }
 
 /// Appends a value of a type without a parser of its own, and returns whether there is one.

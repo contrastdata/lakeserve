@@ -10,6 +10,7 @@ use crate::options::r#gen::{TextReadOptions, TextWriteOptions};
 pub mod options;
 mod read;
 pub mod reader;
+pub mod rows;
 pub mod source;
 mod write;
 pub mod writer;
