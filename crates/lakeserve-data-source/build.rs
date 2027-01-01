@@ -8,5 +8,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     build_data_source_options("Json", "json")?;
     build_data_source_options("Parquet", "parquet")?;
     build_data_source_options("Text", "text")?;
+    build_data_source_options("Xml", "xml")?;
     Ok(())
 }

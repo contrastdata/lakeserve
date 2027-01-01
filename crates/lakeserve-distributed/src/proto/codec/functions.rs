@@ -442,6 +442,7 @@ impl RemoteExecutionCodec {
             "json_object_keys" | "json_keys" => {
                 Ok(lakeserve_function::scalar::json::json_object_keys_udf())
             }
+            "schema_of_xml" => Ok(Arc::new(ScalarUDF::from(SchemaOfXml::new()))),
             "spark_schema_of_json" | "schema_of_json" => {
                 Ok(Arc::new(ScalarUDF::from(SparkSchemaOfJson::new())))
             }
@@ -731,6 +732,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkRegexpExtractAll>()
             || node_inner.is::<SparkReverse>()
             || node_inner.is::<SparkSchemaOfCsv>()
+            || node_inner.is::<SchemaOfXml>()
             || node_inner.is::<SparkSchemaOfJson>()
             || node_inner.is::<SparkShuffle>()
             || node_inner.is::<SparkSha1>()

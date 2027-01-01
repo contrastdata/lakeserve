@@ -198,6 +198,7 @@ mod tests {
     mod window_keys;
     mod write_audit_publish;
     mod written_text_files;
+    mod xml_files;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())

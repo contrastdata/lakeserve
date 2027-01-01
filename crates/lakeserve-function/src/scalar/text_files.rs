@@ -11,12 +11,14 @@ use lakeserve_common_datafusion::type_name::spark_field_type_to_string;
 use crate::scalar::csv::{CsvFileReader, CsvFunction, CsvRows, CsvWriter, SparkToCsvOptions};
 use crate::scalar::json::{JsonFileReader, JsonRows, ToJsonOptions, json_writer};
 use crate::scalar::text_format::TextOptions;
+use crate::scalar::xml::{XmlFileReader, XmlRows};
 
 /// How files of a format are read: the options that a read sets, by their names in Spark.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TextFileReader {
     Csv(CsvFileReader),
     Json(JsonFileReader),
+    Xml(XmlFileReader),
 }
 
 /// Learns the types of the columns of files from their texts.
@@ -34,6 +36,7 @@ pub trait TextTypes: Send + 'static {
 pub enum TextFileRows {
     Csv(Box<CsvRows>),
     Json(JsonRows),
+    Xml(XmlRows),
 }
 
 impl TextFileReader {
@@ -46,6 +49,7 @@ impl TextFileReader {
         Ok(match format {
             "csv" => Self::Csv(CsvFileReader::try_new(options, session_timezone)?),
             "json" => Self::Json(JsonFileReader::try_new(options, session_timezone)?),
+            "xml" => Self::Xml(XmlFileReader::try_new(options, session_timezone)?),
             _ => return exec_err!("files of the format {format} are not read as text"),
         })
     }
@@ -54,6 +58,7 @@ impl TextFileReader {
         match self {
             Self::Csv(_) => "csv",
             Self::Json(_) => "json",
+            Self::Xml(_) => "xml",
         }
     }
 
@@ -61,6 +66,7 @@ impl TextFileReader {
         match self {
             Self::Csv(reader) => reader.options(),
             Self::Json(reader) => reader.options(),
+            Self::Xml(reader) => reader.options(),
         }
     }
 
@@ -68,6 +74,7 @@ impl TextFileReader {
         match self {
             Self::Csv(reader) => reader.session_timezone(),
             Self::Json(reader) => reader.session_timezone(),
+            Self::Xml(reader) => reader.session_timezone(),
         }
     }
 
@@ -76,6 +83,7 @@ impl TextFileReader {
         match self {
             Self::Csv(_) => Ok(false),
             Self::Json(reader) => reader.multi_line(),
+            Self::Xml(reader) => reader.multi_line(),
         }
     }
 
@@ -84,6 +92,7 @@ impl TextFileReader {
         let multi_line = match self {
             Self::Csv(reader) => reader.multi_line()?,
             Self::Json(reader) => reader.multi_line()?,
+            Self::Xml(reader) => reader.multi_line()?,
         };
         let is_byte = |separator: &str| separator.len() == 1;
         Ok(!multi_line && self.line_separator().is_none_or(is_byte))
@@ -94,6 +103,7 @@ impl TextFileReader {
         match self {
             Self::Csv(reader) => reader.line_separator(),
             Self::Json(reader) => reader.line_separator(),
+            Self::Xml(_) => None,
         }
     }
 
@@ -115,6 +125,10 @@ impl TextFileReader {
                 let schema = Arc::new(file_schema.project(projection)?);
                 TextFileRows::Json(reader.rows(schema)?)
             }
+            Self::Xml(reader) => {
+                let schema = Arc::new(file_schema.project(projection)?);
+                TextFileRows::Xml(reader.rows(schema)?)
+            }
         })
     }
 }
@@ -125,6 +139,7 @@ impl TextFileRows {
         match self {
             Self::Csv(rows) => rows.read(texts),
             Self::Json(rows) => rows.read(texts),
+            Self::Xml(rows) => rows.read(texts),
         }
     }
 
@@ -132,7 +147,7 @@ impl TextFileRows {
     pub fn finish(&mut self) -> Result<Option<RecordBatch>> {
         match self {
             Self::Csv(rows) => rows.finish(),
-            Self::Json(_) => Ok(None),
+            Self::Json(_) | Self::Xml(_) => Ok(None),
         }
     }
 }

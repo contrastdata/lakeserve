@@ -10,6 +10,7 @@ pub mod options;
 mod read;
 pub mod reader;
 pub mod rows;
+pub(crate) mod rows_read;
 pub(crate) mod schema;
 pub mod source;
 mod write;

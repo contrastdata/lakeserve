@@ -9,6 +9,7 @@ use lakeserve_data_source::formats::json::JsonDataSource;
 use lakeserve_data_source::formats::noop::NoopDataSource;
 use lakeserve_data_source::formats::parquet::ParquetDataSource;
 use lakeserve_data_source::formats::text::TextDataSource;
+use lakeserve_data_source::formats::xml::XmlDataSource;
 use lakeserve_iceberg::IcebergLakeSource;
 use lakeserve_source::datasource::{DataSource, DataSourceRegistry};
 
@@ -40,6 +41,7 @@ fn register_builtin_data_sources(registry: &DataSourceRegistry) -> Result<()> {
     registry.register_data_source(Arc::new(JsonDataSource::default()))?;
     registry.register_data_source(Arc::new(ParquetDataSource::default()))?;
     registry.register_data_source(Arc::new(TextDataSource::default()))?;
+    registry.register_data_source(Arc::new(XmlDataSource::default()))?;
     registry.register_data_source(Arc::new(NoopDataSource))?;
     registry.register_data_source(Arc::new(IcebergLakeSource))?;
     Ok(())

@@ -6,6 +6,7 @@ use lakeserve_function::scalar::json::JsonFileReader;
 use lakeserve_function::scalar::text_files::TextFileReader;
 use lakeserve_source::datasource::OptionLayer;
 
+use crate::formats::text::rows_read::TextRowsReadFormat;
 use crate::formats::text::{TextFileWriteFormat, write_compression};
 use crate::listing::source::{FormatFactory, ListingDataSource};
 use crate::options::ResolveOptions;
@@ -15,9 +16,6 @@ use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 // [CREDIT]: https://github.com/apache/datafusion/blob/53.1.0/datafusion/datasource-json/src/file_format.rs
 
 mod options;
-mod read;
-
-pub use read::JsonReadFormat;
 
 pub type JsonDataSource = ListingDataSource<JsonFormatFactory>;
 
@@ -25,7 +23,7 @@ pub type JsonDataSource = ListingDataSource<JsonFormatFactory>;
 pub struct JsonFormatFactory;
 
 impl FormatFactory for JsonFormatFactory {
-    type Read = JsonReadFormat;
+    type Read = TextRowsReadFormat;
     type Write = TextFileWriteFormat;
 
     fn name() -> &'static str {
@@ -37,9 +35,10 @@ impl FormatFactory for JsonFormatFactory {
         let execution = &ctx.config_options().execution;
         let time_zone = execution.time_zone.as_ref().map_or("UTC", |tz| tz.as_str());
         let reader = JsonFileReader::try_new(options.text_options(), Arc::from(time_zone))?;
-        Ok(JsonReadFormat {
-            options,
+        Ok(TextRowsReadFormat {
             reader: Arc::new(TextFileReader::Json(reader)),
+            path_glob_filter: options.path_glob_filter,
+            schema_infer_max_records: options.schema_infer_max_records,
         })
     }
 

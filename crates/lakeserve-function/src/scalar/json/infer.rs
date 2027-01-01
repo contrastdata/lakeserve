@@ -7,7 +7,7 @@ use crate::scalar::json::json_reader::{Malformed, Scanner, Token, is_blank, malf
 use crate::scalar::text_format::{
     MAX_DECIMAL_PRECISION, ReadMode, TextFormats, TextOptions, decimal_digits,
 };
-use crate::schema_inference::{InferredType, TypeMerger};
+use crate::schema_inference::{InferredType, TypeMerger, merge_decimals};
 
 /// The options that say which type a value has.
 pub(super) struct InferOptions {
@@ -124,36 +124,9 @@ impl InferOptions {
         }
     }
 
-    /// Writes the type as a Spark DDL string, or returns `None` for a type that Spark drops: a
-    /// struct without fields and an array of them, and with an option one that only has NULLs.
+    /// The type as a Spark DDL string, or `None` for a type that Spark drops.
     pub(super) fn ddl(&self, t: &InferredType) -> Option<String> {
-        Some(match t {
-            InferredType::Null if self.drop_field_if_all_null => return None,
-            InferredType::Null | InferredType::String => "STRING".to_string(),
-            InferredType::Boolean => "BOOLEAN".to_string(),
-            InferredType::Long => "BIGINT".to_string(),
-            InferredType::Float => "FLOAT".to_string(),
-            InferredType::Decimal(p, s) => format!("DECIMAL({p},{s})"),
-            InferredType::Double => "DOUBLE".to_string(),
-            InferredType::Binary => "BINARY".to_string(),
-            InferredType::Date => "DATE".to_string(),
-            InferredType::Timestamp => "TIMESTAMP".to_string(),
-            InferredType::TimestampNtz => "TIMESTAMP_NTZ".to_string(),
-            InferredType::Array(element) => format!("ARRAY<{}>", self.ddl(element)?),
-            InferredType::Struct(fields) => {
-                let fields = fields.iter().filter(|(name, _)| !name.is_empty());
-                let fields: Vec<_> = fields
-                    .filter_map(|(name, t)| {
-                        Some(format!("{}: {}", quote_if_needed(name), self.ddl(t)?))
-                    })
-                    .collect();
-                if fields.is_empty() {
-                    return None;
-                }
-                format!("STRUCT<{}>", fields.join(", "))
-            }
-            InferredType::Variant => "VARIANT".to_string(),
-        })
+        t.ddl(self.drop_field_if_all_null)
     }
 }
 
@@ -244,35 +217,5 @@ impl TypeMerger for JsonTypeMerger {
             (Decimal(p1, s1), Decimal(p2, s2)) => merge_decimals(p1, s1, p2, s2),
             _ => String,
         }
-    }
-}
-
-/// Merges two decimal types by keeping enough integer digits and scale to
-/// hold both, falling back to `DOUBLE` when the maximum precision is
-/// exceeded, mirroring Spark's `JsonInferSchema.compatibleType`.
-fn merge_decimals(p1: u8, s1: u8, p2: u8, s2: u8) -> InferredType {
-    let integer_digits = (p1 - s1).max(p2 - s2);
-    let scale = s1.max(s2);
-    if i64::from(integer_digits + scale) > MAX_DECIMAL_PRECISION {
-        InferredType::Double
-    } else {
-        InferredType::Decimal(integer_digits + scale, scale)
-    }
-}
-
-/// Quotes a field name with backticks unless it is a valid identifier,
-/// mirroring Spark's `quoteIfNeeded`.
-fn quote_if_needed(name: &str) -> String {
-    let mut chars = name.chars();
-    let valid = match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }
-        _ => false,
-    };
-    if valid {
-        name.to_string()
-    } else {
-        format!("`{}`", name.replace('`', "``"))
     }
 }

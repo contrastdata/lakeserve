@@ -361,7 +361,9 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 let schema =
                     remove_partition_collisions(schema, &partition_by, settings.case_sensitive);
                 // A positional decoder would silently shift every later column.
-                if schema.fields().len() != width && !matches!(T::name(), "parquet" | "json") {
+                if schema.fields().len() != width
+                    && !matches!(T::name(), "parquet" | "json" | "xml")
+                {
                     return plan_err!(
                         "{} cannot read a physical column that is also a directory partition",
                         T::name()
@@ -522,6 +524,7 @@ async fn check_has_files<T: FormatFactory>(
         "csv" => "CSV",
         "json" => "JSON",
         "avro" => "Avro",
+        "xml" => "XML",
         name => name,
     };
     plan_err!(

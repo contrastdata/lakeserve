@@ -306,6 +306,7 @@ scalar rpad
 scalar rtrim
 scalar schema_of_csv
 scalar schema_of_json
+scalar schema_of_xml
 scalar schema_of_variant
 scalar sentences
 scalar session_window

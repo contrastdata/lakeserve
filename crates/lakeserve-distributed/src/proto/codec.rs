@@ -295,6 +295,7 @@ use lakeserve_function::scalar::vector::l2_distance::VectorL2Distance;
 use lakeserve_function::scalar::vector::norm::VectorNorm;
 use lakeserve_function::scalar::vector::normalize::VectorNormalize;
 use lakeserve_function::scalar::xml::from_xml::SparkFromXml;
+use lakeserve_function::scalar::xml::schema_of_xml::SchemaOfXml;
 use lakeserve_function::scalar::xml::to_xml::SparkToXml;
 use lakeserve_function::scalar::xml::xpath::Xpath;
 use lakeserve_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};

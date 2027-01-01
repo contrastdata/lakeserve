@@ -1580,6 +1580,7 @@ pub enum ParseFormat {
     Unspecified,
     Csv,
     Json,
+    Xml,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -12,6 +12,7 @@ pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/json.rs"));
     include!(concat!(env!("OUT_DIR"), "/options/text.rs"));
     include!(concat!(env!("OUT_DIR"), "/options/binary.rs"));
+    include!(concat!(env!("OUT_DIR"), "/options/xml.rs"));
 }
 
 /// The mode for dealing with corrupt records during parsing, as Spark's `ParseMode`.

@@ -4,43 +4,32 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{Result, internal_err};
+use datafusion_common::{Result, not_impl_err};
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
-use lakeserve_function::scalar::json::JsonFileReader;
 use lakeserve_function::scalar::text_files::TextFileReader;
 
 use crate::formats::text::rows::TextRowsSource;
 use crate::formats::text::schema::SampledTexts;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::infer_listing_compression;
-use crate::options::r#gen::JsonReadOptions;
 
 /// How many rows are read for the names of their columns, whose types are known.
 const ROWS_READ_FOR_NAMES: usize = 1000;
 
-#[derive(Debug, Clone)]
-pub struct JsonReadFormat {
-    pub(super) options: JsonReadOptions,
-    pub(super) reader: Arc<TextFileReader>,
-}
-
-impl JsonReadFormat {
-    fn json_reader(&self) -> Result<&JsonFileReader> {
-        match self.reader.as_ref() {
-            TextFileReader::Json(reader) => Ok(reader),
-            TextFileReader::Csv(_) => internal_err!("JSON files are not read as CSV"),
-        }
-    }
+/// Reads files whose texts have the names of the columns, such as JSON and XML.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextRowsReadFormat {
+    pub(crate) reader: Arc<TextFileReader>,
+    pub(crate) path_glob_filter: Option<String>,
+    /// How many texts are read for the schema, or all of them.
+    pub(crate) schema_infer_max_records: Option<usize>,
 }
 
 #[async_trait::async_trait]
-impl ReadFormat for JsonReadFormat {
+impl ReadFormat for TextRowsReadFormat {
     fn reads_as(&self, other: &dyn ReadFormat) -> bool {
-        let Self { options, reader } = self;
-        (other as &dyn Any)
-            .downcast_ref::<Self>()
-            .is_some_and(|other| *options == other.options && *reader == other.reader)
+        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
     }
 
     async fn infer_compression(
@@ -62,12 +51,24 @@ impl ReadFormat for JsonReadFormat {
         files: &[ListingFileSample<'_>],
         compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
-        let schema = Arc::new(self.json_reader()?.infer()?);
-        let limit = self.options.schema_infer_max_records;
-        let types = SampledTexts::try_new(ctx, &self.reader, files, compression)?
-            .read_types(ctx, limit, |_, limit| schema.types_of(limit))
-            .await?;
-        Ok(Arc::new(Schema::new(schema.finish(types)?)))
+        let limit = self.schema_infer_max_records;
+        let texts = SampledTexts::try_new(ctx, &self.reader, files, compression)?;
+        let fields = match self.reader.as_ref() {
+            TextFileReader::Json(reader) => {
+                let schema = Arc::new(reader.infer()?);
+                let types = |_, limit| schema.types_of(limit);
+                schema.finish(texts.read_types(ctx, limit, types).await?)?
+            }
+            TextFileReader::Xml(reader) => {
+                let schema = Arc::new(reader.infer()?);
+                let types = |_, limit| schema.types_of(limit);
+                schema.finish(texts.read_types(ctx, limit, types).await?)?
+            }
+            TextFileReader::Csv(_) => {
+                return not_impl_err!("the names of the columns of CSV files in each row");
+            }
+        };
+        Ok(Arc::new(Schema::new(fields)))
     }
 
     async fn infer_names(
@@ -77,7 +78,7 @@ impl ReadFormat for JsonReadFormat {
         compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
         let mut names = self.clone();
-        (names.options.schema_infer_max_records).get_or_insert(ROWS_READ_FOR_NAMES);
+        (names.schema_infer_max_records).get_or_insert(ROWS_READ_FOR_NAMES);
         names.infer_schema(ctx, files, compression).await
     }
 
@@ -103,7 +104,7 @@ impl ReadFormat for JsonReadFormat {
     }
 
     fn path_glob_filter(&self) -> Option<&str> {
-        self.options.path_glob_filter.as_deref()
+        self.path_glob_filter.as_deref()
     }
 }
 
