@@ -875,6 +875,7 @@ impl IcebergRestCatalogProvider {
                 cols.push(TableColumnStatus {
                     name: field.name.clone(),
                     data_type,
+                    type_metadata: Default::default(),
                     nullable: !field.required,
                     comment: field.doc.clone(),
                     default: None,
@@ -1087,6 +1088,7 @@ impl IcebergRestCatalogProvider {
                 cols.push(TableColumnStatus {
                     name: field.name.clone(),
                     data_type,
+                    type_metadata: Default::default(),
                     nullable: !field.required,
                     comment: field.doc.clone(),
                     default: None,
@@ -2255,6 +2257,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             let CreateViewColumnOptions {
                 name,
                 data_type,
+                type_metadata: _,
                 nullable,
                 comment,
             } = col;
@@ -2637,6 +2640,7 @@ fn columns_to_nested_fields(
         let CreateTableColumnOptions {
             name,
             data_type,
+            type_metadata: _,
             nullable,
             comment,
             default,

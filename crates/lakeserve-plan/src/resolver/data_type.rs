@@ -12,6 +12,7 @@ use lakeserve_common::spec::{
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
+use lakeserve_common_datafusion::type_metadata::ColumnType;
 use lakeserve_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 use parquet_variant_compute::VariantType;
 
@@ -267,6 +268,21 @@ impl PlanResolver<'_> {
                 "user defined data type should only exist in a field",
             )),
         }
+    }
+
+    /// The type that a statement gives a column.
+    pub(super) fn resolve_column_type(
+        &self,
+        data_type: spec::DataType,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<ColumnType> {
+        let field = spec::Field {
+            name: String::new(),
+            data_type,
+            nullable: true,
+            metadata: vec![],
+        };
+        Ok(ColumnType::of(&self.resolve_field(&field, state)?))
     }
 
     pub(super) fn resolve_field(

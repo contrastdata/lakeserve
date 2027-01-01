@@ -5,7 +5,7 @@
 use lakeserve_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, PartitionTransform, TableColumnStatus, TableStatus,
 };
-use lakeserve_common_datafusion::session::plan::PlanFormatter;
+use lakeserve_common_datafusion::type_name::spark_field_type_to_string;
 use serde::{Deserialize, Serialize};
 
 use crate::create_statement::partition_field;
@@ -140,11 +140,10 @@ impl DescribeTableRow {
         }
     }
 
-    fn column(column: &TableColumnStatus, formatter: &dyn PlanFormatter) -> Self {
+    fn column(column: &TableColumnStatus) -> Self {
         Self {
             col_name: column.name.clone(),
-            data_type: formatter
-                .data_type_to_simple_string(&column.data_type)
+            data_type: spark_field_type_to_string(&column.field())
                 .unwrap_or_else(|_| "invalid".to_string()),
             comment: column.comment.clone(),
         }
@@ -152,11 +151,7 @@ impl DescribeTableRow {
 
     /// What the table is partitioned by: its columns, or a list with the transforms of the columns
     /// if it has any.
-    fn partitioning(
-        fields: &[CatalogPartitionField],
-        columns: &[TableColumnStatus],
-        formatter: &dyn PlanFormatter,
-    ) -> Vec<Self> {
+    fn partitioning(fields: &[CatalogPartitionField], columns: &[TableColumnStatus]) -> Vec<Self> {
         let transform = |field: &CatalogPartitionField| field.transform.unwrap_or_default();
         if fields.is_empty() {
             return vec![];
@@ -179,26 +174,16 @@ impl DescribeTableRow {
         rows.extend(fields.iter().filter_map(|field| {
             let of_field = |column: &&TableColumnStatus| column.name == field.column;
             let column = columns.iter().find(of_field)?;
-            Some(Self::column(column, formatter))
+            Some(Self::column(column))
         }));
         rows
     }
 
     /// The rows of `DESCRIBE TABLE`, with what else is known of the table if `extended`.
-    pub(crate) fn of_table(
-        status: &TableStatus,
-        extended: bool,
-        formatter: &dyn PlanFormatter,
-    ) -> CatalogResult<Vec<Self>> {
+    pub(crate) fn of_table(status: &TableStatus, extended: bool) -> CatalogResult<Vec<Self>> {
         let columns = status.kind.columns();
-        let mut rows = (columns.iter())
-            .map(|column| Self::column(column, formatter))
-            .collect::<Vec<_>>();
-        rows.extend(Self::partitioning(
-            status.kind.partition_by(),
-            &columns,
-            formatter,
-        ));
+        let mut rows = (columns.iter()).map(Self::column).collect::<Vec<_>>();
+        rows.extend(Self::partitioning(status.kind.partition_by(), &columns));
         if extended {
             rows.push(Self::about("", ""));
             rows.push(Self::about("# Detailed Table Information", ""));

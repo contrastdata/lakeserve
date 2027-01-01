@@ -13,6 +13,7 @@ use lakeserve_common_datafusion::catalog::{
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
+use lakeserve_common_datafusion::type_metadata::TypeMetadata;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_source::datasource::{DataSourceRegistry, is_lakehouse_format, is_path_option};
 
@@ -90,6 +91,7 @@ impl PlanResolver<'_> {
             CreateTableColumnOptions {
                 name: column.name,
                 data_type: column.data_type,
+                type_metadata: column.type_metadata,
                 nullable: column.nullable,
                 comment: column.comment,
                 default: column.default,
@@ -526,7 +528,14 @@ impl PlanResolver<'_> {
                     generated_always_as,
                     identity,
                 } = x;
-                let data_type = self.resolve_data_type(&data_type, state)?;
+                let field = spec::Field {
+                    name: name.to_string(),
+                    data_type,
+                    nullable,
+                    metadata: vec![],
+                };
+                let field = self.resolve_field(&field, state)?;
+                let data_type = field.data_type().clone();
                 let identity = Self::resolve_table_column_identity(&name, identity)?;
                 if identity.is_some() && data_type != datafusion::arrow::datatypes::DataType::Int64
                 {
@@ -537,6 +546,7 @@ impl PlanResolver<'_> {
                 Ok(CreateTableColumnOptions {
                     name,
                     data_type,
+                    type_metadata: TypeMetadata::of(&field),
                     nullable,
                     comment,
                     default,
@@ -720,7 +730,7 @@ impl PlanResolver<'_> {
             spec::AlterTableOperation::ReplaceColumns { columns } => {
                 let columns = columns
                     .into_iter()
-                    .map(|column| column.try_map_type(|ty| self.resolve_data_type(&ty, state)))
+                    .map(|column| column.try_map_type(|ty| self.resolve_column_type(ty, state)))
                     .collect::<PlanResult<Vec<_>>>()?;
                 let schema =
                     lakeserve_common_datafusion::column_change::replacement_schema(&columns)?;
@@ -734,7 +744,7 @@ impl PlanResolver<'_> {
                     case_sensitive: self.config.case_sensitive,
                     changes: changes
                         .into_iter()
-                        .map(|change| change.try_map_type(|ty| self.resolve_data_type(&ty, state)))
+                        .map(|change| change.try_map_type(|ty| self.resolve_column_type(ty, state)))
                         .collect::<PlanResult<Vec<_>>>()?,
                 }
             }

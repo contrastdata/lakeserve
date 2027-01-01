@@ -3,6 +3,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use lakeserve_common_datafusion::catalog::{TableColumnStatus, TemporaryViewSource, ViewPlan};
 use lakeserve_common_datafusion::column_metadata::{column_comment, output_fields};
+use lakeserve_common_datafusion::type_metadata::TypeMetadata;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::provider::CreateTemporaryViewOptions;
@@ -100,6 +101,7 @@ impl TemporaryViewManager {
             .map(|field| TableColumnStatus {
                 name: field.name().clone(),
                 data_type: field.data_type().clone(),
+                type_metadata: TypeMetadata::of(&field),
                 nullable: field.is_nullable(),
                 comment: column_comment(&field),
                 default: None,

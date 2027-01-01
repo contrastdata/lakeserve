@@ -61,6 +61,7 @@ pub(crate) fn planned_table_status(
             is_cluster: false,
             name: column.name,
             data_type: column.data_type,
+            type_metadata: column.type_metadata,
             nullable: column.nullable,
             comment: column.comment,
             default: column.default,

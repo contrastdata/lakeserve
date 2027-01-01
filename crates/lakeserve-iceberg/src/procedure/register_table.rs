@@ -86,6 +86,7 @@ fn options(metadata: &TableMetadata, file: &str) -> Result<CreateTableOptions> {
             Ok(CreateTableColumnOptions {
                 name: field.name.clone(),
                 data_type: iceberg_type_to_arrow(&field.field_type)?,
+                type_metadata: Default::default(),
                 nullable: !field.required,
                 comment: field.doc.clone(),
                 default: None,

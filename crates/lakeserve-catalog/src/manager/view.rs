@@ -274,6 +274,7 @@ impl CatalogManager {
         let columns = columns.into_iter().map(|column| CreateViewColumnOptions {
             name: column.name,
             data_type: column.data_type,
+            type_metadata: column.type_metadata,
             nullable: column.nullable,
             comment: column.comment,
         });

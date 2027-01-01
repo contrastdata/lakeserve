@@ -34,6 +34,7 @@ use lakeserve_common_datafusion::logical_expr::ExprWithSource;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 use lakeserve_common_datafusion::rename::schema::rename_schema;
 use lakeserve_common_datafusion::schema::with_nullable_values;
+use lakeserve_common_datafusion::type_metadata::TypeMetadata;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::math::spark_try_arithmetic::{SparkTryArithmetic, TryOperation};
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
@@ -532,6 +533,7 @@ impl PlanResolver<'_> {
                         .map(|f| CreateTableColumnOptions {
                             name: f.name().clone(),
                             data_type: with_nullable_values(f.data_type()),
+                            type_metadata: TypeMetadata::of(&f),
                             nullable: true,
                             comment: column_comment(&f),
                             default: None,
@@ -906,6 +908,7 @@ impl PlanResolver<'_> {
         TableColumnStatus {
             name: field.name().clone(),
             data_type: field.data_type().clone(),
+            type_metadata: TypeMetadata::of(field),
             nullable: field.is_nullable(),
             comment: None,
             default: features.current_default(),
@@ -2211,6 +2214,7 @@ mod tests {
         TableColumnStatus {
             name: name.to_string(),
             data_type: DataType::Int64,
+            type_metadata: Default::default(),
             nullable: true,
             comment: Some(format!("{name} comment")),
             default: None,

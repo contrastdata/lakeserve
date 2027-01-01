@@ -10,6 +10,7 @@ use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{Expr, ExprSchemable, HigherOrderUDF, ScalarUDF, cast, lit, when};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::plan::PlanService;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_common_datafusion::variant::is_variant_storage_type;
 use lakeserve_function::scalar::array::spark_array_transform::SparkArrayTransform;
 use lakeserve_function::scalar::map::spark_transform_keys::SparkTransformKeys;
@@ -107,7 +108,7 @@ impl PlanResolver<'_> {
         let path = [column.name().clone()];
         let source = expr.to_field(schema)?.1;
         if self.config.store_assignment_policy != StoreAssignmentPolicy::Legacy
-            && source.data_type() != column.data_type()
+            && (source.data_type() != column.data_type() || !have_same_units(&source, column))
             && !(is_variant_storage_type(source.data_type())
                 && is_variant_storage_type(column.data_type()))
         {
@@ -154,13 +155,14 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         path: &[String],
     ) -> PlanResult<Expr> {
-        let source = expr.get_type(schema)?;
+        let source_field = expr.to_field(schema)?.1;
+        let source = source_field.data_type().clone();
         let target = column.data_type();
         let policy = match to {
             Assignment::Table { .. } => self.config.store_assignment_policy,
             Assignment::Schema => StoreAssignmentPolicy::Ansi,
         };
-        let value = if source == *target {
+        let value = if source == *target && have_same_units(&source_field, column) {
             expr.clone()
         } else if is_variant_storage_type(&source) && is_variant_storage_type(target) {
             cast(expr.clone(), target.clone())
@@ -212,7 +214,8 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         path: &[String],
     ) -> PlanResult<Expr> {
-        let source = expr.get_type(schema)?;
+        let source_field = expr.to_field(schema)?.1;
+        let source = source_field.data_type().clone();
         let target = column.data_type();
         let child = |name: &str| [path, &[name.to_string()]].concat();
         let value = if let (DataType::Struct(source), DataType::Struct(target)) = (&source, target)
@@ -307,7 +310,7 @@ impl PlanResolver<'_> {
                 ],
             ))
         } else {
-            return Err(self.cannot_safely_cast(&source, target, to, path));
+            return Err(self.cannot_safely_cast(&source_field, column, to, path));
         };
         if matches!(target, DataType::Map(_, _)) {
             // The keys and values already hold the target types and were checked for nulls one
@@ -337,6 +340,7 @@ impl PlanResolver<'_> {
         if lacks_null(source, target) {
             return Err(refused("NULLABLE_COLUMN_OR_FIELD", "name"));
         }
+        let (source_field, target_field) = (source, target);
         let (source, target) = (plain_type(source), plain_type(target));
         if source == &DataType::Null {
             return Ok(());
@@ -376,18 +380,23 @@ impl PlanResolver<'_> {
             }
             return Ok(());
         }
-        let strict = matches!(to, Assignment::Table { .. })
-            && self.config.store_assignment_policy == StoreAssignmentPolicy::Strict;
         let compatible = !is_nested_type(source)
             && !is_nested_type(target)
-            && match strict {
-                true => strict_store_assignment_compatible(source, target),
-                false => ansi_store_assignment_compatible(source, target),
+            && match (to, self.config.store_assignment_policy) {
+                (Assignment::Schema, _) => ansi_store_assignment_compatible(source, target),
+                (_, StoreAssignmentPolicy::Strict) => {
+                    strict_store_assignment_compatible(source, target)
+                }
+                // Only ANSI mode's rules, which are its own, refuse an interval of other units.
+                _ => {
+                    ansi_store_assignment_compatible(source, target)
+                        && have_same_units(source_field, target_field)
+                }
             };
         if compatible {
             Ok(())
         } else {
-            Err(self.cannot_safely_cast(source, target, to, path))
+            Err(self.cannot_safely_cast(source_field, target_field, to, path))
         }
     }
 
@@ -489,18 +498,13 @@ impl PlanResolver<'_> {
 
     fn cannot_safely_cast(
         &self,
-        source: &DataType,
-        target: &DataType,
+        source: &Field,
+        target: &Field,
         to: Assignment,
         path: &[String],
     ) -> PlanError {
-        let types = self
-            .sql_type(source)
-            .and_then(|source| Ok((source, self.sql_type(target)?)));
-        let (source, target) = match types {
-            Ok(types) => types,
-            Err(e) => return e,
-        };
+        let [source, target] =
+            [source, target].map(|field| format!("\"{}\"", spark_sql_type(field)));
         let path = quote_path(path);
         match to {
             Assignment::Table { name, .. } => incompatible(
@@ -531,6 +535,16 @@ impl PlanResolver<'_> {
 }
 
 /// The type of the values of `field`.
+/// Whether the fields are not intervals of different units, as INTERVAL DAY and INTERVAL HOUR.
+fn have_same_units(source: &Field, target: &Field) -> bool {
+    source.data_type() != target.data_type()
+        || !matches!(
+            target.data_type(),
+            DataType::Duration(_) | DataType::Interval(_)
+        )
+        || spark_sql_type(source) == spark_sql_type(target)
+}
+
 fn plain_type(field: &Field) -> &DataType {
     match field.data_type() {
         DataType::Dictionary(_, values) => values,

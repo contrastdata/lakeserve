@@ -62,6 +62,7 @@ pub fn table_status(
             Ok(TableColumnStatus {
                 name: field.name.clone(),
                 data_type,
+                type_metadata: Default::default(),
                 nullable: !field.required,
                 comment: field.doc.clone(),
                 default: None,
