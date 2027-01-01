@@ -408,6 +408,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `INSERT` of rows with a NULL in a partition column works for Parquet, CSV and JSON tables. It
   failed.
 
+- Arrays, structs and maps of the same type can be mixed whatever the optimizer finds out about them.
+  `array(array(nullif(1, 2)), array(c))`, `if(c, named_struct('a', nullif(1, 2)), named_struct('a',
+  3))`, comparisons, `concat`, `array_append` and others failed with errors about types, or lost the
+  connection, when a part of one value was found to never be NULL.
 - `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
   refuses `DISTINCT`, as Spark does, which it ignored.
 

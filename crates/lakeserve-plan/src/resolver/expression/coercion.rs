@@ -18,6 +18,7 @@ use datafusion_expr::expr::Cast;
 use datafusion_expr::{Expr, ExprSchemable, cast};
 use datafusion_expr_common::operator::Operator;
 use lakeserve_common::spec::SPARK_INTERVAL_METADATA_KEY;
+use lakeserve_common_datafusion::schema::with_nullable_values;
 use lakeserve_common_datafusion::type_coercion::common_type::CommonType;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
@@ -103,12 +104,21 @@ impl<'a> Comparison<'a> {
             .map(|value| value.deciding_type(among_floats))
             .collect::<Vec<_>>();
         self.check_dates(values)?;
-        let Some(targets) = self.common_types(&types.iter().collect::<Vec<_>>()) else {
-            return Ok(false);
+        let common = self.common_types(&types.iter().collect::<Vec<_>>());
+        let changed = common.is_some();
+        // Values are only compared natively if the same parts of them can be NULL.
+        let has_nullable_parts = values.iter().any(|v| has_nullable_parts(&v.data_type));
+        let targets = match common {
+            Some(targets) if has_nullable_parts => {
+                targets.iter().map(with_nullable_values).collect()
+            }
+            Some(targets) => targets,
+            None if has_nullable_parts => types.iter().map(with_nullable_values).collect(),
+            None => return Ok(false),
         };
         let schemas = schemas.iter().cycle();
         for ((value, target), schema) in values.iter_mut().zip(targets).zip(schemas) {
-            if value.data_type != target {
+            if value.data_type != target || has_nullable_parts {
                 let expr = std::mem::take(&mut value.value);
                 let field = |data_type: &DataType| Field::new("value", data_type.clone(), true);
                 let (from, to) = (field(&value.data_type), field(&target));
@@ -116,7 +126,7 @@ impl<'a> Comparison<'a> {
                 value.data_type = target;
             }
         }
-        Ok(true)
+        Ok(changed)
     }
 
     /// Refuses to compare a date with a number, which native coercion takes for one of days.
@@ -312,6 +322,21 @@ impl<'a> Comparison<'a> {
     }
 }
 
+/// Whether a part of a nested type, such as a field of a struct, can be NULL.
+fn has_nullable_parts(data_type: &DataType) -> bool {
+    let nullable = |part: &Field| part.is_nullable() || has_nullable_parts(part.data_type());
+    match data_type {
+        DataType::List(part)
+        | DataType::ListView(part)
+        | DataType::LargeList(part)
+        | DataType::LargeListView(part)
+        | DataType::FixedSizeList(part, _)
+        | DataType::Map(part, _) => nullable(part),
+        DataType::Struct(parts) => parts.iter().any(|part| nullable(part)),
+        _ => false,
+    }
+}
+
 /// Casts `value` from the type `from` to the type `to` that it has in common with other values, as
 /// `CAST` does. A cast of a TIMESTAMP depends on the session's time zone, whatever zone labels it.
 pub(crate) fn cast_implicitly(
@@ -323,6 +348,10 @@ pub(crate) fn cast_implicitly(
 ) -> Result<Expr> {
     let timezone = &config.session_timezone_label();
     match (from.data_type(), to.data_type()) {
+        // The optimizer can find that `value` is never NULL and narrow its type, for instance from
+        // `STRUCT<a INT>` to `STRUCT<a INT NOT NULL>`. This cast then restores the type that the
+        // other values have. It costs nothing otherwise, as a cast to the same type is not run.
+        (from, to) if from == to && has_nullable_parts(to) => Ok(cast(value, to.clone())),
         (from, to) if from == to => Ok(value),
         (
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
