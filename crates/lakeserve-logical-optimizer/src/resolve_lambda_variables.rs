@@ -1,7 +1,8 @@
 use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::Transformed;
+use datafusion_common::{DFSchema, Result};
+use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{Expr, LogicalPlan};
 use lakeserve_common_datafusion::logical_expr::plan_has_expression;
 
@@ -53,9 +54,19 @@ fn resolve(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             Expr::HigherOrderFunction(_) | Expr::LambdaVariable(_)
         )
     })?;
-    if has_lambdas {
-        plan.resolve_lambda_variables()
-    } else {
-        Ok(Transformed::no(plan))
+    if !has_lambdas {
+        return Ok(Transformed::no(plan));
     }
+    plan.transform_with_subqueries(|plan| {
+        let mut schema = merge_schema(&plan.inputs());
+        // A scan has no input; the filters that it has taken over are of its table's columns.
+        if let LogicalPlan::TableScan(scan) = &plan {
+            let columns = scan.source.schema();
+            schema.merge(&DFSchema::try_from_qualified_schema(
+                scan.table_name.clone(),
+                &columns,
+            )?);
+        }
+        plan.map_expressions(|expr| expr.resolve_lambda_variables(&schema))
+    })
 }

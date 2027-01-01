@@ -694,6 +694,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A string with a time after its date, such as `2024-01-02T03:04:05`, is cast to a DATE. It failed
   the query, or was NULL with `try_cast`.
 
+- Filters over tables can use functions that take lambdas, such as
+  `WHERE exists(a, x -> x > 1)`. They failed with `No field named`.
+
 - BINARY values in an array, map or struct are cast to a STRING as their text, not as hex bytes.
 
 - `WHERE` sees the columns of a `LATERAL VIEW`, as in `SELECT x FROM t LATERAL VIEW explode(a) v AS x
