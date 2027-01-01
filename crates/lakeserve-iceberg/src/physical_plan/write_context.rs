@@ -14,7 +14,7 @@ use crate::operations::CommitBranch;
 use crate::operations::helpers::{SchemaFor, check_schema_format_version};
 use crate::physical_plan::write_location::{self, DataLocation, FileLayout};
 use crate::physical_plan::writer_options::IcebergWriterExecOptions;
-use crate::schema_evolution::{SchemaEvolver, SchemaMode};
+use crate::schema_evolution::{SchemaEvolver, SchemaMode, optional_schema};
 use crate::spec::partition::{PartitionSpec, UnboundPartitionSpec};
 use crate::spec::{FormatVersion, Schema as IcebergSchema, TableMetadata, TableRequirement};
 use crate::utils::partition_transform::{
@@ -274,8 +274,8 @@ pub fn prepare_iceberg_write_context(
             variant_shredding,
         )
     } else {
-        let writer_schema =
-            SchemaEvolver::assign_schema_field_ids(&arrow_schema_to_iceberg(input_schema)?)?;
+        let writer_schema = optional_schema(&arrow_schema_to_iceberg(input_schema)?)?;
+        let writer_schema = SchemaEvolver::assign_schema_field_ids(&writer_schema)?;
         let (format_version, metadata_properties) =
             crate::properties::metadata_properties_from_table_properties(
                 &options.table_properties,

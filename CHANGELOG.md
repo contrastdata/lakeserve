@@ -360,6 +360,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `SHOW TABLE EXTENDED` shows the schema as the tree that Spark makes, with its type names and nested
   fields. The comment of a table that a query created is its `Comment` and no longer one of its
   properties, there and in `DESCRIBE TABLE EXTENDED`.
+- The columns of a table that a query defines (`CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE
+  ... AS SELECT`, `saveAsTable`, `writeTo(...).create()`) can all be NULL, as in Spark. A column took
+  `NOT NULL` from a query that never gives NULL, such as `SELECT 1 AS a`, and a later insert of NULL
+  failed with `NOT_NULL_ASSERT_VIOLATION`. Tables that exist keep their columns; for an Iceberg
+  table use `ALTER TABLE t ALTER COLUMN a DROP NOT NULL`.
 - Without `spark.sql.warehouse.dir`, tables are in the absolute path of `spark-warehouse`. An Iceberg
   table could not be created there, as its location has to be absolute.
 

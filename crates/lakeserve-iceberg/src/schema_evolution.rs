@@ -1016,5 +1016,40 @@ impl SchemaEvolver {
     }
 }
 
+/// The schema of a table made for the rows of a query: all its columns are optional, as in Spark.
+pub(crate) fn optional_schema(schema: &IcebergSchema) -> Result<IcebergSchema> {
+    let fields = schema.fields().iter();
+    IcebergSchema::builder()
+        .with_fields(fields.map(|field| Arc::new(optional_field(field))))
+        .build()
+        .map_err(|e| DataFusionError::Plan(format!("invalid Iceberg schema: {e}")))
+}
+
+/// Makes a field and its nested fields optional, except map keys, which Iceberg requires.
+fn optional_field(field: &NestedField) -> NestedField {
+    let field_type = match field.field_type.as_ref() {
+        Type::Struct(struct_type) => Type::Struct(StructType::new(
+            struct_type
+                .fields()
+                .iter()
+                .map(|field| Arc::new(optional_field(field)))
+                .collect(),
+        )),
+        Type::List(list) => {
+            Type::List(ListType::new(Arc::new(optional_field(&list.element_field))))
+        }
+        Type::Map(map) => Type::Map(MapType::new(
+            Arc::clone(&map.key_field),
+            Arc::new(optional_field(&map.value_field)),
+        )),
+        Type::Primitive(_) => field.field_type.as_ref().clone(),
+    };
+    NestedField {
+        required: false,
+        field_type: Box::new(field_type),
+        ..field.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests;

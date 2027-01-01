@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, Schema};
 use datafusion_common::Result;
 
 use crate::array::record_batch::cast_record_batch_positionally;
@@ -154,6 +154,36 @@ pub(crate) fn normalize_data_type(
             utf8_and_binary_to_large,
             large_to_utf8_and_binary,
         ),
+        _ => data_type.clone(),
+    }
+}
+
+/// `data_type` with values that may be null wherever it holds any.
+pub fn with_nullable_values(data_type: &DataType) -> DataType {
+    let values = |field: &FieldRef| -> FieldRef {
+        let data_type = with_nullable_values(field.data_type());
+        let field = field.as_ref().clone().with_data_type(data_type);
+        Arc::new(field.with_nullable(true))
+    };
+    match data_type {
+        DataType::List(field) => DataType::List(values(field)),
+        DataType::LargeList(field) => DataType::LargeList(values(field)),
+        DataType::ListView(field) => DataType::ListView(values(field)),
+        DataType::LargeListView(field) => DataType::LargeListView(values(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(values(field), *size),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(values).collect()),
+        DataType::Map(entries, sorted) => match entries.data_type() {
+            // The entries and keys of a map are never null.
+            DataType::Struct(fields) if fields.len() == 2 => {
+                let fields = Fields::from(vec![Arc::clone(&fields[0]), values(&fields[1])]);
+                let entries = entries.as_ref().clone();
+                DataType::Map(
+                    Arc::new(entries.with_data_type(DataType::Struct(fields))),
+                    *sorted,
+                )
+            }
+            _ => data_type.clone(),
+        },
         _ => data_type.clone(),
     }
 }

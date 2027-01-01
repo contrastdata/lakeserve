@@ -96,8 +96,7 @@ use crate::physical_plan::write_context::{
     input_schema_with_logical_metadata, prepare_iceberg_write_context,
 };
 use crate::physical_plan::{IcebergWriterExecOptions, WriteStatisticsOptions};
-use crate::schema_evolution::SchemaEvolver;
-use crate::spec::types::{ListType, MapType, NestedField, StructType, Type};
+use crate::schema_evolution::{SchemaEvolver, optional_schema};
 use crate::spec::{
     NullOrder, PartitionSpec, Schema, Snapshot, SortDirection, SortOrder, TableMetadata, Transform,
 };
@@ -1641,16 +1640,7 @@ fn staged_table_definition(
     partition_by: &[CatalogPartitionField],
     table_properties: &[(String, String)],
 ) -> Result<TableDefinition> {
-    let schema = arrow_schema_to_iceberg(input_schema)?;
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| Arc::new(optional_field(field)))
-        .collect::<Vec<_>>();
-    let schema = Schema::builder()
-        .with_fields(fields)
-        .build()
-        .map_err(|e| DataFusionError::Plan(format!("invalid Iceberg schema: {e}")))?;
+    let schema = optional_schema(&arrow_schema_to_iceberg(input_schema)?)?;
     Ok(TableDefinition {
         location: table_url.as_str().trim_end_matches('/').to_string(),
         schema,
@@ -1658,32 +1648,6 @@ fn staged_table_definition(
         sort_order: SortOrder::unsorted_order(),
         properties: table_properties.to_vec(),
     })
-}
-
-/// Makes a field and its nested fields optional, except map keys, which Iceberg requires.
-fn optional_field(field: &NestedField) -> NestedField {
-    let field_type = match field.field_type.as_ref() {
-        Type::Struct(struct_type) => Type::Struct(StructType::new(
-            struct_type
-                .fields()
-                .iter()
-                .map(|field| Arc::new(optional_field(field)))
-                .collect(),
-        )),
-        Type::List(list) => {
-            Type::List(ListType::new(Arc::new(optional_field(&list.element_field))))
-        }
-        Type::Map(map) => Type::Map(MapType::new(
-            Arc::clone(&map.key_field),
-            Arc::new(optional_field(&map.value_field)),
-        )),
-        Type::Primitive(_) => field.field_type.as_ref().clone(),
-    };
-    NestedField {
-        required: false,
-        field_type: Box::new(field_type),
-        ..field.clone()
-    }
 }
 
 impl IcebergLakeSource {

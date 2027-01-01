@@ -32,6 +32,7 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::logical_expr::ExprWithSource;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 use lakeserve_common_datafusion::rename::schema::rename_schema;
+use lakeserve_common_datafusion::schema::with_nullable_values;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::math::spark_try_arithmetic::{SparkTryArithmetic, TryOperation};
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
@@ -521,6 +522,8 @@ impl PlanResolver<'_> {
                         // ErrorIfExists or IgnoreIfExists
                         _ => CreateTableMode::Create,
                     };
+                    // As in Spark, a later insert can write NULL to any column, even if the
+                    // values of this query never are.
                     let columns = input
                         .schema()
                         .inner()
@@ -528,8 +531,8 @@ impl PlanResolver<'_> {
                         .iter()
                         .map(|f| CreateTableColumnOptions {
                             name: f.name().clone(),
-                            data_type: f.data_type().clone(),
-                            nullable: f.is_nullable(),
+                            data_type: with_nullable_values(f.data_type()),
+                            nullable: true,
                             comment: None,
                             default: None,
                             generated_always_as: None,

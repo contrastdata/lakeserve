@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
-use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, Schema};
+use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::cte_worktable::CteWorkTable;
 use datafusion::datasource::provider_as_source;
 use datafusion::optimizer::AnalyzerRule;
@@ -11,6 +11,7 @@ use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, RecursiveQuery, SubqueryA
 use lakeserve_common::spec;
 use lakeserve_common::stack::Deeper;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
+use lakeserve_common_datafusion::schema::with_nullable_values;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_logical_optimizer::type_coercion::{TypeCoercion, union_by_position};
 
@@ -330,35 +331,5 @@ fn check_recursive_references(plan: &LogicalPlan, name: &str) -> PlanResult<bool
     match error {
         Some(error) => Err(error),
         None => Ok(reads),
-    }
-}
-
-/// `data_type` with values that may be null wherever it holds any.
-pub(super) fn with_nullable_values(data_type: &DataType) -> DataType {
-    let values = |field: &FieldRef| -> FieldRef {
-        let data_type = with_nullable_values(field.data_type());
-        let field = field.as_ref().clone().with_data_type(data_type);
-        Arc::new(field.with_nullable(true))
-    };
-    match data_type {
-        DataType::List(field) => DataType::List(values(field)),
-        DataType::LargeList(field) => DataType::LargeList(values(field)),
-        DataType::ListView(field) => DataType::ListView(values(field)),
-        DataType::LargeListView(field) => DataType::LargeListView(values(field)),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(values(field), *size),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(values).collect()),
-        DataType::Map(entries, sorted) => match entries.data_type() {
-            // The entries and keys of a map are never null.
-            DataType::Struct(fields) if fields.len() == 2 => {
-                let fields = Fields::from(vec![Arc::clone(&fields[0]), values(&fields[1])]);
-                let entries = entries.as_ref().clone();
-                DataType::Map(
-                    Arc::new(entries.with_data_type(DataType::Struct(fields))),
-                    *sorted,
-                )
-            }
-            _ => data_type.clone(),
-        },
-        _ => data_type.clone(),
     }
 }

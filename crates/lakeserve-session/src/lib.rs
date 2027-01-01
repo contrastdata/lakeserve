@@ -122,6 +122,7 @@ mod tests {
     mod pipe_syntax;
 
     mod missing_paths;
+    mod nullable_query_columns;
     mod overlay;
     mod pandas_functions;
     mod partition_types;

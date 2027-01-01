@@ -14,6 +14,7 @@ use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec;
 use lakeserve_common::spec::SPARK_INTERVAL_METADATA_KEY;
 use lakeserve_common::stack::check_depth;
+use lakeserve_common_datafusion::schema::with_nullable_values;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_logical_optimizer::type_coercion::{TypeCoercion, with_names_of};
 
@@ -22,7 +23,6 @@ use crate::resolver::PlanResolver;
 use crate::resolver::expression::{
     Widening, cast_implicitly, check_distinct_columns, common_type, with_units_of,
 };
-use crate::resolver::query::recursion::with_nullable_values;
 use crate::resolver::state::PlanResolverState;
 
 /// Whether two columns are of one type, with the same units if it is an interval.
