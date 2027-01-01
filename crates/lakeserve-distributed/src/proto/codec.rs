@@ -165,6 +165,7 @@ use lakeserve_function::scalar::array::spark_array_item_with_position::ArrayItem
 use lakeserve_function::scalar::array::spark_array_min_max::{ArrayMax, ArrayMin};
 use lakeserve_function::scalar::array::spark_sequence::SparkSequence;
 use lakeserve_function::scalar::array::spark_shuffle::SparkShuffle;
+use lakeserve_function::scalar::array::spark_slice::SparkSlice;
 use lakeserve_function::scalar::array_struct_field::ArrayStructField;
 use lakeserve_function::scalar::collection::spark_concat::SparkConcat;
 use lakeserve_function::scalar::collection::spark_reverse::SparkReverse;

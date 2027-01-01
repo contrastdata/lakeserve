@@ -45,3 +45,35 @@ async fn array_except_and_size_take_nulls() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn slices_end_with_their_array() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT CAST(slice(a, s, n) AS STRING) FROM VALUES (1, array(1, 2, 3), -1, 2), \
+               (2, array(1, 2, 3), -3, 2), (3, array(1), -2, 2), (4, array(1, 2), 1, 0), \
+               (5, NULL, 1, 1), (6, array(1, NULL), 2, 5), \
+               (7, array(1, 2), -2, 2147483647), (8, array(1, 2), 3, 1), (9, array(1), NULL, 1) \
+               AS t(id, a, s, n) ORDER BY id";
+    assert_eq!(
+        rows_of(&tables.sql(sql).await?)?,
+        [
+            "[3]", "[1, 2]", "[]", "[]", "", "[null]", "[1, 2]", "[]", ""
+        ]
+    );
+    let sql = "SELECT slice(array('a', 'b'), -1, 5), size(slice(array(), 1, 1)), \
+               slice(array(1, 2), 1, CAST(NULL AS INT))";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["[b]|0|"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reverse_keeps_bytes_as_bytes() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT hex(reverse(b)), typeof(reverse(b)) \
+               FROM VALUES (X'CAFE01'), (X''), (NULL) AS t(b)";
+    assert_eq!(
+        rows_of(&tables.sql(sql).await?)?,
+        ["01FECA|binary", "|binary", "|binary"]
+    );
+    Ok(())
+}
