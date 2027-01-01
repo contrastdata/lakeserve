@@ -3032,7 +3032,7 @@ async fn staged_commits_preserve_identity_and_resolve_unknown_outcomes() {
                     let snapshot = body["updates"].as_array().unwrap().iter()
                         .find(|update| update["action"] == "add-snapshot").unwrap()["snapshot"].clone();
                     assert_eq!(snapshot["snapshot-id"], 4242);
-                    assert_eq!(snapshot["summary"]["operation"], if replace { "overwrite" } else { "append" });
+                    assert_eq!(snapshot["summary"]["operation"], if replace { "delete" } else { "append" });
                     assert_eq!(snapshot["summary"]["total-records"], "0");
                     let mut metadata = initial.clone();
                     metadata["snapshots"] = serde_json::json!([snapshot]);

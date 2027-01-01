@@ -239,7 +239,8 @@ impl SnapshotUpdateKind {
                 Operation::Replace
             }
             Self::FastAppend => Operation::Append,
-            Self::FullOverwrite => Operation::Overwrite,
+            Self::FullOverwrite if changes.adds_data_files() => Operation::Overwrite,
+            Self::FullOverwrite => Operation::Delete,
             Self::RowDelta if changes.adds_data_files() && !changes.adds_delete_files() => {
                 Operation::Append
             }

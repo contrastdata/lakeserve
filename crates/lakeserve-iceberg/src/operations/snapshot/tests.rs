@@ -186,6 +186,13 @@ fn copy_on_write_classification_preserves_explicit_overwrite_modes() {
             false,
             Operation::Overwrite,
         ),
+        (
+            SnapshotUpdateKind::FullOverwrite,
+            0,
+            1,
+            false,
+            Operation::Delete,
+        ),
     ] {
         for operation in [
             None,
@@ -223,7 +230,7 @@ fn empty_row_level_rewrite_requires_command_identity() {
             (SnapshotUpdateKind::RowLevelRewrite, row_level_expected),
             (SnapshotUpdateKind::CopyOnWrite, Operation::Delete),
             (SnapshotUpdateKind::FastAppend, Operation::Append),
-            (SnapshotUpdateKind::FullOverwrite, Operation::Overwrite),
+            (SnapshotUpdateKind::FullOverwrite, Operation::Delete),
             (SnapshotUpdateKind::RowDelta, Operation::Overwrite),
             (SnapshotUpdateKind::Truncate, Operation::Delete),
         ] {
