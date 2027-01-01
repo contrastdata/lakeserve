@@ -321,9 +321,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `factorial` is NULL out of 0 to 20 instead of an error, and takes other numbers and strings.
   `sign` and `signum` keep the sign of a zero.
 
-- `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
-  refuses `DISTINCT`, as Spark does, which it ignored.
-
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
   THEN p ELSE q END, b LIMIT 10`.
@@ -336,6 +333,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `SELECT named_struct('x', max(a)) AS s FROM t HAVING s.x > 1`.
 
 - `mode` accepts BINARY and year-month interval values.
+
+- `percentile(value, percentage, frequency)` counts each value as often as its frequency says. It
+  ignored the third argument, and so gave another answer. `percentile` of no percentages is NULL.
 
 - `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
   `array_append`, `array_prepend`, `array_insert`, `array_remove`, `array_union`,
@@ -439,6 +439,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The names of common table expressions are matched without regard to case, as in Spark, so that
   `WITH r AS (...) SELECT * FROM R` finds `r`. `spark.sql.caseSensitive = true` matches them
   exactly. As in Spark 4.2, one `WITH` clause cannot define two names that differ only in case.
+
+- `to_json` and `to_csv` write numbers, times, intervals and the keys of maps as Spark does:
+  `{"a":1.50}` was `{"a":1.5}`, `1.0E10` was `10000000000.0`, and an interval in `to_json` failed.
+  `to_json` takes the options `ignoreNullFields`, `pretty`, `timestampFormat`, `timestampNTZFormat` and
+  `writeNonAsciiCharacterAsCodePoint`, and refuses values other than structs, arrays, maps and
+  variants.
 
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
@@ -767,15 +773,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
-- New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
-  columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
-  1,024 rows. Counts of matches by such a column read and decode fewer, larger pages. Rewrite
-  older files to benefit. An explicit `write.parquet.page-row-limit` still holds for every column.
+- A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
+  result for every element. It was refused.
 
 - `CREATE TABLE t LIKE source`, which copies the columns, partitioning and format of a table, or the
   columns of a view. It was rejected as not implemented.
 
-- The table function `sql_keywords()` lists the keywords of the SQL dialect.
+- New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
+  columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
+  1,024 rows. Counts of matches by such a column read and decode fewer, larger pages. Rewrite
+  older files to benefit. An explicit `write.parquet.page-row-limit` still holds for every column.
 
 - Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes) are available by default.
   Use `CREATE INDEX name ON table USING text (column)` to index new and rewritten

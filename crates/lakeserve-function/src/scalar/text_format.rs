@@ -456,22 +456,6 @@ pub(crate) fn parse_decimal(text: &str, precision: u8, scale: i8) -> Option<i128
     (value < limit).then_some(if negative { -value } else { value })
 }
 
-/// Looks up `key` among all entries of an options map, matched exactly; the first match wins.
-/// `Some(None)` means the key is present with a NULL value.
-pub(crate) fn find_exact_option<'a>(options: &'a MapArray, key: &str) -> Option<Option<&'a str>> {
-    let entries = options.entries();
-    let keys = entries
-        .column_by_name(ARROW_MAP_KEY_FIELD_NAME)?
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    let index = keys.iter().position(|entry| entry == Some(key))?;
-    let values = entries
-        .column_by_name(ARROW_MAP_VALUE_FIELD_NAME)?
-        .as_any()
-        .downcast_ref::<StringArray>()?;
-    Some(values.is_valid(index).then(|| values.value(index)))
-}
-
 /// Looks up `key` in the first row of an options map, ignoring ASCII case; the first match wins
 /// and a NULL value counts as absent.
 pub(crate) fn find_option_ignore_case(map: &MapArray, key: &str) -> Option<String> {
@@ -571,20 +555,6 @@ mod tests {
         assert_eq!(parse_decimal(&largest, 38, 0), largest.parse().ok());
         assert_eq!(parse_decimal(&format!("{largest}.5"), 38, 0), None);
         assert_eq!(parse_decimal(&format!("{largest}9"), 38, 0), None);
-    }
-
-    #[test]
-    fn exact_option_lookup_reports_null_values() -> Result<()> {
-        let map = options_map(
-            vec!["mode", "dateFormat", "MODE"],
-            vec![Some("a"), None, Some("b")],
-            vec![0, 3],
-        )?;
-        assert_eq!(find_exact_option(&map, "mode"), Some(Some("a")));
-        assert_eq!(find_exact_option(&map, "MODE"), Some(Some("b")));
-        assert_eq!(find_exact_option(&map, "dateFormat"), Some(None));
-        assert_eq!(find_exact_option(&map, "dateformat"), None);
-        Ok(())
     }
 
     #[test]
