@@ -1848,11 +1848,6 @@ pub enum AlterTableOperation {
     },
     UnsetTableProperties {
         keys: Vec<String>,
-        if_exists: bool,
-    },
-    AlterColumnType {
-        name: ObjectName,
-        data_type: DataType,
     },
     AlterColumnDefault {
         name: ObjectName,

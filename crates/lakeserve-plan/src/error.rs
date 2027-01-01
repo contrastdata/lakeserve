@@ -100,7 +100,7 @@ impl From<CatalogError> for PlanError {
             e @ (CatalogError::AlreadyExists(_, _) | CatalogError::SchemaNotEmpty(_)) => {
                 PlanError::AnalysisError(e.to_string())
             }
-            CatalogError::WrongKind(message) | CatalogError::Conflict(message) => {
+            CatalogError::Condition(message) | CatalogError::Conflict(message) => {
                 PlanError::AnalysisError(message)
             }
             CatalogError::NotSupported(message) => PlanError::NotSupported(message),

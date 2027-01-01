@@ -17,6 +17,7 @@ use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::logical_plan::SubqueryAlias;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Subquery};
 use lakeserve_catalog::command::CatalogCommand;
+use lakeserve_catalog::error::{CatalogError, CatalogObject};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::FunctionStatus;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -63,14 +64,12 @@ impl PlanResolver<'_> {
             || is_built_in_generator_function(&canonical_name)
             || get_built_in_table_function(&canonical_name).is_ok()
         {
-            return Err(PlanError::analysis(match replace {
-                true => format!(
+            if replace {
+                return Err(PlanError::analysis(format!(
                     "[USER_DEFINED_FUNCTIONS.CANNOT_REPLACE_NON_SQL_UDF_WITH_SQL_UDF] User defined function is invalid: Cannot replace the non-SQL function {name} with a SQL function."
-                ),
-                false => format!(
-                    "[ROUTINE_ALREADY_EXISTS] Cannot create the routine `{name}` because a routine of that name already exists. Choose a different name, drop or replace the existing routine, or add the IF NOT EXISTS clause to tolerate a pre-existing routine."
-                ),
-            }));
+                )));
+            }
+            return Err(CatalogError::AlreadyExists(CatalogObject::Function, name.clone()).into());
         }
         check_parameters(&function)?;
         let resolved = self.resolve_sql_function(&function, state).await?;

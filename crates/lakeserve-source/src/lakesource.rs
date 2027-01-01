@@ -326,19 +326,11 @@ pub enum LakeSourceAlterTableOperation {
     /// Alters table properties (SET/UNSET TBLPROPERTIES).
     ///
     /// `changes` is a list of `(key, value)` pairs where `value` is `Some(v)` to set a property,
-    /// or `None` to unset/remove it. When `if_exists` is `false`, implementations MUST error if
-    /// an UNSET key is not present on the table; when `if_exists` is `true`, UNSET for a missing
-    /// key is a no-op. The implementation is responsible for committing these changes to the
-    /// underlying table storage (e.g., writing new Iceberg table metadata).
+    /// or `None` to unset it, which does nothing for a property that the table does not have. The
+    /// implementation is responsible for committing these changes to the underlying table storage
+    /// (e.g., writing new Iceberg table metadata).
     SetTableProperties {
         changes: Vec<(String, Option<String>)>,
-        if_exists: bool,
-    },
-    /// Alters the type of a table column.
-    AlterColumnType {
-        column_path: Vec<String>,
-        data_type: DataType,
-        case_sensitive: bool,
     },
     /// Alters the default expression of a table column.
     AlterColumnDefault {
@@ -506,16 +498,8 @@ pub trait LakeSource: DataSource {
                 "Column alteration not supported for lake source '{}'",
                 self.name()
             ),
-            LakeSourceAlterTableOperation::SetTableProperties { changes, if_exists } => {
-                self.alter_table_properties(runtime_env, path, changes, if_exists)
-                    .await
-            }
-            LakeSourceAlterTableOperation::AlterColumnType {
-                column_path,
-                data_type,
-                ..
-            } => {
-                self.alter_table_column_type(runtime_env, path, column_path, data_type)
+            LakeSourceAlterTableOperation::SetTableProperties { changes } => {
+                self.alter_table_properties(runtime_env, path, changes)
                     .await
             }
             LakeSourceAlterTableOperation::AlterColumnDefault {
@@ -532,35 +516,18 @@ pub trait LakeSource: DataSource {
     /// Alters table properties (SET/UNSET TBLPROPERTIES).
     ///
     /// `changes` is a list of `(key, value)` pairs where `value` is `Some(v)` to set a property,
-    /// or `None` to unset/remove it. When `if_exists` is `false`, implementations MUST error if
-    /// an UNSET key is not present on the table; when `if_exists` is `true`, UNSET for a missing
-    /// key is a no-op. The implementation is responsible for committing these changes to the
-    /// underlying table storage (e.g., writing new Iceberg table metadata).
+    /// or `None` to unset it, which does nothing for a property that the table does not have. The
+    /// implementation is responsible for committing these changes to the underlying table storage
+    /// (e.g., writing new Iceberg table metadata).
     async fn alter_table_properties(
         &self,
         runtime_env: Arc<RuntimeEnv>,
         path: &str,
         changes: Vec<(String, Option<String>)>,
-        if_exists: bool,
     ) -> Result<()> {
-        let _ = (runtime_env, path, changes, if_exists);
+        let _ = (runtime_env, path, changes);
         not_impl_err!(
             "Table properties alteration not supported for lake source '{}'",
-            self.name()
-        )
-    }
-
-    /// Alters the type of a table column.
-    async fn alter_table_column_type(
-        &self,
-        runtime_env: Arc<RuntimeEnv>,
-        path: &str,
-        column_path: Vec<String>,
-        data_type: DataType,
-    ) -> Result<()> {
-        let _ = (runtime_env, path, column_path, data_type);
-        not_impl_err!(
-            "Column type alteration not supported for lake source '{}'",
             self.name()
         )
     }

@@ -5,6 +5,7 @@ use lakeserve_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
     CreateTablePhase, TableCreationDefaults,
 };
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
@@ -13,7 +14,7 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_source::datasource::is_path_option;
+use lakeserve_source::datasource::{DataSourceRegistry, is_lakehouse_format, is_path_option};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -124,7 +125,7 @@ impl PlanResolver<'_> {
     async fn create_table(
         &self,
         table: spec::ObjectName,
-        layout: TableLayout,
+        mut layout: TableLayout,
         mut definition: spec::TableDefinition,
     ) -> PlanResult<LogicalPlan> {
         take_path_as_location(&mut definition)?;
@@ -140,7 +141,7 @@ impl PlanResolver<'_> {
             properties,
             ..
         } = definition;
-        check_collation(&properties)?;
+        check_properties(&properties)?;
         self.check_distinct_columns(layout.columns.iter().map(|column| column.name.as_str()))?;
         let is_external = external || location.is_some();
         if row_format.is_some() {
@@ -153,12 +154,26 @@ impl PlanResolver<'_> {
             .ctx
             .extension::<CatalogManager>()?
             .table_creation_defaults(table.parts())?;
+        let format = self.resolve_catalog_data_source_format(file_format, &defaults)?;
+        if layout.columns.is_empty() && location.is_none() && !is_lakehouse_format(&format) {
+            // There are no files that would tell which columns the table has.
+            return Err(PlanError::condition(
+                "UNABLE_TO_INFER_SCHEMA",
+                &[("format", format_title(&format))],
+            ));
+        }
         let location = match location {
             Some(location) => Some(location),
             None if defaults.assigns_location => None,
             None => Some(self.resolve_default_table_location(&table).await?),
         };
-        let format = self.resolve_catalog_data_source_format(file_format, &defaults)?;
+        self.check_layout(
+            &table,
+            &format,
+            layout.columns.iter().map(|column| column.name.as_str()),
+            &mut layout.partition_by,
+            layout.bucket_by.as_mut(),
+        )?;
         let properties = with_default_owner(
             &format,
             defaults.table_properties(
@@ -222,7 +237,7 @@ impl PlanResolver<'_> {
             options,
             properties,
         } = definition;
-        check_collation(&properties)?;
+        check_properties(&properties)?;
 
         let is_external = external || location.is_some();
         if row_format.is_some() {
@@ -300,7 +315,9 @@ impl PlanResolver<'_> {
                 error_if_absent: true,
             },
         };
-        let partition_by = self.resolve_write_partition_by_expressions(partition_by_exprs)?;
+        let mut partition_by = self.resolve_write_partition_by_expressions(partition_by_exprs)?;
+        let names = column_names.iter().map(String::as_str);
+        self.check_layout(&table, &format, names, &mut partition_by, None)?;
         let builder = WritePlanBuilder::new()
             .with_target(WriteTarget::Table {
                 table,
@@ -411,6 +428,61 @@ impl PlanResolver<'_> {
         Ok(result)
     }
 
+    /// Fails if a table of files in `format` cannot be partitioned or bucketed as it says: by
+    /// columns that it does not have, by one of them twice, or by all of them. Otherwise names
+    /// these columns as the table does, which can be in another case. Lakehouse formats have rules
+    /// of their own.
+    fn check_layout<'a>(
+        &self,
+        table: &spec::ObjectName,
+        format: &str,
+        columns: impl IntoIterator<Item = &'a str>,
+        partition_by: &mut [CatalogPartitionField],
+        bucket_by: Option<&mut CatalogTableBucketBy>,
+    ) -> PlanResult<()> {
+        if is_lakehouse_format(format) {
+            return Ok(());
+        }
+        let columns = columns.into_iter().collect::<Vec<_>>();
+        let partition_names = partition_by.iter_mut().map(|field| &mut field.column);
+        let bucket_names = bucket_by.into_iter().flat_map(|by| &mut by.columns);
+        for (kind, names) in [
+            ("partition", partition_names.collect::<Vec<_>>()),
+            ("bucket", bucket_names.collect()),
+        ] {
+            self.check_distinct_columns(names.iter().map(|name| name.as_str()))?;
+            for name in names {
+                let key = self.merge_name_key(name);
+                let column = columns
+                    .iter()
+                    .find(|column| self.merge_name_key(column) == key);
+                if let Some(column) = column {
+                    *name = column.to_string();
+                    continue;
+                }
+                let manager = self.ctx.extension::<CatalogManager>()?;
+                let table = manager.resolve_fully_qualified_object_name(table.parts())?;
+                let columns = columns.iter().map(|column| quoted_name(&[column]));
+                return Err(PlanError::condition(
+                    "COLUMN_NOT_DEFINED_IN_TABLE",
+                    &[
+                        ("colType", kind),
+                        ("colName", &quoted_name(&[name])),
+                        ("tableName", &quoted_name(&table)),
+                        ("tableCols", &columns.collect::<Vec<_>>().join(", ")),
+                    ],
+                ));
+            }
+        }
+        if !columns.is_empty() && partition_by.len() == columns.len() {
+            return Err(PlanError::condition(
+                "ALL_PARTITION_COLUMNS_NOT_ALLOWED",
+                &[],
+            ));
+        }
+        Ok(())
+    }
+
     /// Resolves a table file format clause to the concrete format name to write.
     fn resolve_catalog_data_source_format(
         &self,
@@ -421,7 +493,11 @@ impl PlanResolver<'_> {
 
         if let Some(file_format) = file_format {
             match file_format {
-                TableFileFormat::General { format } => Ok(format),
+                TableFileFormat::General { format } => {
+                    let sources = self.ctx.extension::<DataSourceRegistry>()?;
+                    sources.get_data_source(&format)?;
+                    Ok(format)
+                }
                 TableFileFormat::Table { .. } => Err(PlanError::todo(
                     "STORED AS INPUTFORMAT ... OUTPUTFORMAT ... in CREATE TABLE statement",
                 )),
@@ -663,18 +739,11 @@ impl PlanResolver<'_> {
                 }
             }
             spec::AlterTableOperation::SetTableProperties { properties } => {
-                check_collation(&properties)?;
+                check_properties(&properties)?;
                 AlterTableOptions::SetTableProperties { properties }
             }
-            spec::AlterTableOperation::UnsetTableProperties { keys, if_exists } => {
-                AlterTableOptions::UnsetTableProperties { keys, if_exists }
-            }
-            spec::AlterTableOperation::AlterColumnType { name, data_type } => {
-                AlterTableOptions::AlterColumnType {
-                    name: name.into(),
-                    data_type: self.resolve_data_type(&data_type, state)?,
-                    case_sensitive: self.config.case_sensitive,
-                }
+            spec::AlterTableOperation::UnsetTableProperties { keys } => {
+                AlterTableOptions::UnsetTableProperties { keys }
             }
             spec::AlterTableOperation::AlterColumnDefault { name, default } => {
                 AlterTableOptions::AlterColumnDefault {
@@ -840,6 +909,25 @@ pub(in super::super) fn with_default_owner(
     properties
 }
 
+/// Fails for a property of `TBLPROPERTIES` that only another clause can set.
+fn check_properties(properties: &[(String, String)]) -> PlanResult<()> {
+    for (property, _) in properties {
+        let message = match property.as_str() {
+            "provider" => "please use the USING clause to specify it",
+            "location" => "please use the LOCATION clause to specify it",
+            "owner" => "it will be set to the current user",
+            "external" => "please use CREATE EXTERNAL TABLE",
+            "is_managed_location" => "please remove it from the TBLPROPERTIES list.",
+            _ => continue,
+        };
+        return Err(PlanError::condition(
+            "UNSUPPORTED_FEATURE.SET_TABLE_PROPERTY",
+            &[("property", property), ("msg", message)],
+        ));
+    }
+    check_collation(properties)
+}
+
 /// The default collation of a table's string columns (`DEFAULT COLLATION`, Spark's reserved
 /// `collation` property) can only be Spark's default, `UTF8_BINARY`: string comparison here is by
 /// bytes, so any other collation would answer differently from Spark.
@@ -852,6 +940,18 @@ fn check_collation(properties: &[(String, String)]) -> PlanResult<()> {
         }
     }
     Ok(())
+}
+
+/// The name of a format in the text of an error.
+fn format_title(format: &str) -> &str {
+    match format.to_ascii_lowercase().as_str() {
+        "parquet" => "Parquet",
+        "csv" => "CSV",
+        "json" => "JSON",
+        "avro" => "Avro",
+        "xml" => "XML",
+        _ => format,
+    }
 }
 
 /// Takes the path that the options of a table can give as its location: it is not an option of the

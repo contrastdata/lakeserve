@@ -12,6 +12,7 @@ pub mod provider;
 pub mod publication;
 pub mod session_variable;
 mod statement_rows;
+mod table_changes;
 pub mod table_state;
 pub mod temp_view;
 pub mod utils;

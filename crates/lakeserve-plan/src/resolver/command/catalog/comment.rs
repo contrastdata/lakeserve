@@ -21,7 +21,6 @@ impl PlanResolver<'_> {
             },
             None => AlterTableOptions::UnsetTableProperties {
                 keys: vec!["comment".into()],
-                if_exists: true,
             },
         };
         self.resolve_comment(table.into(), options, "COMMENT ON TABLE")

@@ -77,12 +77,9 @@ mod tests {
 
         for name in ["socket", "rate", "console"] {
             let error = registry.get_data_source(name).err().map(|e| e.to_string());
-            assert_eq!(
-                error,
-                Some(format!(
-                    "Error during planning: No data source found for: {name}"
-                ))
-            );
+            let expected =
+                format!("[DATA_SOURCE_NOT_FOUND] Failed to find the data source: {name}.");
+            assert!(error.is_some_and(|error| error.contains(&expected)));
         }
         for name in ["noop", "text"] {
             assert!(registry.get_data_source(name).is_ok());

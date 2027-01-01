@@ -2,7 +2,6 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
-use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec::{SqlFunction, StorageLevel};
 use lakeserve_common_datafusion::array::serde::ArrowSerializer;
 use lakeserve_common_datafusion::catalog::{
@@ -36,6 +35,7 @@ use crate::statement_rows::{
     ShowCurrentNamespaceRow, ShowDatabasesRow, ShowFunctionsRow, ShowTableExtendedRow,
     ShowTablesRow, ShowViewsRow,
 };
+use crate::table_changes::check_change;
 use crate::utils::{quote_names_if_needed, quote_namespace_if_needed};
 
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
@@ -653,7 +653,15 @@ impl CatalogCommand {
                 if_exists,
             } => {
                 match manager.rename_table(&table, &destination).await {
-                    Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
+                    Err(error @ CatalogError::NotFound(CatalogObject::Table, _)) => {
+                        match manager.get_table_or_view(&table).await {
+                            Ok(view) if !matches!(view.kind, TableKind::Table { .. }) => {
+                                return Err(CatalogError::expect_table("ALTER TABLE", &view, true));
+                            }
+                            _ if if_exists => {}
+                            _ => return Err(error),
+                        }
+                    }
                     result => result?,
                 };
                 display.bools().to_record_batch(vec![true])?
@@ -674,6 +682,7 @@ impl CatalogCommand {
                 };
 
                 manager.validate_alter_table(&table, &options)?;
+                check_change(ctx, &table_status, &options)?;
                 let (location, format) = match &table_status.kind {
                     lakeserve_common_datafusion::catalog::TableKind::Table {
                         location: Some(loc),
@@ -685,79 +694,12 @@ impl CatalogCommand {
                     }
                     _ => (None, None),
                 };
-                if matches!(options, AlterTableOptions::Index(_))
-                    && (location.is_none()
-                        || !format
-                            .as_deref()
-                            .is_some_and(|f| f.eq_ignore_ascii_case("iceberg")))
-                {
-                    return Err(CatalogError::NotSupported(
-                        "[UNSUPPORTED_FEATURE.TABLE_OPERATION] Indexes require an Iceberg table with a location".into(),
-                    ));
-                }
-                if matches!(options, AlterTableOptions::AlterSnapshotReference { .. })
-                    && (location.is_none()
-                        || !format
-                            .as_deref()
-                            .is_some_and(|format| format.eq_ignore_ascii_case("iceberg")))
-                {
-                    return Err(CatalogError::NotSupported(
-                        "Snapshot references require an Iceberg table with a location".into(),
-                    ));
-                }
-                if format
-                    .as_deref()
-                    .is_some_and(|format| !is_lakehouse_format(format))
-                    && let AlterTableOptions::AlterColumns { changes, .. } = &options
-                    && changes.iter().any(|change| {
-                        matches!(change, lakeserve_common::spec::ColumnChange::Rename { .. })
-                    })
-                {
-                    return Err(CatalogError::NotSupported(
-                        "RENAME COLUMN requires a format that preserves column identities".into(),
-                    ));
-                }
-                if format
-                    .as_deref()
-                    .is_some_and(|format| format.eq_ignore_ascii_case("csv"))
-                    && match &options {
-                        AlterTableOptions::ReplaceColumns { .. } => true,
-                        AlterTableOptions::AlterColumns { changes, .. } => {
-                            changes.iter().any(|change| {
-                                matches!(
-                                    change,
-                                    lakeserve_common::spec::ColumnChange::Add { .. }
-                                        | lakeserve_common::spec::ColumnChange::Drop { .. }
-                                        | lakeserve_common::spec::ColumnChange::Position { .. }
-                                )
-                            })
-                        }
-                        _ => false,
-                    }
-                {
-                    return Err(CatalogError::NotSupported(
-                        "CSV column additions, drops, reordering and replacement require rewriting existing files".into(),
-                    ));
-                }
-
                 // Lake sources commit authoritative format metadata, including catalog
                 // metadata when the provider supports an atomic update.
                 if let (Some(location), Some(format)) = (location, format) {
                     // Non-lakehouse formats (e.g., plain Parquet/Hive tables) have no
                     // storage-layer metadata: the catalog is the sole source of truth, so only
                     // the catalog is updated.
-                    if matches!(
-                        options,
-                        AlterTableOptions::AlterIdentifierFields { .. }
-                            | AlterTableOptions::SetWriteOrder { .. }
-                            | AlterTableOptions::AlterPartitionSpec { .. }
-                            | AlterTableOptions::SetPartitioning { .. }
-                    ) && !format.eq_ignore_ascii_case("iceberg")
-                    {
-                        return Err(CatalogError::NotSupported(
-                            "Identifier, partition and write order evolution require an Iceberg table".into(),
-                        ));
-                    }
                     if !is_lakehouse_format(&format) {
                         manager.alter_table(&table, options).await?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
@@ -812,7 +754,7 @@ impl CatalogCommand {
                     // observe successful storage mutation followed by stale
                     // DESCRIBE/SHOW metadata.
                     if !result.catalog_updated {
-                        let mut catalog_options = catalog_sync_alter_options(&options);
+                        let mut catalog_options = options.clone();
                         if let Some(schema) = result.schema {
                             if let AlterTableOptions::ReplaceColumns { fields, .. } =
                                 &mut catalog_options
@@ -849,7 +791,6 @@ impl CatalogCommand {
                                     &table,
                                     AlterTableOptions::UnsetTableProperties {
                                         keys: result.removed_properties,
-                                        if_exists: true,
                                     },
                                 )
                                 .await?;
@@ -1009,10 +950,7 @@ impl CatalogCommand {
                     ..
                 } = status.kind
                 else {
-                    return Err(CatalogError::NotSupported(format!(
-                        "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `{}` is a view.",
-                        status.name
-                    )));
+                    return Err(CatalogError::expect_table("TRUNCATE TABLE", &status, false));
                 };
                 // Like Spark's `TruncateTableCommand` (`CANNOT_TRUNCATE_EXTERNAL_TABLE`), the data
                 // of an external table, which includes every table with a `LOCATION`, is never
@@ -1184,7 +1122,7 @@ async fn told_apart(
         }
         _ => ("EXTERNAL or MANAGED", "VIEW", "DROP VIEW"),
     };
-    Err(CatalogError::WrongKind(condition_message(
+    Err(CatalogError::condition(
         "WRONG_COMMAND_FOR_OBJECT_TYPE",
         &[
             ("operation", operation),
@@ -1193,7 +1131,7 @@ async fn told_apart(
             ("foundType", kind),
             ("alternative", alternative),
         ],
-    )))
+    ))
 }
 
 /// Drops a table and deletes the files its metadata reaches, as Spark's Iceberg catalog does
@@ -1705,19 +1643,6 @@ fn replace_with_empty_dir(dir: &std::path::Path) -> std::io::Result<()> {
         return Err(e);
     }
     std::fs::remove_dir_all(&backup)
-}
-
-fn catalog_sync_alter_options(options: &AlterTableOptions) -> AlterTableOptions {
-    match options {
-        AlterTableOptions::UnsetTableProperties { keys, .. } => {
-            // Existence was checked against the format metadata before committing.
-            AlterTableOptions::UnsetTableProperties {
-                keys: keys.clone(),
-                if_exists: true,
-            }
-        }
-        _ => options.clone(),
-    }
 }
 
 /// Forgets which files were found in and above `path`, so that the next read lists them.

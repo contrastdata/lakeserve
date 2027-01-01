@@ -31,6 +31,7 @@ pub mod session;
 pub mod statistics;
 pub mod type_coercion;
 pub mod type_name;
+pub mod unresolved_column;
 pub mod utils;
 pub mod uuid;
 pub mod variant;

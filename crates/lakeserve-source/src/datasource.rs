@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
 use datafusion::datasource::physical_plan::FileGroup;
@@ -22,6 +22,7 @@ use datafusion_common::{
 use datafusion_expr::expr::Sort;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common_datafusion::catalog::{
     BucketBy, CatalogPartitionField, LakehouseExecutionContext,
 };
@@ -486,6 +487,12 @@ pub trait DataSource: Send + Sync {
         info: SourceInfo,
     ) -> Result<Arc<dyn TableSource>>;
 
+    /// Whether the values of type `from` in the files of a table can be read as values of type `to`,
+    /// so that `ALTER TABLE` can change the type of their column.
+    fn can_read_as(&self, _from: &DataType, _to: &DataType) -> bool {
+        false
+    }
+
     /// The `source` that this data source created, reading only the files that `sample` keeps,
     /// for `TABLESAMPLE SYSTEM`; `None` if its reads are not of files it can sample.
     fn sample_files(
@@ -632,10 +639,10 @@ impl DataSourceRegistry {
             "com.databricks.spark.xml" => "xml",
             _ => &normalized,
         };
-        sources
-            .get(canonical)
-            .cloned()
-            .ok_or_else(|| plan_datafusion_err!("No data source found for: {name}"))
+        sources.get(canonical).cloned().ok_or_else(|| {
+            let message = condition_message("DATA_SOURCE_NOT_FOUND", &[("provider", name)]);
+            plan_datafusion_err!("{message}")
+        })
     }
 
     /// [`DataSource::read_files_by`] of every data source.
@@ -943,7 +950,9 @@ mod tests {
 
         assert_eq!(
             error,
-            "Error during planning: No data source found for: unknown"
+            "Error during planning: [DATA_SOURCE_NOT_FOUND] Failed to find the data source: unknown. \
+             Make sure the provider name is correct and the package is properly registered and \
+             compatible with your Spark version."
         );
         Ok(())
     }

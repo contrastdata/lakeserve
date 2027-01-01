@@ -1749,13 +1749,19 @@
               ],
               "ifExists": false,
               "operation": {
-                "alterColumnType": {
-                  "name": [
-                    "a",
-                    "b",
-                    "c"
-                  ],
-                  "data_type": "int64"
+                "alterColumns": {
+                  "changes": [
+                    {
+                      "Type": {
+                        "path": [
+                          "a",
+                          "b",
+                          "c"
+                        ],
+                        "data_type": "int64"
+                      }
+                    }
+                  ]
                 }
               }
             },
@@ -1860,13 +1866,19 @@
               ],
               "ifExists": false,
               "operation": {
-                "alterColumnType": {
-                  "name": [
-                    "a",
-                    "b",
-                    "c"
-                  ],
-                  "data_type": "int64"
+                "alterColumns": {
+                  "changes": [
+                    {
+                      "Type": {
+                        "path": [
+                          "a",
+                          "b",
+                          "c"
+                        ],
+                        "data_type": "int64"
+                      }
+                    }
+                  ]
                 }
               }
             },
@@ -1886,13 +1898,19 @@
               ],
               "ifExists": false,
               "operation": {
-                "alterColumnType": {
-                  "name": [
-                    "a",
-                    "b",
-                    "c"
-                  ],
-                  "data_type": "int32"
+                "alterColumns": {
+                  "changes": [
+                    {
+                      "Type": {
+                        "path": [
+                          "a",
+                          "b",
+                          "c"
+                        ],
+                        "data_type": "int32"
+                      }
+                    }
+                  ]
                 }
               }
             },

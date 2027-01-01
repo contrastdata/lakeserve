@@ -12,7 +12,7 @@ use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::datasource::DataSourceRegistry;
 use lakeserve_source::lakesource::RowLevelOperation;
 
-use crate::error::{PlanError, PlanResult};
+use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
@@ -49,10 +49,7 @@ impl PlanResolver<'_> {
                         .is_ok()
                 }
                 _ => {
-                    return Err(PlanError::unsupported(format!(
-                        "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `{}` is a view.",
-                        status.name
-                    )));
+                    return Err(CatalogError::expect_table("TRUNCATE TABLE", &status, false).into());
                 }
             },
             Err(CatalogError::NotFound(_, _)) if path_format.is_some() => true,

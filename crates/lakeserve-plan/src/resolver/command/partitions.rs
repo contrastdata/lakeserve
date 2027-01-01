@@ -14,9 +14,10 @@ use datafusion_expr::{
     lit,
 };
 use lakeserve_catalog::command::CatalogCommand;
+use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
-use lakeserve_common_datafusion::catalog::{TableKind, TableStatus};
+use lakeserve_common_datafusion::catalog::TableKind;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_source::datasource::DataSourceRegistry;
 use lakeserve_source::partition::{DEFAULT_PARTITION, directory_name};
@@ -379,10 +380,7 @@ impl PlanResolver<'_> {
             ..
         } = &status.kind
         else {
-            return Err(PlanError::analysis(format!(
-                "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] '{statement}' expects a table but {} is a view.",
-                table_name(&status)
-            )));
+            return Err(CatalogError::expect_table(statement, &status, false).into());
         };
         let plan = self
             .resolve_query_read_named_table(read_of(&table), state)
@@ -405,7 +403,7 @@ impl PlanResolver<'_> {
         };
         match partitions {
             Some(partitions) => Ok(PartitionedTable {
-                name: table_name(&status),
+                name: status.quoted_name(),
                 table,
                 location: location.clone(),
                 is_external: *is_external,
@@ -413,7 +411,7 @@ impl PlanResolver<'_> {
             }),
             None => Err(PlanError::analysis(format!(
                 "[INVALID_PARTITION_OPERATION.PARTITION_MANAGEMENT_IS_UNSUPPORTED] The partition command is invalid. Table {} does not support partition management.",
-                table_name(&status)
+                status.quoted_name()
             ))),
         }
     }
@@ -539,13 +537,4 @@ fn without_file_scheme(location: &str) -> &str {
         .strip_prefix("file://")
         .or_else(|| location.strip_prefix("file:"))
         .unwrap_or(location)
-}
-
-fn table_name(status: &TableStatus) -> String {
-    (status.catalog.iter())
-        .chain(&status.database)
-        .chain(std::iter::once(&status.name))
-        .map(|part| format!("`{}`", part.replace('`', "``")))
-        .collect::<Vec<_>>()
-        .join(".")
 }

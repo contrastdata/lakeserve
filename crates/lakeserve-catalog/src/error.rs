@@ -2,6 +2,7 @@ use std::fmt;
 
 use datafusion_common::DataFusionError;
 use lakeserve_common::error_condition::{condition_message, quoted_name};
+use lakeserve_common_datafusion::catalog::TableStatus;
 use lakeserve_common_datafusion::error::CommitStateUnknownError;
 use thiserror::Error;
 
@@ -55,9 +56,9 @@ pub enum CatalogError {
     /// The schema of this name holds objects, and is dropped only with them.
     #[error("{}", condition_message("SCHEMA_NOT_EMPTY", &[("schemaName", &quoted_as_written(.0))]))]
     SchemaNotEmpty(String),
-    /// A command for tables names a view, or the other way around.
+    /// One of Spark's error conditions, with its message: see [`CatalogError::condition`].
     #[error("{0}")]
-    WrongKind(String),
+    Condition(String),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("not supported: {0}")]
@@ -99,6 +100,34 @@ pub enum CatalogError {
     Unavailable(String),
 }
 
+impl CatalogError {
+    /// The error of Spark's condition `name`, whose text has `parameters`: see
+    /// [`condition_message`].
+    pub fn condition(name: &str, parameters: &[(&str, &str)]) -> Self {
+        Self::Condition(condition_message(name, parameters))
+    }
+
+    /// The error of `operation`, which is for tables, on `view`. Some have an `ALTER VIEW` instead.
+    pub fn expect_table(operation: &str, view: &TableStatus, has_view_variant: bool) -> Self {
+        let name = match has_view_variant {
+            true => "EXPECT_TABLE_NOT_VIEW.USE_ALTER_VIEW",
+            false => "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE",
+        };
+        let view = view.quoted_name();
+        Self::condition(name, &[("operation", operation), ("viewName", &view)])
+    }
+
+    /// The error of `operation`, which is for views, on `table`. Some have an `ALTER TABLE` instead.
+    pub fn expect_view(operation: &str, table: &TableStatus, has_table_variant: bool) -> Self {
+        let name = match has_table_variant {
+            true => "EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE",
+            false => "EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE",
+        };
+        let table = table.quoted_name();
+        Self::condition(name, &[("operation", operation), ("tableName", &table)])
+    }
+}
+
 /// `name`, of which some parts may be quoted, as Spark's messages write it: with every part quoted.
 fn quoted_as_written(name: &str) -> String {
     let mut in_quotes = false;
@@ -123,6 +152,9 @@ fn not_found_message(object: &CatalogObject, name: &str) -> String {
         CatalogObject::Database | CatalogObject::Schema | CatalogObject::Namespace => {
             condition_message("SCHEMA_NOT_FOUND", &[("schemaName", quoted)])
         }
+        CatalogObject::Function => {
+            condition_message("ROUTINE_NOT_FOUND", &[("routineName", quoted)])
+        }
         CatalogObject::TableMetadata => {
             format!("[TABLE_OR_VIEW_NOT_FOUND] {object} not found: {name}")
         }
@@ -144,6 +176,14 @@ fn already_exists_message(object: &CatalogObject, name: &str) -> String {
         CatalogObject::Database | CatalogObject::Schema | CatalogObject::Namespace => {
             condition_message("SCHEMA_ALREADY_EXISTS", &[("schemaName", quoted)])
         }
+        CatalogObject::Function => condition_message(
+            "ROUTINE_ALREADY_EXISTS",
+            &[
+                ("routineName", quoted),
+                ("newRoutineType", "routine"),
+                ("existingRoutineType", "routine"),
+            ],
+        ),
         _ => format!("{object} already exists: {name}"),
     }
 }

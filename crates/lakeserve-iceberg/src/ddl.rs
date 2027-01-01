@@ -12,6 +12,7 @@ use lakeserve_common_datafusion::catalog::{
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::type_coercion::up_cast::can_up_cast;
+use lakeserve_common_datafusion::unresolved_column::unresolved_column_message;
 use lakeserve_source::lakesource::LakeSourceAlterTableOperation;
 
 use crate::catalog_support::commit::{IcebergCatalogCommitCoordinator, is_catalog_conflict};
@@ -77,10 +78,7 @@ pub(crate) async fn alter_catalog_table(
                 changes.push(AlterTableOptions::SetTableProperties { properties });
             }
             if !keys.is_empty() {
-                changes.push(AlterTableOptions::UnsetTableProperties {
-                    keys,
-                    if_exists: true,
-                });
+                changes.push(AlterTableOptions::UnsetTableProperties { keys });
             }
         }
         let (next, written, removed_metadata_log) =
@@ -286,23 +284,8 @@ fn catalog_alter_options(
             }
             vec![
                 AlterTableOptions::SetTableProperties { properties },
-                AlterTableOptions::UnsetTableProperties {
-                    keys,
-                    // Existence was checked against the committed format metadata.
-                    if_exists: true,
-                },
+                AlterTableOptions::UnsetTableProperties { keys },
             ]
-        }
-        LakeSourceAlterTableOperation::AlterColumnType {
-            column_path,
-            data_type,
-            case_sensitive,
-        } => {
-            vec![AlterTableOptions::AlterColumnType {
-                name: column_path.clone(),
-                data_type: data_type.clone(),
-                case_sensitive: *case_sensitive,
-            }]
         }
         LakeSourceAlterTableOperation::AlterColumnDefault {
             column_path,
@@ -365,7 +348,7 @@ pub(crate) fn apply_operation(
             changes,
             case_sensitive,
         } => alter_columns(metadata, changes, *case_sensitive),
-        LakeSourceAlterTableOperation::SetTableProperties { changes, if_exists } => {
+        LakeSourceAlterTableOperation::SetTableProperties { changes } => {
             for (key, _) in changes {
                 if (key != "format-version"
                     && crate::properties::is_reserved_iceberg_table_property(key))
@@ -378,13 +361,8 @@ pub(crate) fn apply_operation(
                     );
                 }
             }
-            crate::properties::apply_table_property_changes(metadata, changes, *if_exists)
+            crate::properties::apply_table_property_changes(metadata, changes)
         }
-        LakeSourceAlterTableOperation::AlterColumnType {
-            column_path,
-            data_type,
-            case_sensitive,
-        } => alter_column_type(metadata, column_path, data_type, *case_sensitive),
         // Spark's Iceberg catalog rejects default value changes; tables keep the defaults
         // other engines set.
         LakeSourceAlterTableOperation::AlterColumnDefault { column_path, .. } => {
@@ -547,7 +525,7 @@ fn update_column(
         .current_schema()
         .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".to_string()))?;
     let mut fields = current.fields().to_vec();
-    update_nested_field(&mut fields, path, case_sensitive, update)?;
+    update_nested_field(&mut fields, path, 0, case_sensitive, update)?;
     let schema_id = metadata
         .schemas
         .iter()
@@ -1093,47 +1071,53 @@ fn assign_new_ids(field: &mut NestedField, last_id: &mut i32, current: &Schema) 
     }
 }
 
+/// Updates the field of `path`, of which the first `depth` parts lead to `fields`.
 fn update_nested_field(
     fields: &mut [Arc<NestedField>],
     path: &[String],
+    depth: usize,
     case_sensitive: bool,
     update: impl FnOnce(&mut NestedField) -> Result<()>,
 ) -> Result<()> {
-    let Some((name, rest)) = path.split_first() else {
+    let Some((name, rest)) = path[depth..].split_first() else {
         return plan_err!("Column name must not be empty");
     };
-    let field = fields
-        .iter_mut()
-        .find(|field| {
-            field.name == *name || (!case_sensitive && field.name.eq_ignore_ascii_case(name))
-        })
-        .ok_or_else(|| DataFusionError::Plan(format!("Column '{name}' does not exist")))?;
-    let field = Arc::make_mut(field);
+    let found = fields.iter().position(|field| {
+        field.name == *name || (!case_sensitive && field.name.eq_ignore_ascii_case(name))
+    });
+    let Some(found) = found else {
+        let names = fields.iter().map(|field| vec![field.name.clone()]);
+        return plan_err!("{}", unresolved_column_message(path, names.collect()));
+    };
+    let field = Arc::make_mut(&mut fields[found]);
     if rest.is_empty() {
         return update(field);
     }
     match field.field_type.as_mut() {
         Type::Struct(value) => {
             let mut fields = value.fields().to_vec();
-            update_nested_field(&mut fields, rest, case_sensitive, update)?;
+            update_nested_field(&mut fields, path, depth + 1, case_sensitive, update)?;
             *value = crate::spec::StructType::new(fields);
             Ok(())
         }
         Type::List(value) if rest[0].eq_ignore_ascii_case("element") => update_nested_field(
             std::slice::from_mut(&mut value.element_field),
-            rest,
+            path,
+            depth + 1,
             case_sensitive,
             update,
         ),
         Type::Map(value) if rest[0].eq_ignore_ascii_case("key") => update_nested_field(
             std::slice::from_mut(&mut value.key_field),
-            rest,
+            path,
+            depth + 1,
             case_sensitive,
             update,
         ),
         Type::Map(value) if rest[0].eq_ignore_ascii_case("value") => update_nested_field(
             std::slice::from_mut(&mut value.value_field),
-            rest,
+            path,
+            depth + 1,
             case_sensitive,
             update,
         ),
@@ -1187,9 +1171,11 @@ mod tests {
     fn alter_type(metadata: &mut TableMetadata, column: &str, data_type: DataType) -> Result<()> {
         apply_operation(
             metadata,
-            &LakeSourceAlterTableOperation::AlterColumnType {
-                column_path: vec![column.to_string()],
-                data_type,
+            &LakeSourceAlterTableOperation::AlterColumns {
+                changes: vec![ColumnChange::Type {
+                    path: vec![column.to_string()],
+                    data_type,
+                }],
                 case_sensitive: false,
             },
         )
@@ -1202,7 +1188,6 @@ mod tests {
         let mut table = metadata(2, None);
         let set = |key: &str, name: &str| LakeSourceAlterTableOperation::SetTableProperties {
             changes: vec![(key.into(), Some(name.into()))],
-            if_exists: false,
         };
         for (key, name) in [
             (COLUMN, "missing"),
@@ -1225,7 +1210,6 @@ mod tests {
                 (INVERTED_COLUMN.into(), Some("i".into())),
                 (COLUMN.into(), Some(String::new())),
             ],
-            if_exists: false,
         };
         apply_operation(&mut table, &switch)?;
         alter_type(&mut table, "i", DataType::Int64)?;
@@ -1257,7 +1241,6 @@ mod tests {
             let mut table = metadata(2, None);
             let set = LakeSourceAlterTableOperation::SetTableProperties {
                 changes: vec![(key.into(), Some(name.into()))],
-                if_exists: false,
             };
             apply_operation(&mut table, &set)?;
             let schema = table.current_schema().expect("current schema");
@@ -1281,8 +1264,8 @@ mod tests {
             assert_eq!(table.properties[key], "renamed");
             let drop_column = LakeSourceAlterTableOperation::AlterColumns {
                 changes: vec![ColumnChange::Drop {
-                    path: vec!["renamed".into()],
                     if_exists: false,
+                    path: vec!["renamed".into()],
                 }],
                 case_sensitive: true,
             };
@@ -1523,7 +1506,6 @@ mod tests {
             &mut metadata,
             &LakeSourceAlterTableOperation::SetTableProperties {
                 changes: vec![("format-version".to_string(), Some("3".to_string()))],
-                if_exists: false,
             },
         )
         .expect("upgrade");

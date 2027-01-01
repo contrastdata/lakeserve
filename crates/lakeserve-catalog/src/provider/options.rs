@@ -251,13 +251,6 @@ pub enum AlterTableOptions {
     },
     UnsetTableProperties {
         keys: Vec<String>,
-        if_exists: bool,
-    },
-    AlterColumnType {
-        name: Vec<String>,
-        data_type: DataType,
-        #[serde(default)]
-        case_sensitive: bool,
     },
     AlterColumnDefault {
         name: Vec<String>,
@@ -343,24 +336,13 @@ impl From<&AlterTableOptions> for lakeserve_source::lakesource::LakeSourceAlterT
                         .iter()
                         .map(|(key, value)| (key.clone(), Some(value.clone())))
                         .collect(),
-                    if_exists: false,
                 }
             }
-            AlterTableOptions::UnsetTableProperties { keys, if_exists } => {
+            AlterTableOptions::UnsetTableProperties { keys } => {
                 LakeSourceAlterTableOperation::SetTableProperties {
                     changes: keys.iter().map(|key| (key.clone(), None)).collect(),
-                    if_exists: *if_exists,
                 }
             }
-            AlterTableOptions::AlterColumnType {
-                name,
-                data_type,
-                case_sensitive,
-            } => LakeSourceAlterTableOperation::AlterColumnType {
-                column_path: name.clone(),
-                data_type: data_type.clone(),
-                case_sensitive: *case_sensitive,
-            },
             AlterTableOptions::AlterColumnDefault { name, default } => {
                 LakeSourceAlterTableOperation::AlterColumnDefault {
                     column_path: name.clone(),

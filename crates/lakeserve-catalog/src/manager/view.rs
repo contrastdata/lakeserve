@@ -19,6 +19,18 @@ pub enum ViewChange {
     SetSchemaMode(ViewSchemaMode),
 }
 
+impl ViewChange {
+    /// The statement that makes the change, as errors name it.
+    fn statement(&self) -> &'static str {
+        match self {
+            Self::Rename(_) => "ALTER VIEW",
+            Self::SetProperties(_) => "ALTER VIEW ... SET TBLPROPERTIES",
+            Self::UnsetProperties(_) => "ALTER VIEW ... UNSET TBLPROPERTIES",
+            Self::SetSchemaMode(_) => "ALTER VIEW ... WITH SCHEMA",
+        }
+    }
+}
+
 impl CatalogManager {
     pub async fn list_global_temporary_views(
         &self,
@@ -215,19 +227,20 @@ impl CatalogManager {
         change: ViewChange,
     ) -> CatalogResult<()> {
         let status = self.get_table_or_view(view).await?;
+        let quoted_name = status.quoted_name();
         let (columns, definition, comment, mut properties, mut origin) = match status.kind {
             TableKind::Table { .. } => {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "[EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE] The table `{}` does not support ALTER VIEW.",
-                    status.name
-                )));
+                return Err(CatalogError::expect_view(change.statement(), &status, true));
             }
             kind @ (TableKind::TemporaryView { .. } | TableKind::GlobalTemporaryView { .. }) => {
                 let ViewChange::Rename(to) = change else {
-                    return Err(CatalogError::InvalidArgument(format!(
-                        "[EXPECT_PERMANENT_VIEW_NOT_TEMP] 'ALTER VIEW ... TBLPROPERTIES' expects a permanent view but `{}` is a temp view.",
-                        status.name
-                    )));
+                    return Err(CatalogError::condition(
+                        "EXPECT_PERMANENT_VIEW_NOT_TEMP",
+                        &[
+                            ("operation", change.statement()),
+                            ("viewName", &quoted_name),
+                        ],
+                    ));
                 };
                 let [.., to] = to.as_slice() else {
                     return Err(CatalogError::InvalidArgument(

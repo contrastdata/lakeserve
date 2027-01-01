@@ -509,7 +509,7 @@ fn validate_parquet_field(path: &str, requested: &Field, physical: &Field) -> Re
     }
 }
 
-fn parquet_primitive_type_compatible(physical: &DataType, requested: &DataType) -> bool {
+pub(super) fn parquet_primitive_type_compatible(physical: &DataType, requested: &DataType) -> bool {
     if physical == requested {
         return true;
     }
