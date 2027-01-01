@@ -14,6 +14,8 @@ message ExtendedPhysicalPlanNode {
   reserved 17, 18, 19, 20;
   // The node that applied deletes to the rows of one data file, which its scan does now.
   reserved 21;
+  // The node that deleted the files that a write replaced, before the write.
+  reserved 28;
   oneof NodeKind {
     RangeExecNode range = 1;
     ShowStringExecNode show_string = 2;
@@ -39,7 +41,6 @@ message ExtendedPhysicalPlanNode {
     BarrierExecNode barrier = 25;
     SparkPartitionIdExecNode spark_partition_id = 26;
     CoalesceExecNode coalesce = 27;
-    FileDeleteExecNode file_delete = 28;
     NoopSinkExecNode noop_sink = 29;
     CsvExecNode csv = 30;
     ParquetExecNode parquet = 31;
@@ -832,11 +833,6 @@ message TextSinkExecNode {
   string format = 7;
   repeated TextFileOption options = 8;
   string session_timezone = 9;
-}
-
-message FileDeleteExecNode {
-  string object_store_url = 1;
-  string path = 2;
 }
 
 message MergeCardinalityCheckExecNode {

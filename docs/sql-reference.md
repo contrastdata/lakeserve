@@ -54,10 +54,10 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 
 | Statement | Status | Notes |
 |---|---|---|
-| `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)` (Iceberg tables only), a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. An insert of `VALUES` into an Iceberg table is buffered and committed with other inserts into the table (see [inserting rows](ingest.md)). |
+| `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)`, a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. An insert of `VALUES` into an Iceberg table is buffered and committed with other inserts into the table (see [inserting rows](ingest.md)). |
 | `INSERT ... t WITH ('key' = 'value', ...)` | Stable | The [options of this write](sql-data-sources.md), which go before the table's own, in every kind of `INSERT`. |
-| `INSERT OVERWRITE` | Stable | As `INSERT INTO`. Static or dynamic partition overwrite (`spark.sql.sources.partitionOverwriteMode`). `IF NOT EXISTS` is rejected. |
-| `INSERT INTO ... [BY NAME] REPLACE WHERE` | Stable | Replaces the rows that match the condition. |
+| `INSERT OVERWRITE` | Stable | As `INSERT INTO`. Static or dynamic partition overwrite (`spark.sql.sources.partitionOverwriteMode`). `IF NOT EXISTS`, for tables of files, writes nothing if the partition exists; it takes a value for every partition column. |
+| `INSERT INTO ... [BY NAME] REPLACE WHERE` | Stable | Replaces the rows that match the condition, which for tables of files is on partition columns only. |
 | `FROM ... INSERT ... INSERT ...` | Stable | Several inserts into tables, each with its own `SELECT` of the shared `FROM`. They run one after another; if one fails, those before it stay. |
 | `INSERT OVERWRITE [LOCAL] DIRECTORY` | Experimental | `USING` a format with `OPTIONS`, or `STORED AS` a format. `ROW FORMAT` and `STORED AS INPUTFORMAT` are rejected. |
 | `DELETE FROM` | Stable | Iceberg tables. |

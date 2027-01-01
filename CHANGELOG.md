@@ -29,6 +29,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   has a `BIGINT`. `greatest(1, '2')`, `array_contains(array(1), '1')` and others that Spark refuses
   are refused.
 
+- An overwrite of a path or of a table of files writes first and then deletes the files that were
+  there. It deleted them first, so that a query that failed left nothing, and could not read what
+  it overwrites. Tables of files also take `INSERT OVERWRITE t PARTITION (p = 1)`, also with `IF NOT
+  EXISTS`, dynamic partition overwrite, and `REPLACE WHERE` with conditions on partition columns.
+
 - A query that lacks memory while the server returns freed memory for another is no longer refused
   what is still on its way back, and no longer slows that return.
 

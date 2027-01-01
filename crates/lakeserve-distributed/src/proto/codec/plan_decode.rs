@@ -744,16 +744,6 @@ impl RemoteExecutionCodec {
                     sort_order,
                 )))
             }
-            NodeKind::FileDelete(r#gen::FileDeleteExecNode {
-                object_store_url,
-                path,
-            }) => {
-                let object_store_url =
-                    datafusion::execution::object_store::ObjectStoreUrl::parse(object_store_url)?;
-                let path = object_store::path::Path::parse(path)
-                    .map_err(|e| plan_datafusion_err!("invalid file delete path: {e}"))?;
-                Ok(Arc::new(FileDeleteExec::new(object_store_url, path)))
-            }
             NodeKind::MergeCardinalityCheck(r#gen::MergeCardinalityCheckExecNode {
                 input,
                 target_row_id_col,

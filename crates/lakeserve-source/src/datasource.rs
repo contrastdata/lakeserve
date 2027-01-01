@@ -178,6 +178,10 @@ pub enum SinkMode {
         condition: Box<ExprWithSource>,
     },
     OverwritePartitions,
+    /// Appends, unless the table has a partition for which the condition holds.
+    AppendUnless {
+        condition: Box<ExprWithSource>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]

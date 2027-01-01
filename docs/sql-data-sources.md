@@ -109,8 +109,8 @@ This location is for tests only and may change without notice:
 The `file` scheme and paths without a scheme use the server's file system with the server
 process's permissions. Any client that can run a query can read any file the server can read
 (``SELECT * FROM text.`/etc/passwd` ``) and write into any directory the server can write. An
-`overwrite` first deletes everything under the target path, whatever its format. Run the server
-as a user whose file access is limited to what clients may see and change.
+`overwrite` deletes everything under the target path, whatever its format. Run the server as a
+user whose file access is limited to what clients may see and change.
 
 ## Paths, partitions and writes
 
@@ -125,8 +125,14 @@ as a user whose file access is limited to what clients may see and change.
 - A write takes exactly one path, without a glob, and writes a directory of files. `partitionBy`
   writes `key=value` directories. `bucketBy` and partition transforms are rejected.
 - Save modes: `errorifexists` (default) fails if the path exists, `ignore` writes nothing if it
-  exists, `append` adds files, and `overwrite` deletes everything under the path, then writes.
-  Overwrite is not atomic: a failed write leaves the path empty or partly written.
+  exists, `append` adds files, and `overwrite` writes, then deletes what was under the path
+  when it started. So a query may overwrite a path that it reads, and a write that fails keeps
+  the old rows. Overwrite is not atomic: a reader may see old and new files for a moment, and
+  files that a write finished before it failed stay.
+- An overwrite of some partitions of a partitioned table deletes only files in those partitions:
+  with `PARTITION (p = 1)` or `REPLACE WHERE` the ones that match, and with
+  `spark.sql.sources.partitionOverwriteMode=dynamic` or the option `partitionOverwriteMode` the
+  ones it has rows for. `REPLACE WHERE` takes conditions on partition columns only.
 - `CREATE TABLE ... USING <format> OPTIONS (k v)` stores each option as the table property
   `option.k`. Options given at read time win.
 

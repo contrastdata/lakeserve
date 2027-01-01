@@ -9,7 +9,7 @@ use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{
-    Extension, LogicalPlan, LogicalPlanBuilder, TableScan, TableSource,
+    Expr, Extension, LogicalPlan, LogicalPlanBuilder, TableScan, TableSource,
 };
 use datafusion::physical_expr::{LexRequirement, Partitioning};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
@@ -20,6 +20,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
+use lakeserve_common_datafusion::catalog::CatalogPartitionField;
 use lakeserve_source::datasource::{
     DataSource, FileSample, OptionLayer, SinkInfo, SinkMode, SourceInfo, find_path_in_options,
     get_partition_columns_and_file_schema,
@@ -33,7 +34,7 @@ use crate::listing::utils::{
     infer_partitions, inferred_partition_fields, remove_partition_collisions,
     rewrite_unsupported_fields, sample_listing_files, validate_partitions,
 };
-use crate::listing::write::{FileWriteNode, FileWriteOptions};
+use crate::listing::write::{ExistingFiles, FileWriteNode, FileWriteOptions};
 use crate::resolve_listing_urls;
 use crate::url::{PathGlobFilter, resolve_listing_writer_url};
 
@@ -378,24 +379,32 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             return not_impl_err!("partition transforms for writing listing data source");
         }
         let url = resolve_listing_writer_url(path.clone())?;
-        let overwrite = match mode {
+        let existing = match mode {
             SinkMode::ErrorIfExists => {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)
                     || (catalog_managed && listing_target_nonempty(ctx, &url).await?)
                 {
                     return plan_err!("listing table path already exists: {path}");
                 }
-                false
+                ExistingFiles::Keep
             }
             SinkMode::IgnoreIfExists => {
                 if listing_target_exists(ctx, &url).await? {
                     return LogicalPlanBuilder::empty(false).build();
                 }
-                false
+                ExistingFiles::Keep
             }
-            SinkMode::Append => false,
-            SinkMode::Overwrite | SinkMode::Replace => true,
-            mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
+            SinkMode::Append => ExistingFiles::Keep,
+            SinkMode::Overwrite | SinkMode::Replace => ExistingFiles::Replace,
+            // All of a table without partitions is the one partition that every write has rows for.
+            SinkMode::OverwritePartitions if partition_by.is_empty() => ExistingFiles::Replace,
+            SinkMode::OverwritePartitions => ExistingFiles::ReplaceWritten,
+            SinkMode::OverwriteIf { condition } => {
+                ExistingFiles::ReplaceIf(partition_condition(condition.expr, &partition_by)?)
+            }
+            SinkMode::AppendUnless { condition } => {
+                ExistingFiles::KeepUnless(partition_condition(condition.expr, &partition_by)?)
+            }
         };
         let write_format = T::write(ctx, options)?;
         Ok(LogicalPlan::Extension(Extension {
@@ -404,7 +413,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 FileWriteOptions {
                     format: Arc::new(write_format),
                     url,
-                    overwrite,
+                    existing,
                     partition_by,
                     sort_by: sort_order,
                 },
@@ -412,6 +421,22 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         }))
     }
 }
+
+/// `condition`, which must be over the partition columns alone: it chooses among the files without
+/// reading them.
+fn partition_condition(condition: Expr, partition_by: &[CatalogPartitionField]) -> Result<Expr> {
+    for column in condition.column_refs() {
+        if !partition_by.iter().any(|by| by.column == column.name) {
+            return not_impl_err!(
+                "overwriting a table of files by a condition on `{}`, which is not one of its \
+                 partition columns",
+                column.name
+            );
+        }
+    }
+    Ok(condition)
+}
+
 async fn listing_target_exists(ctx: &dyn Session, url: &Url) -> Result<bool> {
     // For file systems, treat the target as existing even if it is an empty directory.
     if url.scheme() == "file"

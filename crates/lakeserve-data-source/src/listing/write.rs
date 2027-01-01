@@ -11,13 +11,28 @@ use url::Url;
 
 use crate::listing::source::WriteFormat;
 
+/// What a write does with the files that are under its path. The conditions are over its partition
+/// columns.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd)]
+pub enum ExistingFiles {
+    Keep,
+    /// Replaces all of them.
+    Replace,
+    /// Replaces the partitions that match.
+    ReplaceIf(Expr),
+    /// Replaces the partitions that it has rows for.
+    ReplaceWritten,
+    /// Writes nothing if a partition matches.
+    KeepUnless(Expr),
+}
+
 #[derive(Clone, Debug, Educe)]
 #[educe(PartialEq, Eq, Hash, PartialOrd)]
 pub struct FileWriteOptions {
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub format: Arc<dyn WriteFormat>,
     pub url: Url,
-    pub overwrite: bool,
+    pub existing: ExistingFiles,
     pub partition_by: Vec<CatalogPartitionField>,
     pub sort_by: Vec<Sort>,
 }

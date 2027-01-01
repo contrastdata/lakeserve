@@ -308,7 +308,7 @@ pub(crate) static OPERATORS: &[Entry] = &[
     immediate(&["BarrierExec"]),
     immediate(&["CatalogCommandExec"]),
     immediate(&["DataSinkExec"]),
-    immediate(&["FileDeleteExec"]),
+    immediate(&["FileReplaceExec"]),
     immediate(&["IcebergCommitExec"]),
     immediate(&["IcebergProcedureExec"]),
     immediate(&["LakeProcedureExec"]),

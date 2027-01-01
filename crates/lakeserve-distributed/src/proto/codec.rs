@@ -112,7 +112,6 @@ use lakeserve_data_source::formats::noop::NoopSinkExec;
 use lakeserve_data_source::formats::text::rows::TextRowsSource;
 use lakeserve_data_source::formats::text::source::TextSource;
 use lakeserve_data_source::formats::text::writer::TextSink;
-use lakeserve_data_source::listing::delete::FileDeleteExec;
 use lakeserve_function::aggregate::approx_percentile::{
     PercentileAlgorithm, PercentileSpec, SparkApproxPercentile,
 };

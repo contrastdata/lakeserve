@@ -786,11 +786,6 @@ impl RemoteExecutionCodec {
                 input,
                 input_plan,
             })
-        } else if let Some(file_delete_exec) = node.downcast_ref::<FileDeleteExec>() {
-            NodeKind::FileDelete(r#gen::FileDeleteExecNode {
-                object_store_url: file_delete_exec.object_store_url().as_str().to_string(),
-                path: file_delete_exec.path().to_string(),
-            })
         } else if let Some(barrier_exec) = node.downcast_ref::<BarrierExec>() {
             let preconditions = barrier_exec
                 .preconditions()

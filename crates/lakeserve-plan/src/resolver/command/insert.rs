@@ -30,6 +30,14 @@ use crate::resolver::command::write::{
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::{AppendSchema, PlanResolver};
 
+/// The partitions that an `INSERT` names with values.
+pub(super) struct StaticPartition {
+    /// Holds for the rows in them.
+    pub condition: Expr,
+    /// Whether the statement gives every partition column a value, and so names one partition.
+    pub whole: bool,
+}
+
 impl PlanResolver<'_> {
     /// Resolves inserts that run one after the other. Each reads its source as it was before the
     /// first.
@@ -114,9 +122,7 @@ impl PlanResolver<'_> {
         use spec::InsertMode;
 
         if if_not_exists {
-            return Err(PlanError::todo(
-                "INSERT INTO ... IF NOT EXISTS is not supported",
-            ));
+            check_insert_if_not_exists(&mode, &partition)?;
         }
 
         // Only BY NAME matches the query's column names. The other modes match columns by
@@ -175,6 +181,7 @@ impl PlanResolver<'_> {
             .with_sql_insert()
             .with_mode(mode)
             .with_insert_partition(partition)
+            .unless_partition_exists(if_not_exists)
             .with_options(options)
             .with_target(WriteTarget::Table {
                 table,
@@ -283,12 +290,9 @@ impl PlanResolver<'_> {
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         info: &TableInfo,
         state: &mut PlanResolverState,
-    ) -> PlanResult<(LogicalPlan, WriteColumnMatch, Option<Expr>)> {
+    ) -> PlanResult<(LogicalPlan, WriteColumnMatch, Option<StaticPartition>)> {
         if partition.is_empty() {
             return Ok((input, column_match, None));
-        }
-        if !info.format.eq_ignore_ascii_case("iceberg") {
-            return Err(PlanError::unsupported("PARTITION for non-Iceberg writes"));
         }
         let mut seen = Vec::new();
         let mut static_values = Vec::new();
@@ -399,6 +403,7 @@ impl PlanResolver<'_> {
                 ))
             })
             .reduce(Expr::and);
+        let whole = static_values.len() == info.partition_by.len();
         let expressions = if matches!(column_match, WriteColumnMatch::ByPosition) {
             let mut input_columns = input.schema().columns().into_iter();
             let mut expressions = Vec::new();
@@ -434,7 +439,8 @@ impl PlanResolver<'_> {
         let input = LogicalPlanBuilder::new(input)
             .project(expressions)?
             .build()?;
-        Ok((input, column_match, condition))
+        let partition = condition.map(|condition| StaticPartition { condition, whole });
+        Ok((input, column_match, partition))
     }
 
     /// Maps the `OVERWRITE` flag of an `INSERT` statement to the write mode for
@@ -519,6 +525,36 @@ impl PlanResolver<'_> {
             .with_options(options);
         self.resolve_write_with_builder(input, builder, state).await
     }
+}
+
+/// Checks that `INSERT ... IF NOT EXISTS` names one partition to write, as Spark's parser does.
+fn check_insert_if_not_exists(
+    mode: &spec::InsertMode,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+) -> PlanResult<()> {
+    use spec::InsertMode;
+
+    let overwrite = match mode {
+        InsertMode::InsertByPosition { overwrite }
+        | InsertMode::InsertByName { overwrite }
+        | InsertMode::InsertByColumns { overwrite, .. } => *overwrite,
+        InsertMode::Replace { .. } => false,
+    };
+    if !overwrite {
+        return Err(PlanError::invalid(
+            "[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: INSERT INTO ... IF NOT EXISTS \
+             is not valid. SQLSTATE: 42601",
+        ));
+    }
+    let dynamic = partition.iter().filter(|(_, value)| value.is_none());
+    let dynamic = dynamic.map(|(name, _)| name.as_ref()).collect::<Vec<_>>();
+    if !dynamic.is_empty() || partition.is_empty() {
+        return Err(PlanError::invalid(format!(
+            "Operation not allowed: IF NOT EXISTS with dynamic partitions: {}",
+            dynamic.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 fn is_partition_literal(value: &spec::Expr) -> bool {

@@ -113,6 +113,9 @@ pub(super) enum WriteColumnMatch {
     ByColumns { columns: Vec<spec::Identifier> },
 }
 
+/// The write option that goes before `spark.sql.sources.partitionOverwriteMode`.
+const OVERWRITE_MODE: &str = "partitionOverwriteMode";
+
 /// A unified logical plan builder for all write or insert operations.
 pub(super) struct WritePlanBuilder {
     target: Option<WriteTarget>,
@@ -120,6 +123,8 @@ pub(super) struct WritePlanBuilder {
     format: Option<String>,
     partition_by: Vec<CatalogPartitionField>,
     insert_partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
+    /// Whether the write is skipped if its `insert_partition` exists.
+    unless_partition_exists: bool,
     bucket_by: Option<spec::SaveBucketBy>,
     sort_by: Vec<spec::SortOrder>,
     cluster_by: Vec<spec::ObjectName>,
@@ -138,6 +143,7 @@ impl WritePlanBuilder {
             format: None,
             partition_by: vec![],
             insert_partition: vec![],
+            unless_partition_exists: false,
             bucket_by: None,
             sort_by: vec![],
             cluster_by: vec![],
@@ -174,6 +180,11 @@ impl WritePlanBuilder {
     /// Sets the partitioning fields for the builder.
     pub fn with_partition_by(mut self, partition_by: Vec<CatalogPartitionField>) -> Self {
         self.partition_by = partition_by;
+        self
+    }
+
+    pub fn unless_partition_exists(mut self, unless: bool) -> Self {
+        self.unless_partition_exists = unless;
         self
     }
 
@@ -232,6 +243,7 @@ impl PlanResolver<'_> {
             format,
             partition_by,
             insert_partition,
+            unless_partition_exists,
             bucket_by,
             sort_by,
             cluster_by,
@@ -251,12 +263,16 @@ impl PlanResolver<'_> {
             return Err(PlanError::todo("CLUSTER BY for write"));
         }
         let input_schema = input.schema().inner().clone();
-        let use_session_overwrite_mode = self.config.dynamic_partition_overwrite
-            && (matches!(mode, WriteMode::Truncate)
-                || matches!(
-                    (&target, &mode),
-                    (WriteTarget::DataSource, WriteMode::Replace { .. })
-                ));
+        let dynamic_by_option = partition_overwrite_option(&options)?;
+        let overwrites_rows = matches!(mode, WriteMode::Truncate)
+            || matches!(
+                (&target, &mode),
+                (WriteTarget::DataSource, WriteMode::Replace { .. })
+            );
+        let use_session_overwrite_mode = overwrites_rows && self.config.dynamic_partition_overwrite;
+        // Iceberg reads an option of its own.
+        let overwrites_written_partitions =
+            overwrites_rows && dynamic_by_option.unwrap_or(self.config.dynamic_partition_overwrite);
         let mut write_format = format.unwrap_or_default();
         let mut sink_info = SinkInfo {
             input: input.clone(),
@@ -374,10 +390,10 @@ impl PlanResolver<'_> {
                     None
                 };
 
-                let mut static_partition_condition = None;
+                let mut static_partition = None;
 
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
-                    let (partition_input, column_match, condition) = self
+                    let (partition_input, column_match, partition) = self
                         .rewrite_insert_partition(
                             input,
                             column_match,
@@ -387,8 +403,17 @@ impl PlanResolver<'_> {
                         )
                         .await?;
                     input = partition_input;
-                    if matches!(mode, WriteMode::Truncate) && !use_session_overwrite_mode {
-                        static_partition_condition = condition;
+                    // A partition that the statement names whole is overwritten in either mode, as
+                    // in Spark. Iceberg's dynamic mode goes by the rows alone.
+                    let by_rows = match info.format.eq_ignore_ascii_case("iceberg") {
+                        true => use_session_overwrite_mode,
+                        false => {
+                            overwrites_written_partitions
+                                && !partition.as_ref().is_some_and(|partition| partition.whole)
+                        }
+                    };
+                    if matches!(mode, WriteMode::Truncate) && !by_rows || unless_partition_exists {
+                        static_partition = partition;
                     }
                     if !table_properties.is_empty() {
                         return Err(PlanError::invalid(
@@ -590,9 +615,11 @@ impl PlanResolver<'_> {
                         .map(|context| context.for_operation(LakehouseOperation::Write));
                 }
 
-                sink_info.mode = if let Some(condition) = static_partition_condition {
-                    SinkMode::OverwriteIf {
-                        condition: Box::new(ExprWithSource::new(condition, None)),
+                sink_info.mode = if let Some(partition) = static_partition {
+                    let condition = Box::new(ExprWithSource::new(partition.condition, None));
+                    match unless_partition_exists {
+                        true => SinkMode::AppendUnless { condition },
+                        false => SinkMode::OverwriteIf { condition },
                     }
                 } else {
                     self.resolve_write_mode(mode, schema_for_cond.as_ref(), state)
@@ -600,16 +627,19 @@ impl PlanResolver<'_> {
                 };
             }
         };
-        if use_session_overwrite_mode
-            && matches!(sink_info.mode, SinkMode::Overwrite | SinkMode::Replace)
-            && write_format.eq_ignore_ascii_case("iceberg")
-        {
-            sink_info.options.insert(
-                0,
-                OptionLayer::OptionList {
-                    items: vec![("overwrite-mode".into(), "dynamic".into())],
-                },
-            );
+        if matches!(sink_info.mode, SinkMode::Overwrite | SinkMode::Replace) {
+            if write_format.eq_ignore_ascii_case("iceberg") {
+                if use_session_overwrite_mode {
+                    sink_info.options.insert(
+                        0,
+                        OptionLayer::OptionList {
+                            items: vec![("overwrite-mode".into(), "dynamic".into())],
+                        },
+                    );
+                }
+            } else if overwrites_written_partitions {
+                sink_info.mode = SinkMode::OverwritePartitions;
+            }
         }
         if let Some(options) = self.session_options(&write_format) {
             sink_info.options.insert(0, options);
@@ -1837,6 +1867,22 @@ impl PlanResolver<'_> {
             }
             _ => false,
         })
+    }
+}
+
+/// Whether an option of the write, which goes before the session's setting, says to overwrite only
+/// the partitions that it has rows for.
+fn partition_overwrite_option(options: &[Vec<(String, String)>]) -> PlanResult<Option<bool>> {
+    let mut items = options.iter().rev().flatten();
+    let Some((key, mode)) = items.find(|(key, _)| key.eq_ignore_ascii_case(OVERWRITE_MODE)) else {
+        return Ok(None);
+    };
+    match mode.to_ascii_lowercase().as_str() {
+        "dynamic" => Ok(Some(true)),
+        "static" => Ok(Some(false)),
+        _ => Err(PlanError::invalid(format!(
+            "invalid {key}: {mode}, expected static or dynamic"
+        ))),
     }
 }
 

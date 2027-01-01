@@ -1139,6 +1139,9 @@ pub(crate) async fn plan_iceberg_write(
             condition: Some(condition),
         },
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
+        SinkMode::AppendUnless { .. } => {
+            return not_impl_err!("INSERT ... IF NOT EXISTS for Iceberg tables");
+        }
     };
     validate_iceberg_lakehouse_storage_access(lakehouse_table.as_ref())?;
     let metadata_location = metadata_location_from_options(&options);

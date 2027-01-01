@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::helpers::pruned_partition_list;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
@@ -24,7 +24,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
-use datafusion_common::{SplitPoint, Statistics, TableReference, internal_err, project_schema};
+use datafusion_common::{
+    DFSchema, SplitPoint, Statistics, TableReference, internal_err, project_schema,
+};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
     FileScanConfig, output_range_partitioning_from_split_points,
@@ -32,19 +34,19 @@ use datafusion_datasource::file_scan_config::{
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
-use lakeserve_physical_plan::barrier::BarrierExec;
+use lakeserve_common_datafusion::catalog::CatalogPartitionField;
 use lakeserve_source::datasource::create_sort_order;
 use object_store::ObjectStore;
 
-use crate::listing::delete::FileDeleteExec;
 use crate::listing::kept::{self, FilesKey, KeptFiles};
+use crate::listing::replace::{FileReplaceExec, MatchingPartitions, Replaced, Replacement};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
     can_be_evaluated_for_partition_pruning, has_hidden_path_component, matches_path_glob_filter,
     partition_filters,
 };
-use crate::listing::write::{FileWriteNode, FileWriteOptions};
+use crate::listing::write::{ExistingFiles, FileWriteNode, FileWriteOptions};
 
 /// Result of a file listing operation for listing table scans.
 #[derive(Debug, Clone)]
@@ -211,7 +213,7 @@ async fn plan_file_write(
     let FileWriteOptions {
         format,
         url,
-        overwrite,
+        existing,
         partition_by,
         sort_by,
     } = node.options();
@@ -246,15 +248,42 @@ async fn plan_file_write(
             },
         )
         .await?;
-    if *overwrite {
-        let delete = Arc::new(FileDeleteExec::new(
-            object_store_url,
-            table_path.prefix().clone(),
-        ));
-        Ok(Arc::new(BarrierExec::new(vec![delete], plan)))
-    } else {
-        Ok(plan)
-    }
+    let matching = |condition: &Expr| {
+        matching_partitions(session, logical_input.schema(), partition_by, condition)
+    };
+    let replacement = match existing {
+        ExistingFiles::Keep => return Ok(plan),
+        ExistingFiles::Replace => Replacement::Replace(Replaced::All),
+        ExistingFiles::ReplaceWritten => Replacement::Replace(Replaced::Written),
+        ExistingFiles::ReplaceIf(condition) => {
+            Replacement::Replace(Replaced::Matching(matching(condition)?))
+        }
+        ExistingFiles::KeepUnless(condition) => Replacement::Unless(matching(condition)?),
+    };
+    Ok(Arc::new(FileReplaceExec::new(
+        plan,
+        table_path,
+        replacement,
+    )))
+}
+
+/// The partitions of a write's path for which `condition` holds, with the types that the write's
+/// `input` has for them.
+fn matching_partitions(
+    session: &dyn Session,
+    input: &DFSchema,
+    partition_by: &[CatalogPartitionField],
+    condition: &Expr,
+) -> datafusion_common::Result<MatchingPartitions> {
+    let fields = partition_by.iter().map(|by| {
+        let field = input.field_with_unqualified_name(&by.column)?;
+        Ok(Field::new(field.name(), field.data_type().clone(), true))
+    });
+    let fields = fields.collect::<datafusion_common::Result<Vec<_>>>()?;
+    let columns = Arc::new(Schema::new(fields));
+    let schema = DFSchema::try_from(Arc::clone(&columns))?;
+    let condition = session.create_physical_expr(condition.clone(), &schema)?;
+    Ok(MatchingPartitions { condition, columns })
 }
 
 /// The ordering the table declares for its files, if it declares one. An ordering the files'
