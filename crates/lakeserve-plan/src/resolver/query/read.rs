@@ -524,15 +524,19 @@ impl PlanResolver<'_> {
                 )
                 .await?
             }
-            TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
+            TableKind::TemporaryView { plan: view, .. }
+            | TableKind::GlobalTemporaryView { plan: view, .. } => {
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for temporary views",
                     ));
                 }
-                make_room_to_resolve(plan.plan()).await?;
-                let plan = self.resolve_stored_view(&status, plan, state).await?;
+                make_room_to_resolve(view.plan()).await?;
+                let plan = self.resolve_stored_view(&status, view, state).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
+                for (name, columns) in names.iter().zip(view.plan_columns()) {
+                    state.add_plan_columns(name, columns.clone())?;
+                }
                 let plan = rename_logical_plan(plan, &names)?;
                 // The stored plan's internal field IDs belong to another resolver
                 // state. Missing-reference recovery must see only the fresh output.

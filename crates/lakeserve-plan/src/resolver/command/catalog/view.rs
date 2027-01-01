@@ -202,6 +202,15 @@ impl PlanResolver<'_> {
         state.view_reads = Some(vec![]);
         let input = self.resolve_query_plan(*input, state).await?;
         let reads = state.view_reads.take().unwrap_or_default();
+        // Another session has other DataFrames of the same plan IDs.
+        let plan_columns = if is_global {
+            vec![]
+        } else {
+            let fields = input.schema().fields().iter();
+            fields
+                .map(|field| Ok(state.get_field_info(field.name())?.plan_columns().clone()))
+                .collect::<PlanResult<Vec<_>>>()?
+        };
         let input = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
             Arc::new(input),
             TableReference::Bare {
@@ -227,8 +236,8 @@ impl PlanResolver<'_> {
         // A view may read the one before it, so that a session's views nest without end.
         make_room_to_resolve(&input).await?;
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let input: CatalogViewPlanId =
-            manager.track_view_plan(ViewPlan::new(Arc::new(input), reads))?;
+        let view = ViewPlan::new(Arc::new(input), reads).with_plan_columns(plan_columns);
+        let input: CatalogViewPlanId = manager.track_view_plan(view)?;
         Ok(CreateTemporaryViewOptions {
             input,
             columns,

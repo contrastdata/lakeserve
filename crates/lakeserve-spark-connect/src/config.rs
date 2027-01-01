@@ -244,6 +244,7 @@ const BOOLEAN_KEYS: [&str; 12] = [
     SparkConfigKey::SPARK_SQL_LEGACY_TYPE_COERCION_DATETIME_TO_STRING_ENABLED,
     EXACT_SPARK_COMPATIBILITY,
     SparkConfigKey::SPARK_SQL_CROSS_JOIN_ENABLED,
+    SparkConfigKey::SPARK_SQL_ANALYZER_STRICT_DATA_FRAME_COLUMN_RESOLUTION,
     SparkConfigKey::SPARK_SQL_GROUP_BY_ALIASES,
     SparkConfigKey::SPARK_SQL_GROUP_BY_ORDINAL,
     SparkConfigKey::SPARK_SQL_ORDER_BY_ORDINAL,
@@ -509,6 +510,13 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.cross_join_enabled = value;
         }
 
+        if let Some(value) = read(
+            config,
+            SparkConfigKey::SPARK_SQL_ANALYZER_STRICT_DATA_FRAME_COLUMN_RESOLUTION,
+            parse_bool,
+        ) {
+            output.strict_dataframe_columns = value;
+        }
         if let Some(value) = read(
             config,
             SparkConfigKey::SPARK_SQL_GROUP_BY_ALIASES,

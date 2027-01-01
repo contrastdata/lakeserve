@@ -538,6 +538,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
   BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
 
+- A column of a DataFrame, such as `df.a` in PySpark, is found wherever Spark finds it: after
+  `groupBy` and `pivot`, in a join of a DataFrame with one made of it, and in a temporary view.
+  `df["*"]` and `join(other, "id", "cross")` work. Where the column is missing or there twice, the
+  error has Spark's condition, and `spark.sql.analyzer.strictDataFrameColumnResolution` is followed.
 - Over Spark Connect, `spark.sql` of a command that only has an effect, such as `CREATE TABLE`,
   `INSERT` or `DROP VIEW`, returns a DataFrame without columns and rows, as in Spark. It had a row
   with `true`, and after a write to a Parquet, CSV or JSON table `collect()` and `show()` failed, as

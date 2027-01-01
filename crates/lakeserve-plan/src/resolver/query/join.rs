@@ -34,6 +34,7 @@ impl PlanResolver<'_> {
             join_criteria,
             join_data_type,
         } = join;
+        let plan_ids = [left.plan_id, right.plan_id];
         let left = self
             .resolve_query_plan_with_hidden_fields(*left, state)
             .await?;
@@ -49,11 +50,13 @@ impl PlanResolver<'_> {
             spec::JoinType::RightSemi => Some(JoinType::RightSemi),
             spec::JoinType::LeftAnti => Some(JoinType::LeftAnti),
             spec::JoinType::RightAnti => Some(JoinType::RightAnti),
+            // Spark takes a cross join with a condition or with keys as an inner join.
+            spec::JoinType::Cross if join_criteria.is_some() => Some(JoinType::Inner),
             spec::JoinType::Cross => None,
         };
 
         match (join_type, join_criteria) {
-            (None, Some(_)) => Err(PlanError::invalid("cross join with join criteria")),
+            (None, Some(_)) => Err(PlanError::internal("cross join with join criteria")),
             // An absent condition is TRUE, but still preserves the requested join type.
             (Some(_), None) | (None, None) => {
                 if join_data_type.is_some() {
@@ -85,13 +88,16 @@ impl PlanResolver<'_> {
                     right.schema(),
                     &JoinType::Inner,
                 )?);
-                // TODO: Like Spark, prefer a DataFrame column of a direct join child over
-                //   another instance of the DataFrame deeper in the other child.
+                let [left_id, right_id] = plan_ids;
+                let (from, to) = (left.schema().fields().len(), join_schema.fields().len());
+                let inputs = [(left_id, 0..from), (right_id, from..to)];
+                let mut scope = state.enter_join_condition_scope(Arc::clone(&join_schema), inputs);
                 let condition = self
-                    .resolve_expression(condition, &join_schema, state)
+                    .resolve_expression(condition, &join_schema, scope.state())
                     .await?
                     .unalias_nested()
                     .data;
+                drop(scope);
 
                 let plan = LogicalPlanBuilder::from(left)
                     .join_on(right, join_type, Some(condition))?
@@ -207,9 +213,7 @@ impl PlanResolver<'_> {
                 }) {
                     let info = state.get_field_info(col.name())?.clone();
                     let field_id = state.register_hidden_field_name(info.name());
-                    for plan_id in info.plan_ids() {
-                        state.register_plan_id_for_field(&field_id, plan_id)?;
-                    }
+                    state.add_plan_columns(&field_id, info.plan_columns().clone())?;
                     Ok(Expr::Column(col.clone()).alias_qualified(col.relation, field_id))
                 } else {
                     Ok(Expr::Column(col))

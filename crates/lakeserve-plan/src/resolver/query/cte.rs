@@ -16,7 +16,7 @@ use lakeserve_logical_optimizer::materialized_cte::{self, ReviseMaterializedCtes
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::query::recursion::Recursion;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanColumns, PlanResolverState};
 
 /// Whether a named relation is a CTE definition or a parameter view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +43,8 @@ pub(in crate::resolver) struct CteInfo {
     kind: CteKind,
     /// The attribute identity of each output field.
     origins: Vec<usize>,
-    /// The DataFrame plan IDs bound to the output attributes when the CTE is defined.
-    bindings: datafusion_common::HashMap<usize, datafusion_common::HashSet<i64>>,
+    /// The DataFrames that have the output attributes when the CTE is defined.
+    bindings: datafusion_common::HashMap<usize, PlanColumns>,
     /// The id that the references read the rows of the CTE by, if they read one computation of
     /// it (see [`materialized_cte`]) rather than a copy of its plan each.
     materialized: Option<MaterializedCteId>,
@@ -61,9 +61,8 @@ impl CteInfo {
         for field in plan.schema().fields() {
             let info = state.get_field_info(field.name())?;
             origins.push(info.origin());
-            let plan_ids = info.plan_ids().collect::<datafusion_common::HashSet<_>>();
-            if !plan_ids.is_empty() {
-                bindings.insert(info.origin(), plan_ids);
+            if !info.plan_columns().is_empty() {
+                bindings.insert(info.origin(), info.plan_columns().clone());
             }
         }
         Ok(Self {
@@ -135,11 +134,11 @@ impl CteInfo {
             let origin = *renewed
                 .entry(original)
                 .or_insert_with(|| state.next_origin());
-            let plan_ids = match self.kind {
-                CteKind::Definition | CteKind::Undefined => datafusion_common::HashSet::new(),
+            let plan_columns = match self.kind {
+                CteKind::Definition | CteKind::Undefined => PlanColumns::new(),
                 CteKind::ParameterView => self.bindings.get(&original).cloned().unwrap_or_default(),
             };
-            names.push(state.register_field_with_origin(name, visibility, origin, plan_ids));
+            names.push(state.register_field_with_origin(name, visibility, origin, plan_columns));
             if self.kind == CteKind::ParameterView {
                 state.parameter_view_origins_mut().insert(origin);
             }
@@ -290,8 +289,8 @@ impl PlanResolver<'_> {
         for field in plan.schema().fields() {
             let origin = state.get_field_info(field.name())?.origin();
             for cte in &definitions {
-                for &plan_id in cte.bindings.get(&origin).into_iter().flatten() {
-                    state.register_plan_id_for_field(field.name(), plan_id)?;
+                if let Some(plan_columns) = cte.bindings.get(&origin) {
+                    state.add_plan_columns(field.name(), plan_columns.clone())?;
                 }
             }
         }
