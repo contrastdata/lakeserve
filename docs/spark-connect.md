@@ -144,7 +144,7 @@ only in the DataFrame API and have no tests.
 | Tail (`tail`) | Experimental | |
 | Aggregate (`groupBy`, `rollup`, `cube`, `groupingSets`, `pivot`) | Stable | |
 | Unpivot (`unpivot`, `melt`) | Stable | |
-| Transpose (`transpose`) | Not implemented | Always rejected. |
+| Transpose (`transpose`) | Experimental | |
 | SQL (`spark.sql` query) | Stable | |
 | With relations (`spark.sql` with DataFrame arguments) | Experimental | |
 | Local relation (`createDataFrame`) | Stable | Data travels inline in the plan, within the 128 MiB message limit. |

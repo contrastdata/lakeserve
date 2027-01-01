@@ -352,6 +352,7 @@ fn is_streaming_query_node(node: &spec::QueryNode) -> bool {
         spec::QueryNode::Deduplicate(d) => is_streaming_query_plan(&d.input),
         spec::QueryNode::Pivot(p) => is_streaming_query_plan(&p.input),
         spec::QueryNode::Unpivot(u) => is_streaming_query_plan(&u.input),
+        spec::QueryNode::Transpose(t) => is_streaming_query_plan(&t.input),
         spec::QueryNode::Parse(p) => is_streaming_query_plan(&p.input),
         spec::QueryNode::WithWatermark(w) => is_streaming_query_plan(&w.input),
         spec::QueryNode::ApplyInPandasWithState(a) => is_streaming_query_plan(&a.input),

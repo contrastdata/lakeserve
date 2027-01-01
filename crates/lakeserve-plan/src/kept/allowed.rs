@@ -118,7 +118,8 @@ pub(super) fn query(plan: &QueryPlan) -> bool {
         | QueryNode::CoGroupMap(_)
         | QueryNode::ApplyInPandasWithState(_)
         | QueryNode::CommonInlineUserDefinedTableFunction(_)
-        | QueryNode::WithWatermark(_) => false,
+        | QueryNode::WithWatermark(_)
+        | QueryNode::Transpose(_) => false,
         // Nothing speaks against them but that nobody has looked.
         QueryNode::Range(_)
         | QueryNode::Repartition { .. }

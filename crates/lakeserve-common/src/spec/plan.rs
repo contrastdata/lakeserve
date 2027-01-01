@@ -266,6 +266,8 @@ pub enum QueryNode {
         metrics: Vec<Expr>,
     },
     Parse(Parse),
+    /// A row for each column, and a column for each row (`df.transpose`).
+    Transpose(Transpose),
     /// A user function applied to each group. It belongs to Python UDF support, which is a work in
     /// progress and not reachable from any public API: see [`crate::unsupported`].
     GroupMap(GroupMap),
@@ -1074,6 +1076,14 @@ pub struct Unpivot {
 pub struct UnpivotValue {
     pub columns: Vec<Expr>,
     pub alias: Option<Identifier>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transpose {
+    pub input: Box<QueryPlan>,
+    /// The column whose values are the names of the new columns, or the first one.
+    pub index: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -273,7 +273,8 @@ pub(crate) fn check_value(key: &str, value: &str) -> SparkResult<()> {
         SparkConfigKey::SPARK_SQL_MAP_KEY_DEDUP_POLICY => {
             parse_map_key_dedup_policy(key, value)?;
         }
-        SparkConfigKey::SPARK_SQL_PIVOT_MAX_VALUES => {
+        SparkConfigKey::SPARK_SQL_PIVOT_MAX_VALUES
+        | SparkConfigKey::SPARK_SQL_TRANSPOSE_MAX_VALUES => {
             parse_count(key, value)?;
         }
         SparkConfigKey::SPARK_SQL_CTE_RECURSION_LEVEL_LIMIT
@@ -538,6 +539,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             parse_count,
         ) {
             output.pivot_max_values = value;
+        }
+
+        if let Some(value) = read(
+            config,
+            SparkConfigKey::SPARK_SQL_TRANSPOSE_MAX_VALUES,
+            parse_count,
+        ) {
+            output.transpose_max_values = value;
         }
 
         if let Some(value) = read(

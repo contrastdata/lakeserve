@@ -294,6 +294,7 @@ its value: `SET spark.sql.ansi.enabled = maybe` fails with
 | `spark.sql.crossJoin.enabled` | `true` | Whether a join without a condition is allowed without `CROSS JOIN`. | Experimental |
 | `spark.sql.orderByOrdinal` | `true` | Whether `ORDER BY 1` refers to the first select-list item. | Experimental |
 | `spark.sql.pivotMaxValues` | `10000` | The most distinct values a `PIVOT` without a value list collects; more is an error. A negative count fails the `SET`. | Experimental |
+| `spark.sql.transposeMaxValues` | `500` | The most rows that `transpose` of a DataFrame makes columns of; more is an error. A negative count fails the `SET`. | Experimental |
 | `spark.sql.cteRecursionLevelLimit` | `100` | The levels a recursive common table expression may reach when it has no `MAX RECURSION LEVEL`; more is an error. `-1` removes the limit. | Experimental |
 | `spark.sql.cteRecursionRowLimit` | `1000000` | The rows at which a recursive common table expression fails, unless a `LIMIT` is directly on it. `-1` removes the limit. | Experimental |
 | `spark.sql.legacy.typeCoercion.datetimeToString.enabled` | `false` | Whether non-ANSI comparisons of dates or timestamps with strings cast them to strings. | Experimental |

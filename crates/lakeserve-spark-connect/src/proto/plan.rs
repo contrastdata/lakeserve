@@ -1022,7 +1022,24 @@ impl RelationNode {
                     }
                 }
             }
-            RelType::Transpose(_) => Err(SparkError::todo("transpose")),
+            RelType::Transpose(transpose) => {
+                let sc::Transpose {
+                    input,
+                    index_columns,
+                } = *transpose;
+                let input = input.required("transpose input")?;
+                let mut index_columns = index_columns.into_iter();
+                let index = index_columns.next();
+                if index_columns.next().is_some() {
+                    return Err(SparkError::unsupported("transpose by several columns"));
+                }
+                Ok(RelationNode::Query(spec::QueryNode::Transpose(
+                    spec::Transpose {
+                        input: Box::new((*input).try_into()?),
+                        index: index.map(|index| index.try_into()).transpose()?,
+                    },
+                )))
+            }
             RelType::UnresolvedTableValuedFunction(function) => {
                 let sc::UnresolvedTableValuedFunction {
                     function_name,
