@@ -1,4 +1,6 @@
-//! `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod`.
+//! `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod`, and the operators `+`, `-`,
+//! `*` and `/` on the operands that Spark casts for them: strings and NULL beside a date, a time, a
+//! timestamp or an interval, and numbers that scale an interval.
 //!
 //! Spark evaluates `+`, `-`, `*`, `/` or `%` under ANSI and gives NULL where the operator would
 //! raise an error. For numbers, only an overflow or a zero divisor counts: an error in an operand
@@ -10,7 +12,9 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, ExprSchemable, ScalarUDF, cast, lit};
+use lakeserve_common::spec;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
+use lakeserve_function::scalar::datetime::spark_time::SparkTime;
 use lakeserve_function::scalar::math::spark_try_arithmetic::{SparkTryArithmetic, TryOperation};
 use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
@@ -18,7 +22,8 @@ use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use crate::error::PlanResult;
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    add_interval_in_session_timezone, add_interval_to_midnight, is_day_interval, is_interval,
+    add_interval_in_session_timezone, add_interval_to_midnight, interval_units, is_day_interval,
+    is_interval, with_interval_units,
 };
 use crate::function::scalar::math::{narrow_integral_operands, spark_minus};
 
@@ -48,20 +53,60 @@ fn try_arithmetic(
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<Expr> + Send + Sync + 'static {
     move |input| {
         let (left, right) = input.arguments.two()?;
-        TryArithmetic {
+        OperandArithmetic {
             operation,
+            is_try: true,
             context: input.function_context,
         }
         .plan(left, right)
     }
 }
 
-struct TryArithmetic<'a> {
+/// The operator of `operation` where one operand is a date, a time, a timestamp or an interval and the
+/// other a string or NULL, where a number scales an interval, or where an operand is a time. `None`
+/// leaves other operands to the operator.
+pub(super) fn interval_operator(
     operation: TryOperation,
+    left: &Expr,
+    right: &Expr,
+    context: &FunctionContextInput<'_>,
+) -> PlanResult<Option<Expr>> {
+    let (Ok(left_type), Ok(right_type)) = (
+        left.get_type(context.schema),
+        right.get_type(context.schema),
+    ) else {
+        return Ok(None);
+    };
+    let is_cast = |value: &DataType, other: &DataType| {
+        (is_string(value) || value.is_null()) && other.is_temporal()
+    };
+    let scales = matches!(operation, TryOperation::Multiply | TryOperation::Divide)
+        && (is_interval(&left_type) || is_interval(&right_type));
+    if !is_cast(&left_type, &right_type)
+        && !is_cast(&right_type, &left_type)
+        && !scales
+        && !is_time(&left_type)
+        && !is_time(&right_type)
+    {
+        return Ok(None);
+    }
+    OperandArithmetic {
+        operation,
+        is_try: false,
+        context: *context,
+    }
+    .plan(left.clone(), right.clone())
+    .map(Some)
+}
+
+struct OperandArithmetic<'a> {
+    operation: TryOperation,
+    /// Whether a failure is NULL instead of an error.
+    is_try: bool,
     context: FunctionContextInput<'a>,
 }
 
-impl TryArithmetic<'_> {
+impl OperandArithmetic<'_> {
     fn plan(self, left: Expr, right: Expr) -> PlanResult<Expr> {
         use TryOperation::*;
 
@@ -76,6 +121,15 @@ impl TryArithmetic<'_> {
             return self.plan_string((left, left_type), (right, right_type));
         }
         Ok(match (self.operation, &left_type, &right_type) {
+            (Add, _, time) if is_time(time) && !is_time(&left_type) => {
+                return self.plan_time(right, &right_type, left, &left_type);
+            }
+            (Add | Subtract, time, _) if is_time(time) => {
+                return self.plan_time(left, &left_type, right, &right_type);
+            }
+            (Subtract, DataType::Null, time) if is_time(time) => {
+                return self.plan_time(null(time)?, time, right, &right_type);
+            }
             (Add, interval, DataType::Timestamp(_, _) | DataType::Date32)
                 if is_interval(interval) || interval.is_integer() =>
             {
@@ -130,7 +184,21 @@ impl TryArithmetic<'_> {
     }
 
     fn call(&self, left: Expr, right: Expr) -> Expr {
-        ScalarUDF::from(SparkTryArithmetic::new(self.operation)).call(vec![left, right])
+        let function = if self.is_try {
+            SparkTryArithmetic::new(self.operation)
+        } else {
+            SparkTryArithmetic::interval_operator(self.operation)
+        };
+        ScalarUDF::from(function).call(vec![left, right])
+    }
+
+    /// The mode of the casts of strings.
+    fn mode(&self) -> SparkCastMode {
+        if self.is_try {
+            SparkCastMode::Null
+        } else {
+            SparkCastMode::new(self.ansi())
+        }
     }
 
     fn ansi(&self) -> bool {
@@ -156,9 +224,13 @@ impl TryArithmetic<'_> {
         } else {
             &left_type
         };
-        let to = |string: Expr, to: &DataType| {
-            SparkCast::cast(string, &DataType::Utf8, to, SparkCastMode::Null)
+        let string_type = if string_first {
+            &left_type
+        } else {
+            &right_type
         };
+        let to =
+            |string: Expr, to: &DataType| SparkCast::cast(string, string_type, to, self.mode());
         let string = |string: Expr| -> PlanResult<Option<Expr>> {
             Ok(Some(match (self.operation, other) {
                 (_, number) if number.is_numeric() => {
@@ -174,19 +246,20 @@ impl TryArithmetic<'_> {
                     to(string, &DataType::Float64)?
                 }
                 (Subtract, DataType::Date32) => to(string, &DataType::Date32)?,
-                (Subtract, DataType::Timestamp(TimeUnit::Microsecond, timezone)) => {
-                    self.string_to_timestamp(string, timezone.clone())?
+                (Subtract, time) if is_time(time) && self.ansi() => {
+                    ScalarUDF::from(SparkTime::new(self.is_try)).call(vec![string])
                 }
+                (Subtract, DataType::Timestamp(TimeUnit::Microsecond, timezone)) => to(
+                    string,
+                    &DataType::Timestamp(TimeUnit::Microsecond, timezone.clone()),
+                )?,
                 // A string stands for a TIMESTAMP beside an interval, and so does the result.
                 (Add | Subtract, interval)
                     if is_interval(interval)
                         && *interval != DataType::Interval(IntervalUnit::YearMonth)
                         && (string_first || self.operation == Add) =>
                 {
-                    self.string_to_timestamp(
-                        string,
-                        Some(self.context.plan_config.session_timezone_label()),
-                    )?
+                    to(string, &self.session_timestamp())?
                 }
                 _ => return Ok(None),
             }))
@@ -211,10 +284,44 @@ impl TryArithmetic<'_> {
         })
     }
 
-    fn string_to_timestamp(&self, string: Expr, timezone: Option<Arc<str>>) -> PlanResult<Expr> {
-        let to = DataType::Timestamp(TimeUnit::Microsecond, timezone);
-        let mode = SparkCastMode::Null;
-        Ok(SparkCast::cast(string, &DataType::Utf8, &to, mode)?)
+    /// A TIME with a day-time interval, which has the precision of the TIME unless the interval has
+    /// seconds, or the difference of two TIMEs, which is an `INTERVAL HOUR TO SECOND`.
+    fn plan_time(
+        self,
+        time: Expr,
+        time_type: &DataType,
+        other: Expr,
+        other_type: &DataType,
+    ) -> PlanResult<Expr> {
+        use spec::DayTimeIntervalField::{Hour, Second};
+
+        let schema = self.context.schema.as_ref();
+        if self.operation == TryOperation::Subtract && (is_time(other_type) || other_type.is_null())
+        {
+            let other = if other_type.is_null() {
+                null(time_type)?
+            } else {
+                other
+            };
+            let units = spec::SparkIntervalMetadata::DayTime {
+                start_field: Hour,
+                end_field: Second,
+            };
+            return Ok(with_interval_units(self.call(time, other), units, schema)?);
+        }
+        if other_type.is_null() {
+            return null(time_type);
+        }
+        let has_seconds = match interval_units(&other, schema)? {
+            Some(spec::SparkIntervalMetadata::DayTime { end_field, .. }) => end_field == Second,
+            _ => true,
+        };
+        let sum = self.call(time, other);
+        Ok(if has_seconds {
+            sum
+        } else {
+            cast(sum, time_type.clone())
+        })
     }
 
     /// A DATE or TIMESTAMP with an interval, or a DATE with a number of days.
@@ -228,7 +335,7 @@ impl TryArithmetic<'_> {
         let subtract = self.operation == TryOperation::Subtract;
         let timezone = self.context.plan_config.session_timezone_label();
         let add = |timestamp, interval, timezone: &Arc<str>| {
-            add_interval_in_session_timezone(timestamp, interval, subtract, timezone, true)
+            add_interval_in_session_timezone(timestamp, interval, subtract, timezone, self.is_try)
         };
         Ok(match (date_type, interval_type) {
             // DATE + INTERVAL DAY is a DATE, and with a time of day in the interval's type it is a
@@ -238,7 +345,7 @@ impl TryArithmetic<'_> {
                     let days = cast(interval, DataType::Int64) / lit(86_400_000_000_i64);
                     self.call(date, cast(days, DataType::Int32))
                 } else {
-                    add_interval_to_midnight(date, interval, subtract, &timezone, true)
+                    add_interval_to_midnight(date, interval, subtract, &timezone, self.is_try)
                 }
             }
             (DataType::Timestamp(_, None), interval_type) if is_interval(interval_type) => {
@@ -260,6 +367,10 @@ impl TryArithmetic<'_> {
 
 fn null(data_type: &DataType) -> PlanResult<Expr> {
     Ok(lit(ScalarValue::try_from(data_type)?))
+}
+
+fn is_time(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Time32(_) | DataType::Time64(_))
 }
 
 fn is_string(data_type: &DataType) -> bool {

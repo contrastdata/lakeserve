@@ -336,7 +336,9 @@ impl RemoteExecutionCodec {
                 })?;
                 Ok(Arc::new(function.into_udf()))
             }
-            "try_add" | "try_subtract" | "try_multiply" | "try_divide" | "try_mod" => {
+            "try_add" | "try_subtract" | "try_multiply" | "try_divide" | "try_mod"
+            | "interval_add" | "interval_subtract" | "interval_multiply" | "interval_divide"
+            | "interval_mod" => {
                 let function = SparkTryArithmetic::from_name(name).ok_or_else(|| {
                     datafusion::common::internal_datafusion_err!(
                         "invalid try arithmetic function {name}"
@@ -567,9 +569,6 @@ impl RemoteExecutionCodec {
             "spark_encode" | "encode" => Ok(Arc::new(ScalarUDF::from(SparkEncode::new()))),
             "spark_elt" | "elt" => Ok(Arc::new(ScalarUDF::from(SparkElt::new()))),
             "spark_decode" | "decode" => Ok(Arc::new(ScalarUDF::from(SparkDecode::new()))),
-            "spark_day_time_interval_to_calendar_interval" => Ok(Arc::new(ScalarUDF::from(
-                SparkDayTimeIntervalToCalendarInterval::new(),
-            ))),
             "spark_date_format" | "date_format" => {
                 // Use UTC as default timezone when creating from name only
                 Ok(Arc::new(ScalarUDF::from(SparkDateFormat::new(Arc::from(
@@ -686,7 +685,6 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkCrc32>()
             || node_inner.is::<SparkDatePart>()
             || node_inner.is::<SparkDateTrunc>()
-            || node_inner.is::<SparkDayTimeIntervalToCalendarInterval>()
             || node_inner.is::<SparkDecode>()
             || node_inner.is::<SparkElt>()
             || node_inner.is::<SparkEncode>()

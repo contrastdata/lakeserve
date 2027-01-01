@@ -384,6 +384,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `mode` accepts BINARY and year-month interval values.
 
+- Dates and timestamps minus strings, as in `DATE '2024-03-10' - '2024-03-01'`, and `NULL` on either
+  side of `+`, `-`, `*` and `/` with dates, times and intervals. They were refused, or had another
+  type than in Spark.
+
 - `percentile(value, percentage, frequency)` counts each value as often as its frequency says. It
   ignored the third argument, and so gave another answer. `percentile` of no percentages is NULL.
 

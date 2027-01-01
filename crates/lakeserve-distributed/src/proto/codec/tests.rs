@@ -1953,11 +1953,18 @@ fn test_round_trip_try_arithmetic_udfs() -> Result<()> {
         (TryOperation::Divide, "try_divide"),
         (TryOperation::Modulo, "try_mod"),
     ] {
-        let function = SparkTryArithmetic::new(operation);
-        let decoded = round_trip_udf(ScalarUDF::from(SparkTryArithmetic::new(operation)))?;
-        assert_eq!(decoded.name(), name);
-        let decoded = downcast_udf::<SparkTryArithmetic>(&decoded, "SparkTryArithmetic")?;
-        assert_eq!(decoded, &function);
+        for (new, name) in [
+            (SparkTryArithmetic::new as fn(_) -> _, name.to_string()),
+            (
+                SparkTryArithmetic::interval_operator,
+                name.replace("try_", "interval_"),
+            ),
+        ] {
+            let decoded = round_trip_udf(ScalarUDF::from(new(operation)))?;
+            assert_eq!(decoded.name(), name);
+            let decoded = downcast_udf::<SparkTryArithmetic>(&decoded, "SparkTryArithmetic")?;
+            assert_eq!(decoded, &new(operation));
+        }
     }
     for is_try in [false, true] {
         let function = SparkTimestampAddInterval::new(is_try);
@@ -3509,21 +3516,6 @@ fn test_round_trip_spark_to_string_preserves_timezone() -> Result<()> {
     let decoded = downcast_udf::<SparkToUtf8>(&decoded, "SparkToUtf8")?;
     assert_eq!(decoded.timezone(), None);
 
-    Ok(())
-}
-
-#[test]
-fn test_round_trip_day_time_interval_to_calendar_interval_udf() -> Result<()> {
-    let decoded = round_trip_udf(ScalarUDF::from(
-        SparkDayTimeIntervalToCalendarInterval::new(),
-    ))?;
-
-    assert!(
-        decoded
-            .inner()
-            .downcast_ref::<SparkDayTimeIntervalToCalendarInterval>()
-            .is_some()
-    );
     Ok(())
 }
 

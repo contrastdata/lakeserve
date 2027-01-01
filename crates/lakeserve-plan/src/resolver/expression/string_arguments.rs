@@ -101,16 +101,6 @@ fn operand_types(
         _ if integers_only => None,
         other if other.is_numeric() => both(DataType::Float64),
         other if string_or_null(other) && !ansi => both(DataType::Float64),
-        // An interval times or divided by a number.
-        DataType::Duration(_) | DataType::Interval(_)
-            if name == "*" || (name == "/" && right.is_string()) =>
-        {
-            Some(if left.is_string() {
-                (DataType::Float64, right.clone())
-            } else {
-                (left.clone(), DataType::Float64)
-            })
-        }
         _ => None,
     }
 }

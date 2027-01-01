@@ -1,5 +1,6 @@
 //! Spark's `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod`: the operators
-//! `+`, `-`, `*`, `/` and `%` with NULL where the operator fails under ANSI.
+//! `+`, `-`, `*`, `/` and `%` with NULL where the operator fails under ANSI. The operators on times
+//! and intervals are here too, and fail.
 //!
 //! The planner gives the operands the types that depend on the session, such as those of strings;
 //! see `lakeserve_plan::function::scalar::try_arithmetic`.
@@ -13,10 +14,12 @@ use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, DurationMicrosecondType, Field, FieldRef, Float32Type,
     Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalMonthDayNano,
-    IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, TimeUnit, i256,
+    IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, Time64MicrosecondType, TimeUnit,
+    i256,
 };
+use datafusion::arrow::util::display::array_value_to_string;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -31,7 +34,8 @@ use crate::scalar::math::spark_decimal_divide::{SparkDecimalDivide, spark_integr
 const YEAR_MONTH: DataType = DataType::Interval(IntervalUnit::YearMonth);
 const DAY_TIME: DataType = DataType::Duration(TimeUnit::Microsecond);
 const CALENDAR: DataType = DataType::Interval(IntervalUnit::MonthDayNano);
-const MICROS_PER_DAY: f64 = 86_400_000_000.0;
+const TIME: DataType = DataType::Time64(TimeUnit::Microsecond);
+const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TryOperation {
@@ -60,11 +64,24 @@ impl TryOperation {
             Self::Modulo => "try_mod",
         }
     }
+
+    /// The name of the operator on times and intervals, for the operators that they have.
+    fn interval_operator_name(self) -> &'static str {
+        match self {
+            Self::Add => "interval_add",
+            Self::Subtract => "interval_subtract",
+            Self::Multiply => "interval_multiply",
+            Self::Divide => "interval_divide",
+            Self::Modulo => "interval_mod",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkTryArithmetic {
     operation: TryOperation,
+    /// Whether a row without a result is an error and not NULL.
+    fails: bool,
     signature: Signature,
 }
 
@@ -72,29 +89,74 @@ impl SparkTryArithmetic {
     pub fn new(operation: TryOperation) -> Self {
         Self {
             operation,
+            fails: false,
             signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+
+    /// The operator on times and intervals. Unlike the `try_*` function, it fails for a result out of
+    /// range and for a zero divisor, with or without ANSI.
+    pub fn interval_operator(operation: TryOperation) -> Self {
+        Self {
+            fails: true,
+            ..Self::new(operation)
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
         TryOperation::ALL
             .into_iter()
-            .find(|operation| operation.name() == name)
-            .map(Self::new)
+            .flat_map(|operation| [Self::new(operation), Self::interval_operator(operation)])
+            .find(|function| function.name() == name)
     }
 
     fn unsupported(&self, types: &[DataType]) -> DataFusionError {
         unsupported_data_types_exec_err(
             self.name(),
-            "two numbers, or a date, a timestamp or an interval with an operand that fits it",
+            "two numbers, or a date, a time, a timestamp or an interval with an operand that fits it",
             types,
         )
+    }
+
+    /// Spark's error for a row whose operands have no result.
+    fn failure(&self, left: &ArrayRef, right: &ArrayRef, row: usize) -> Result<DataFusionError> {
+        let value =
+            |array: &ArrayRef| array_value_to_string(array, row).map_err(DataFusionError::from);
+        let name = self.operation.name();
+        Ok(match self.operation {
+            TryOperation::Divide
+                if value(right)?.parse::<f64>().is_ok_and(|value| value == 0.0) =>
+            {
+                exec_datafusion_err!(
+                    "[INTERVAL_DIVIDED_BY_ZERO] Division by zero. Use `{name}` to tolerate divisor being 0 and return NULL instead."
+                )
+            }
+            TryOperation::Add | TryOperation::Subtract if *left.data_type() == TIME => {
+                let sign = if self.operation == TryOperation::Add {
+                    ""
+                } else {
+                    "-"
+                };
+                exec_datafusion_err!(
+                    "[DATETIME_OVERFLOW] Datetime operation overflow: add {sign}({}) to the time value TIME '{}'.",
+                    value(right)?,
+                    value(left)?
+                )
+            }
+            _ => exec_datafusion_err!(
+                "[INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION] Integer overflow while operating with intervals. Use `{name}` to tolerate overflow and return NULL instead."
+            ),
+        })
     }
 }
 
 impl ScalarUDFImpl for SparkTryArithmetic {
     fn name(&self) -> &str {
-        self.operation.name()
+        if self.fails {
+            self.operation.interval_operator_name()
+        } else {
+            self.operation.name()
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -107,11 +169,12 @@ impl ScalarUDFImpl for SparkTryArithmetic {
         )
     }
 
-    /// Spark declares the result nullable, whatever the operands are.
+    /// Spark declares the result of a `try_*` function nullable, whatever the operands are.
     /// numeric  <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/arithmetic.scala#L236>
     /// fallback <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/TryEval.scala#L50>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [left, right] = take_function_args(self.name(), args.arg_fields)?;
+        let nullable = !self.fails || left.is_nullable() || right.is_nullable();
         let (left, right) = (left.data_type(), right.data_type());
         // The planner can ask before the operands have been coerced.
         let result = operand_types(self.operation, left, right)
@@ -127,7 +190,7 @@ impl ScalarUDFImpl for SparkTryArithmetic {
             HashMap::new()
         };
         Ok(Arc::new(
-            Field::new(self.name(), result, true).with_metadata(metadata),
+            Field::new(self.name(), result, nullable).with_metadata(metadata),
         ))
     }
 
@@ -223,7 +286,15 @@ impl SparkTryArithmetic {
             (DataType::Date32, _) => date(operation, &left, &right),
             _ => interval(operation, &left, &right),
         };
-        result.ok_or_else(|| self.unsupported(&[left_type, right_type]))
+        let result = result.ok_or_else(|| self.unsupported(&[left_type, right_type]))?;
+        if self.fails && result.null_count() > 0 {
+            let failed = (0..result.len())
+                .find(|&row| result.is_null(row) && left.is_valid(row) && right.is_valid(row));
+            if let Some(row) = failed {
+                return Err(self.failure(&left, &right, row)?);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -257,7 +328,13 @@ fn operand_types(
 
     let both = |data_type: DataType| Some((data_type.clone(), data_type));
     let is_interval = |data_type: &DataType| [YEAR_MONTH, DAY_TIME, CALENDAR].contains(data_type);
+    let is_time =
+        |data_type: &DataType| matches!(data_type, DataType::Time32(_) | DataType::Time64(_));
     match (left, right) {
+        (time, &DAY_TIME) if is_time(time) && matches!(operation, Add | Subtract) => {
+            Some((TIME, DAY_TIME))
+        }
+        (left, right) if is_time(left) && is_time(right) && operation == Subtract => both(TIME),
         (DataType::Null, DataType::Null) => both(DataType::Float64),
         (DataType::Null, other) if operation == Divide && other.is_decimal() => {
             both(DataType::Float64)
@@ -369,6 +446,7 @@ fn result_type(operation: TryOperation, left: &DataType, right: &DataType) -> Op
             SparkDecimalArithmetic::new(operation, left, right, false).result_type()
         }
         (number, interval) if number.is_numeric() && !interval.is_numeric() => interval.clone(),
+        (&TIME, &TIME) => DAY_TIME,
         (left, _) => left.clone(),
     })
 }
@@ -520,13 +598,32 @@ fn shift_date(date: i32, months: i32, days: i32) -> Option<i32> {
     i32::try_from(date.signed_duration_since(epoch).num_days()).ok()
 }
 
-/// The sum or difference of two intervals, or an interval multiplied or divided by a number.
+/// The sum or difference of two intervals or of a time and an interval, the difference of two times,
+/// or an interval multiplied or divided by a number.
 fn interval(operation: TryOperation, left: &ArrayRef, right: &ArrayRef) -> Option<ArrayRef> {
     use TryOperation::*;
 
     if matches!(operation, Add | Subtract) {
         let add = operation == Add;
         return Some(match (left.data_type(), right.data_type()) {
+            // A time does not go on into another day.
+            (&TIME, &DAY_TIME) => map::<_, _, Time64MicrosecondType>(
+                left.as_primitive::<Time64MicrosecondType>(),
+                right.as_primitive::<DurationMicrosecondType>(),
+                |time, micros| {
+                    let time = if add {
+                        time.checked_add(micros)?
+                    } else {
+                        time.checked_sub(micros)?
+                    };
+                    (0..MICROS_PER_DAY).contains(&time).then_some(time)
+                },
+            ),
+            (&TIME, &TIME) if !add => map::<_, _, DurationMicrosecondType>(
+                left.as_primitive::<Time64MicrosecondType>(),
+                right.as_primitive::<Time64MicrosecondType>(),
+                |a, b| a.checked_sub(b),
+            ),
             (&YEAR_MONTH, &YEAR_MONTH) => map::<_, _, IntervalYearMonthType>(
                 left.as_primitive::<IntervalYearMonthType>(),
                 right.as_primitive::<IntervalYearMonthType>(),
@@ -703,8 +800,8 @@ fn scale_calendar_interval(
     let months = scale(f64::from(interval.months)) as i64;
     let days = scale(f64::from(interval.days));
     let whole_days = days as i64;
-    let micros =
-        scale((interval.nanoseconds / 1_000) as f64) + MICROS_PER_DAY * (days - whole_days as f64);
+    let micros = scale((interval.nanoseconds / 1_000) as f64)
+        + MICROS_PER_DAY as f64 * (days - whole_days as f64);
     Some(IntervalMonthDayNano::new(
         i32::try_from(months).ok()?,
         i32::try_from(whole_days).ok()?,
@@ -741,6 +838,71 @@ mod tests {
             .into_array(rows)?;
         assert_eq!(result.data_type(), return_field.data_type());
         Ok(result)
+    }
+
+    #[test]
+    fn interval_operators_fail_where_a_result_is_missing() -> Result<()> {
+        let evaluate = |operation, left: ArrayRef, right: ArrayRef| {
+            let rows = left.len();
+            let function = SparkTryArithmetic::interval_operator(operation);
+            let arg_fields = [&left, &right].map(|array| {
+                Arc::new(Field::new("x", array.data_type().clone(), true)) as FieldRef
+            });
+            let scalar_arguments = [None, None];
+            let return_field = function.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &scalar_arguments,
+            })?;
+            function
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: vec![ColumnarValue::Array(left), ColumnarValue::Array(right)],
+                    arg_fields: arg_fields.to_vec(),
+                    number_rows: rows,
+                    return_field,
+                    config_options: Arc::new(ConfigOptions::default()),
+                })?
+                .into_array(rows)
+        };
+        let days = |days: Vec<Option<i64>>| {
+            let micros = days
+                .into_iter()
+                .map(|days| days.map(|days| days * MICROS_PER_DAY));
+            Arc::new(micros.collect::<PrimitiveArray<DurationMicrosecondType>>()) as ArrayRef
+        };
+        let numbers = |numbers: Vec<Option<i64>>| Arc::new(Int64Array::from(numbers)) as ArrayRef;
+        let divided = evaluate(
+            TryOperation::Divide,
+            days(vec![Some(6), None, Some(1)]),
+            numbers(vec![Some(3), Some(0), None]),
+        )?;
+        assert_eq!(&divided, &days(vec![Some(2), None, None]));
+        for (operation, left, right, error) in [
+            (
+                TryOperation::Divide,
+                days(vec![None, Some(6)]),
+                numbers(vec![Some(3), Some(0)]),
+                "[INTERVAL_DIVIDED_BY_ZERO]",
+            ),
+            (
+                TryOperation::Multiply,
+                days(vec![Some(100_000_000)]),
+                numbers(vec![Some(3)]),
+                "[INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION]",
+            ),
+            (
+                TryOperation::Add,
+                Arc::new(PrimitiveArray::<Time64MicrosecondType>::from(vec![5_i64])),
+                days(vec![Some(1)]),
+                "[DATETIME_OVERFLOW]",
+            ),
+        ] {
+            let result = evaluate(operation, left, right).map(|_| ());
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains(error)),
+                "{result:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

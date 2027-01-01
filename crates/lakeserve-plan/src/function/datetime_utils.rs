@@ -11,7 +11,6 @@ use lakeserve_function::scalar::datetime::spark_timestamp_add_interval::SparkTim
 use lakeserve_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
-use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 
 use crate::error::PlanResult;
 
@@ -299,29 +298,6 @@ pub(crate) fn is_day_interval(interval: &expr::Expr, schema: &dyn ExprSchema) ->
             ..
         })
     ))
-}
-
-/// Casts a string or a NULL that is subtracted from a date or a timestamp, or the other way round, to
-/// the type of the other operand.
-pub(crate) fn datetime_subtraction_operand(
-    value: expr::Expr,
-    value_type: &DataType,
-    other: &DataType,
-    session_timezone: &Arc<str>,
-    mode: SparkCastMode,
-) -> Result<expr::Expr> {
-    if !value_type.is_string() && !value_type.is_null() {
-        return Ok(value);
-    }
-    let to = match other {
-        DataType::Date32 => DataType::Date32,
-        DataType::Timestamp(_, zone) => DataType::Timestamp(
-            TimeUnit::Microsecond,
-            zone.is_some().then(|| Arc::clone(session_timezone)),
-        ),
-        _ => return Ok(value),
-    };
-    SparkCast::cast(value, value_type, &to, mode)
 }
 
 /// Spark's DATE - DATE, which is an `INTERVAL DAY`.

@@ -59,6 +59,7 @@ mod tests {
     mod described_queries;
 
     mod dates_and_numbers;
+    mod datetime_operands;
     mod empty_inputs;
     mod execute_immediate;
     mod expire_snapshots;

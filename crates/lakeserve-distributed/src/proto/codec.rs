@@ -170,7 +170,6 @@ use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_date_format::SparkDateFormat;
 use lakeserve_function::scalar::datetime::spark_date_part::SparkDatePart;
 use lakeserve_function::scalar::datetime::spark_date_trunc::SparkDateTrunc;
-use lakeserve_function::scalar::datetime::spark_interval::SparkDayTimeIntervalToCalendarInterval;
 use lakeserve_function::scalar::datetime::spark_last_day::SparkLastDay;
 use lakeserve_function::scalar::datetime::spark_make_time::SparkMakeTime;
 use lakeserve_function::scalar::datetime::spark_make_timestamp_ntz::SparkMakeTimestampNtz;
