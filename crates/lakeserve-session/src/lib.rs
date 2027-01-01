@@ -130,6 +130,7 @@ mod tests {
     mod pandas_functions;
     mod partition_types;
     mod partitions;
+    mod sorted_groups;
     mod spark_syntax;
 
     mod modes;
