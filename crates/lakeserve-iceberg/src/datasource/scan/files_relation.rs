@@ -71,7 +71,7 @@ const PRUNE_ON_WORKER: usize = 128;
 
 /// The files of `files`, a resolved manifest of partition spec `spec`, that `predicate` may
 /// match, with their data sequence numbers, in manifest order.
-fn select_files(
+pub(super) fn select_files(
     files: &[ResolvedDataFile],
     predicate: Option<&Predicate>,
     spec: Option<&PartitionSpec>,

@@ -208,14 +208,16 @@
       parser: crate::options::parsers::parse_usize
 
 ### Iceberg Read Options Not Implemented ###
-# Incremental and changelog reads and scan task sets are rejected. Split planning, vectorization,
+# Changelog reads and scan task sets are rejected. Split planning, vectorization,
 # locality and aggregate pushdown only tune performance, and the streaming options apply only to
 # streaming reads; those are ignored.
 
 - key: start_snapshot_id
-  description: Start snapshot id for incremental scans.
-  supported: false
-  reject: Lakeserve does not implement Iceberg incremental reads; read one snapshot with snapshot-id or as-of-timestamp
+  description: Reads only the rows that appends added after this snapshot.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
   rust_type: "Option<i64>"
   scopes: [read]
   origins:
@@ -224,9 +226,11 @@
       parser: crate::options::parsers::parse_optional_i64
 
 - key: end_snapshot_id
-  description: End snapshot id for incremental scans.
-  supported: false
-  reject: Lakeserve does not implement Iceberg incremental reads; read one snapshot with snapshot-id or as-of-timestamp
+  description: The last snapshot of a read with start-snapshot-id, instead of the current one.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
   rust_type: "Option<i64>"
   scopes: [read]
   origins:

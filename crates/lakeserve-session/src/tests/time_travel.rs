@@ -120,16 +120,6 @@ async fn as_of_timestamp_reads_the_snapshot_current_at_that_millisecond() -> Res
         )),
         "{error:?}"
     );
-    let error = read_with_options(&tables, vec![("start-snapshot-id", first_id.to_string())])
-        .await
-        .err()
-        .map(|error| error.to_string());
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|error| error.contains("start-snapshot-id")),
-        "{error:?}"
-    );
     Ok(())
 }
 

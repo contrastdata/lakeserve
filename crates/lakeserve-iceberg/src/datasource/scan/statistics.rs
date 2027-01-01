@@ -9,7 +9,7 @@ use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use super::{IcebergScan, IcebergScanPlan};
 use crate::datasource::type_converter::iceberg_field_id;
 pub(super) use crate::operations::statistics_file::snapshot_statistics_file;
-use crate::spec::TableMetadata;
+use crate::spec::{Snapshot, TableMetadata};
 
 /// The columns of a table's schema whose statistics are built.
 #[derive(Debug, Clone)]
@@ -113,14 +113,22 @@ impl IcebergScan {
     /// the table has statistics for.
     pub(crate) fn table_statistics(&self) -> Statistics {
         let fraction = self.file_sample.map_or(1.0, |sample| sample.fraction());
-        let num_rows = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.summary.additional_properties.get("total-records"))
-            .and_then(|rows| rows.parse::<usize>().ok())
-            .map_or(Precision::Absent, |rows| {
-                Precision::Inexact((rows as f64 * fraction).round() as usize)
-            });
+        let counted = |snapshot: &Snapshot, count: &str| -> Option<usize> {
+            (snapshot.summary.additional_properties.get(count)?)
+                .parse()
+                .ok()
+        };
+        let num_rows = match (&self.appends, &self.snapshot) {
+            (Some(appends), _) => appends
+                .iter()
+                .map(|append| counted(append, "added-records"))
+                .sum(),
+            (None, Some(snapshot)) => counted(snapshot, "total-records"),
+            (None, None) => None,
+        };
+        let num_rows = num_rows.map_or(Precision::Absent, |rows| {
+            Precision::Inexact((rows as f64 * fraction).round() as usize)
+        });
         let column_statistics = self
             .output_schema
             .fields()

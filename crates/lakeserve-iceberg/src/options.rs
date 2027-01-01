@@ -35,9 +35,28 @@ impl ResolveOptions for r#gen::IcebergReadOptions {
     }
 }
 
-/// Rejects `as-of-timestamp` together with another way of selecting the snapshot, as Iceberg's
-/// Spark source rejects it together with `snapshot-id`.
+/// Rejects options that select the snapshot together where Iceberg's Spark source does.
 fn check_snapshot_selection(options: &r#gen::IcebergReadOptions) -> DataSourceResult<()> {
+    let error = |message: String| Err(DataSourceError::DataFusion(DataFusionError::Plan(message)));
+    let of_one_snapshot = [
+        ("snapshot-id", options.snapshot_id.is_some()),
+        ("as-of-timestamp", options.as_of_timestamp.is_some()),
+        ("timestampAsOf", options.timestamp_as_of.is_some()),
+    ];
+    let of_one_snapshot = of_one_snapshot.iter().find(|(_, set)| *set);
+    if let Some((other, _)) = of_one_snapshot
+        && options.start_snapshot_id.is_some()
+    {
+        return error(format!(
+            "Cannot set both start-snapshot-id and {other} to select which table snapshots to scan"
+        ));
+    }
+    if options.end_snapshot_id.is_some() && options.start_snapshot_id.is_none() {
+        return error(
+            "Cannot set only `end-snapshot-id` for incremental scans. Please, set `start-snapshot-id` too."
+                .to_string(),
+        );
+    }
     if options.as_of_timestamp.is_none() {
         return Ok(());
     }
@@ -50,9 +69,9 @@ fn check_snapshot_selection(options: &r#gen::IcebergReadOptions) -> DataSourceRe
     } else {
         return Ok(());
     };
-    Err(DataSourceError::DataFusion(DataFusionError::Plan(format!(
+    error(format!(
         "Cannot set both {other} and as-of-timestamp to select which table snapshot to scan"
-    ))))
+    ))
 }
 
 impl ResolveOptions for r#gen::IcebergWriteOptions {
@@ -152,12 +171,10 @@ mod tests {
     #[test]
     fn row_affecting_read_options_are_rejected() {
         for key in [
-            "start-snapshot-id",
-            "end-snapshot-id",
             "start-timestamp",
             "end-timestamp",
             "scan-task-set-id",
-            "Start-Snapshot-Id",
+            "Start-Timestamp",
         ] {
             assert_eq!(
                 rejected_key(read(option_list(&[(key, "1")]))).as_deref(),

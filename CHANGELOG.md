@@ -862,6 +862,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   first request creates `otel_traces`. Table formats can supply rows of their own. See
   [OpenTelemetry traces](docs/opentelemetry.md).
 
+- Incremental reads of Iceberg tables: with the options `start-snapshot-id` and, if wanted,
+  `end-snapshot-id`, a read returns only the rows that appends added after one snapshot, up to another
+  or the current one. The options were refused.
+
 - `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
   `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
   support logical expression Wildcard". `count(t.*)` is refused, as in Spark.

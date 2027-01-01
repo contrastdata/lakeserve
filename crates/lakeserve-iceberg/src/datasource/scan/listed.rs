@@ -262,7 +262,7 @@ impl IcebergScan {
             .config()
             .get_extension::<JobService>()
             .is_none_or(|service| !service.runner().topology().has_mesh)
-            && self.file_sample.is_none()
+            && self.reads_snapshot()
             && self.scoped.is_none()
             && !self.input_file_metadata_required
             && self.copy_on_write_predicate.is_none()

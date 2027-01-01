@@ -541,9 +541,7 @@ impl IcebergScan {
         let ([filter], [_]) = (filters, pruning_filters) else {
             return;
         };
-        if self.top_n.is_some()
-            || self.copy_on_write_predicate.is_some()
-            || self.file_sample.is_some()
+        if self.top_n.is_some() || self.copy_on_write_predicate.is_some() || !self.reads_snapshot()
         {
             return;
         }

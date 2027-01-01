@@ -193,6 +193,9 @@ pub struct IcebergScan {
     index_config: Option<crate::equality_index::IndexConfig>,
     /// `TABLESAMPLE SYSTEM`: the data files the scan reads, with their deletes.
     file_sample: Option<FileSample>,
+    /// An incremental read: the snapshots whose added files are all that the scan reads, without
+    /// the deletes of any, though later snapshots up to the scan's own may have removed them.
+    appends: Option<Arc<[Snapshot]>>,
     /// The first rows in an order that a top-N above the scan keeps, which only some files may
     /// hold.
     top_n: Option<TopNFiles>,
@@ -227,6 +230,17 @@ impl IcebergScan {
     pub(crate) fn with_file_sample(mut self, sample: FileSample) -> Self {
         self.file_sample = Some(sample);
         self
+    }
+
+    /// The scan reading only the files that `appends`, if given, added.
+    pub(crate) fn with_appends(mut self, appends: Option<Arc<[Snapshot]>>) -> Self {
+        self.appends = appends;
+        self
+    }
+
+    /// Whether the scan reads all files of its snapshot, as far as its filters need them.
+    fn reads_snapshot(&self) -> bool {
+        self.file_sample.is_none() && self.appends.is_none()
     }
 
     /// The scan reading only the files that may hold the first rows of `top_n`, which a top-N
@@ -267,7 +281,7 @@ impl IcebergScan {
     /// The rows of the snapshot as its summary counts them, when no delete file can remove any:
     /// what an unfiltered `COUNT(*)` returns, without reading the manifests.
     pub(crate) fn summary_row_count(&self) -> Option<usize> {
-        if self.file_sample.is_some() {
+        if !self.reads_snapshot() {
             return None;
         }
         let summary = &self.snapshot.as_ref()?.summary.additional_properties;
@@ -279,9 +293,9 @@ impl IcebergScan {
 
     /// The table version the scan reads, which its files carry for the optimizer's history.
     fn scan_table(&self) -> Option<ScanTable> {
-        // A sample, and a read with storage credentials of its own, neither record nor read the
+        // A part of a snapshot, and a read with storage credentials of its own, neither record nor read the
         // history that reads of other sessions share.
-        if self.file_sample.is_some() || self.is_scoped() {
+        if !self.reads_snapshot() || self.is_scoped() {
             return None;
         }
         let snapshot = self.snapshot.as_ref()?;
@@ -379,6 +393,7 @@ impl IcebergScan {
             bloom_workload_table: None,
             index_config: None,
             file_sample: None,
+            appends: None,
             top_n: None,
             unanswered: None,
             streamed: None,
@@ -440,6 +455,7 @@ impl IcebergScan {
             bloom_workload_table: None,
             index_config: None,
             file_sample: None,
+            appends: None,
             top_n: None,
             unanswered: None,
             streamed: None,
@@ -589,7 +605,7 @@ impl IcebergScan {
         let snapshot = |scan: &Self| scan.snapshot.as_ref().map(Snapshot::snapshot_id);
         let refined = |scan: &Self| {
             scan.is_scoped()
-                || scan.file_sample.is_some()
+                || !scan.reads_snapshot()
                 || scan.copy_on_write_predicate.is_some()
                 || scan.top_n.is_some()
                 || scan.unanswered.is_some()

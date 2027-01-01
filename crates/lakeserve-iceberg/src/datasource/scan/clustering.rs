@@ -107,7 +107,7 @@ impl Overlap {
         if tasks.is_empty()
             || scan.is_scoped()
             || scan.top_n.is_some()
-            || scan.file_sample.is_some()
+            || !scan.reads_snapshot()
             || scan.copy_on_write_predicate.is_some()
         {
             return false;

@@ -12,7 +12,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 [Status](README.md#status).
 
 > **Unknown option keys are ignored** without a warning, as in Iceberg's Spark source.
-> Unimplemented options that would change a result, such as incremental reads, fail the statement.
+> Unimplemented options that would change a result, such as changelog reads, fail the statement.
 > See [Rejected options](#rejected-options) and [Options without effect](#options-without-effect).
 > Table properties are never rejected. An unimplemented standard property is stored and has no
 > effect.
@@ -854,6 +854,8 @@ Option names are case-insensitive.
 | `branch` (`tag`, `ref`, `use_ref`, `iceberg.ref`) | unset | Reads the snapshot that this branch or tag names. `main` is the current snapshot. | Stable |
 | `timestampAsOf` (`timestamp_as_of`) | unset | Reads the snapshot current at this time: RFC 3339 (`2024-01-02T03:04:05Z`), or `yyyy-MM-dd HH:mm:ss[.SSS]` with a space or `T`, as UTC. Not epoch milliseconds. | Experimental |
 | `as-of-timestamp` | unset | The same, in epoch milliseconds, as in Iceberg. Not allowed with `snapshot-id`, a branch or tag, or `timestampAsOf`. | Experimental |
+| `start-snapshot-id` | unset | An incremental read: only the rows that `append` snapshots after this one added, as they were added. Rows deleted or overwritten later are read too; what an `overwrite` or `delete` snapshot wrote is not. Ends at the current snapshot, or at the head of `branch`. The start must be an ancestor of the end. | Experimental |
+| `end-snapshot-id` | unset | The last snapshot of an incremental read. | Experimental |
 | `metadata_as_data_read` (`metadataAsDataRead`; table property `option.metadata_as_data_read`) | `false` | No effect. Scans list their snapshot's files in the plan, and read them as they are listed when they are not cached (see `iceberg.stream_files`). Accepted so that reads and tables that set it keep working. | Not implemented |
 | storage options (`s3.*`, `gcs.*`, `adls.*`) | unset | Credentials of the read. See [Storage credentials](#storage-credentials). | Experimental |
 
@@ -883,7 +885,6 @@ Ignoring these would change a result, so a read or write that sets one fails at 
 
 | Option | Scope | Iceberg meaning | Status |
 |---|---|---|---|
-| `start-snapshot-id`, `end-snapshot-id` | read | Incremental reads of the rows appended after one snapshot, up to another. | Not implemented |
 | `start-timestamp`, `end-timestamp` | read | Changelog reads between two times. | Not implemented |
 | `scan-task-set-id` | read | Reads a scan task set that a Spark procedure planned. | Not implemented |
 | `snapshot-property.<key>` | write | Custom snapshot summary properties. | Not implemented |

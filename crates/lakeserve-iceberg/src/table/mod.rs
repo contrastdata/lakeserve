@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, plan_err};
 use lakeserve_common_datafusion::error::CommitValidationError;
 use lakeserve_maintenance::TARGET_FILE_SIZE;
 pub use metadata_loader::find_latest_metadata_file;
@@ -34,7 +34,7 @@ use crate::operations::purge::is_not_found;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::properties::write_audit_publish;
 use crate::spec::snapshots::MAIN_BRANCH;
-use crate::spec::{PartitionSpec, Schema, Snapshot, TableMetadata};
+use crate::spec::{Operation, PartitionSpec, Schema, Snapshot, TableMetadata};
 use crate::utils::external_error;
 
 /// High-level representation of an Iceberg table backed by ObjectStore + metadata.
@@ -208,13 +208,19 @@ impl Table {
     pub fn new_scan(&self, options: &IcebergReadOptions) -> Result<IcebergScan> {
         let specs = self.metadata.partition_specs.clone();
         let mut read_scan = match self.select_snapshot(options)? {
-            Some((schema, snapshot)) => IcebergScan::new(
-                self.table_url.to_string(),
-                schema,
-                snapshot,
-                specs,
-                self.metadata.default_spec_id,
-            )?,
+            Some((schema, snapshot)) => {
+                let appends = (options.start_snapshot_id)
+                    .map(|start| self.appends_after(start, &snapshot))
+                    .transpose()?;
+                IcebergScan::new(
+                    self.table_url.to_string(),
+                    schema,
+                    snapshot,
+                    specs,
+                    self.metadata.default_spec_id,
+                )?
+                .with_appends(appends)
+            }
             None => {
                 let schema = self.metadata.current_schema().cloned().ok_or_else(|| {
                     DataFusionError::Plan("No current schema found in table metadata".to_string())
@@ -283,6 +289,33 @@ impl Table {
         Ok(())
     }
 
+    /// The snapshots after the one with id `start` up to `end` that only added files, newest first.
+    fn appends_after(&self, start: i64, end: &Snapshot) -> Result<Arc<[Snapshot]>> {
+        let by_id: HashMap<i64, &Snapshot> = (self.metadata.snapshots.iter())
+            .map(|snapshot| (snapshot.snapshot_id(), snapshot))
+            .collect();
+        let mut appends = vec![];
+        let mut next = Some(end);
+        // A snapshot has one parent, so a walk longer than the table has snapshots is a cycle.
+        for _ in 0..by_id.len() {
+            let Some(snapshot) = next else {
+                break;
+            };
+            if snapshot.summary().operation == Operation::Append {
+                appends.push(snapshot.clone());
+            }
+            // The start itself may have expired.
+            if snapshot.parent_snapshot_id() == Some(start) {
+                return Ok(appends.into());
+            }
+            next = (snapshot.parent_snapshot_id()).and_then(|parent| by_id.get(&parent).copied());
+        }
+        plan_err!(
+            "Starting snapshot (exclusive) {start} is not a parent ancestor of end snapshot {}",
+            end.snapshot_id()
+        )
+    }
+
     fn select_snapshot(&self, options: &IcebergReadOptions) -> Result<Option<(Schema, Snapshot)>> {
         let (chosen_snapshot, use_snapshot_schema) = if let Some(id) = options.snapshot_id {
             (
@@ -296,6 +329,10 @@ impl Table {
                     })?,
                 true,
             )
+        } else if let Some(id) = options.end_snapshot_id {
+            let snapshot = (self.metadata.snapshots.iter()).find(|s| s.snapshot_id() == id);
+            let missing = || DataFusionError::Plan(format!("Cannot find the end snapshot: {id}"));
+            (snapshot.cloned().ok_or_else(missing)?, false)
         } else if let Some(ref_name) = options.use_ref.as_deref() {
             let (sid, use_snapshot_schema) = if ref_name == MAIN_BRANCH {
                 (
@@ -459,6 +496,8 @@ fn names_snapshot(options: &IcebergReadOptions) -> bool {
         use_ref,
         timestamp_as_of,
         as_of_timestamp,
+        start_snapshot_id,
+        end_snapshot_id,
         metadata_as_data_read: _,
         wap_branch: _,
     } = options;
@@ -466,6 +505,8 @@ fn names_snapshot(options: &IcebergReadOptions) -> bool {
         || use_ref.is_some()
         || timestamp_as_of.is_some()
         || as_of_timestamp.is_some()
+        || start_snapshot_id.is_some()
+        || end_snapshot_id.is_some()
 }
 
 #[cfg(test)]
@@ -580,6 +621,8 @@ mod tests {
             timestamp_as_of: None,
             metadata_as_data_read: false,
             as_of_timestamp: None,
+            start_snapshot_id: None,
+            end_snapshot_id: None,
             wap_branch: None,
         };
         let current = read(None);
