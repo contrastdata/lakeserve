@@ -1,5 +1,4 @@
 use datafusion::catalog::Session;
-use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{DataFusionError, Result};
 use lakeserve_source::datasource::OptionLayer;
 
@@ -16,25 +15,13 @@ mod write;
 pub mod writer;
 
 pub use read::TextReadFormat;
-pub use write::TextWriteFormat;
+pub use write::TextFileWriteFormat;
+pub(crate) use write::write_compression;
 
-pub const DEFAULT_TEXT_EXTENSION: &str = ".txt";
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TableTextOptions {
     pub whole_text: bool,
     pub line_sep: Option<char>,
-    pub compression: CompressionTypeVariant,
-}
-
-impl Default for TableTextOptions {
-    fn default() -> Self {
-        Self {
-            whole_text: false,
-            line_sep: None,
-            compression: CompressionTypeVariant::UNCOMPRESSED,
-        }
-    }
 }
 
 pub type TextDataSource = ListingDataSource<TextFormatFactory>;
@@ -44,7 +31,7 @@ pub struct TextFormatFactory;
 
 impl FormatFactory for TextFormatFactory {
     type Read = TextReadFormat;
-    type Write = TextWriteFormat;
+    type Write = TextFileWriteFormat;
 
     fn name() -> &'static str {
         "text"
@@ -57,6 +44,15 @@ impl FormatFactory for TextFormatFactory {
 
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = TextWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
-        Ok(TextWriteFormat { options })
+        let compression = write_compression(&options.compression).map_err(DataFusionError::from)?;
+        let line_separator = ("lineSep".to_string(), options.line_sep.to_string());
+        let extension = "txt".to_string();
+        TextFileWriteFormat::try_new(
+            ctx,
+            Self::name(),
+            vec![line_separator],
+            extension,
+            compression,
+        )
     }
 }

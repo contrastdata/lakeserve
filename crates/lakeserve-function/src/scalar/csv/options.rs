@@ -9,7 +9,7 @@ use crate::scalar::text_format::TextOptions;
 /// Spark validates almost every option identically in all three, but not quite: only the writer
 /// rejects an empty `lineSep`, and only `from_csv` rejects the `DROPMALFORMED` parse mode.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CsvFunction {
+pub(crate) enum CsvFunction {
     From,
     To,
     SchemaOf,

@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use datafusion::catalog::Session;
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{DataFusionError, Result, plan_err};
 use lakeserve_function::scalar::csv::CsvFileReader;
 use lakeserve_function::scalar::text_files::TextFileReader;
 use lakeserve_source::datasource::OptionLayer;
 
+use crate::formats::text::{TextFileWriteFormat, write_compression};
 use crate::listing::source::{FormatFactory, ListingDataSource};
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{CsvReadOptions, CsvWriteOptions};
@@ -19,12 +20,10 @@ mod options;
 mod projected;
 mod read;
 mod source;
-mod write;
 
 pub(crate) use decoder::repaired_utf8;
 pub use read::CsvReadFormat;
 pub use source::CsvSource;
-pub use write::CsvWriteFormat;
 
 pub type CsvDataSource = ListingDataSource<CsvFormatFactory>;
 
@@ -33,7 +32,7 @@ pub struct CsvFormatFactory;
 
 impl FormatFactory for CsvFormatFactory {
     type Read = CsvReadFormat;
-    type Write = CsvWriteFormat;
+    type Write = TextFileWriteFormat;
 
     fn name() -> &'static str {
         "csv"
@@ -52,6 +51,15 @@ impl FormatFactory for CsvFormatFactory {
 
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = CsvWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
-        Ok(CsvWriteFormat { options })
+        let compression = write_compression(&options.compression).map_err(DataFusionError::from)?;
+        let text_options = options.text_options();
+        if options.extension.is_empty() || !options.extension.chars().all(char::is_alphabetic) {
+            return plan_err!(
+                "the extension {:?} of CSV files is not a word",
+                options.extension
+            );
+        }
+        let extension = options.extension;
+        TextFileWriteFormat::try_new(ctx, Self::name(), text_options, extension, compression)
     }
 }

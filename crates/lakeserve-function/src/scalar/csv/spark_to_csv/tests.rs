@@ -22,6 +22,18 @@ fn first_value(array: ArrayRef, options: &SparkToCsvOptions) -> Result<String> {
 // Basic correctness
 
 /// named_struct('a', 1, 'b', 2) → "1,2"  (matches the Spark docs example exactly)
+fn written(value: &str, options: &SparkToCsvOptions) -> String {
+    let mut text = String::new();
+    options.push_field(value, &mut text);
+    text
+}
+
+fn written_null(options: &SparkToCsvOptions) -> String {
+    let mut text = String::new();
+    options.push_replacement(&options.null_value, &mut text);
+    text
+}
+
 #[test]
 fn test_to_csv_spark_docs_example() -> Result<()> {
     let fields = Fields::from(vec![
@@ -608,9 +620,9 @@ fn test_to_csv_escape_quotes_false_still_escapes_when_quoted() {
         escape_quotes: false,
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_field("say \"hello\"", &options), "say \"hello\"");
+    assert_eq!(written("say \"hello\"", &options), "say \"hello\"");
     assert_eq!(
-        write_csv_field("hello, \"world\"", &options),
+        written("hello, \"world\"", &options),
         "\"hello, \\\"world\\\"\""
     );
 
@@ -620,7 +632,7 @@ fn test_to_csv_escape_quotes_false_still_escapes_when_quoted() {
         ..SparkToCsvOptions::default()
     };
     assert_eq!(
-        write_csv_field("say \"hello\"", &quote_all_options),
+        written("say \"hello\"", &quote_all_options),
         "\"say \\\"hello\\\"\""
     );
 }
@@ -631,62 +643,64 @@ fn test_to_csv_null_value_uses_writer_quoting() {
         quote_all: true,
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_null_field(&quote_all_options), "\"\"");
+    assert_eq!(written_null(&quote_all_options), "\"\"");
 
     let comma_null_options = SparkToCsvOptions {
         null_value: ",".to_string(),
         null_value_set: true,
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_null_field(&comma_null_options), "\",\"");
+    assert_eq!(written_null(&comma_null_options), "\",\"");
 
     let trimmed_null_options = SparkToCsvOptions {
         null_value: " , ".to_string(),
         null_value_set: true,
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_null_field(&trimmed_null_options), "\",\"");
+    assert_eq!(written_null(&trimmed_null_options), "\",\"");
 }
 
 #[test]
 fn test_to_csv_empty_value_uses_writer_quoting() {
-    assert_eq!(write_csv_field("", &SparkToCsvOptions::default()), "\"\"");
+    assert_eq!(written("", &SparkToCsvOptions::default()), "\"\"");
 
     let comma_empty_options = SparkToCsvOptions {
         empty_value: ",".to_string(),
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_field("", &comma_empty_options), "\",\"");
+    assert_eq!(written("", &comma_empty_options), "\",\"");
 
     let quote_all_empty_options = SparkToCsvOptions {
         quote_all: true,
         empty_value: "_".to_string(),
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_field("", &quote_all_empty_options), "\"_\"");
+    assert_eq!(written("", &quote_all_empty_options), "\"_\"");
 
     let trimmed_empty_options = SparkToCsvOptions {
         empty_value: " _ ".to_string(),
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_field("", &trimmed_empty_options), "_");
+    assert_eq!(written("", &trimmed_empty_options), "_");
 }
 
 #[test]
 fn test_to_csv_escapes_literal_escape_character_when_quoted() {
     let options = SparkToCsvOptions {
         escape: '#',
+        escape_escape: '#',
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_field("a#b", &options), "a#b");
-    assert_eq!(write_csv_field("a#b,c", &options), "\"a##b,c\"");
+    assert_eq!(written("a#b", &options), "a#b");
+    assert_eq!(written("a#b,c", &options), "\"a##b,c\"");
 
     let quote_all_options = SparkToCsvOptions {
         escape: '#',
+        escape_escape: '#',
         quote_all: true,
         ..SparkToCsvOptions::default()
     };
-    assert_eq!(write_csv_field("a#b", &quote_all_options), "\"a##b\"");
+    assert_eq!(written("a#b", &quote_all_options), "\"a##b\"");
 }
 
 /// Empty string fields (not null) are always quoted, matches Spark behaviour
@@ -704,5 +718,47 @@ fn test_to_csv_quoting_empty_string_field() -> Result<()> {
 
     let output = result.as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(output.value(0), "\"\",2");
+    Ok(())
+}
+
+/// Writes every value of up to four of these characters as a row, and as any other value.
+#[test]
+fn values_are_written_as_with_all_checks() -> Result<()> {
+    const CHARACTERS: [char; 7] = ['a', ',', '"', '\n', ' ', 'é', '\u{a0}'];
+    let mut values = vec![String::new()];
+    let mut start = 0;
+    for _ in 0..4 {
+        let end = values.len();
+        for index in start..end {
+            let value = values[index].clone();
+            values.extend(CHARACTERS.map(|character| format!("{value}{character}")));
+        }
+        start = end;
+    }
+    let rows = StructArray::from(vec![(
+        Arc::new(Field::new("a", DataType::Utf8, true)),
+        Arc::new(StringArray::from(values.clone())) as ArrayRef,
+    )]);
+    for options in [
+        &[][..],
+        &[("sep", "a,")],
+        &[("sep", "é"), ("quote", ",")],
+        &[("quote", "é"), ("escape", "a")],
+        &[("quoteAll", "true")],
+        &[("escapeQuotes", "false")],
+        &[("ignoreLeadingWhiteSpace", "false"), ("emptyValue", "-")],
+        &[("ignoreTrailingWhiteSpace", "false"), ("quote", "")],
+    ] {
+        let pairs = options.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let pairs = TextOptions::new(pairs.collect());
+        let csv = SparkToCsvOptions::try_new(&pairs, CsvFunction::To)?;
+        let mut writer = CsvWriter::try_new(&rows, &csv, DEFAULT_SESSION_TIMEZONE)?;
+        for (row, value) in values.iter().enumerate() {
+            let (mut actual, mut expected) = (String::new(), String::new());
+            writer.write(row, &mut actual)?;
+            csv.push_field(value, &mut expected);
+            assert_eq!(actual, expected, "{value:?} {options:?}");
+        }
+    }
     Ok(())
 }

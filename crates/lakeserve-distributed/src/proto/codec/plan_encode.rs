@@ -380,17 +380,11 @@ impl RemoteExecutionCodec {
                         proto_converter,
                     )?)?;
                     let reader = rows_source.reader();
-                    let options = reader.options().iter();
                     NodeKind::TextRows(r#gen::TextRowsExecNode {
                         base_config,
                         file_compression_type: self
                             .try_encode_file_compression_type(file_scan.file_compression_type)?,
-                        options: options
-                            .map(|(name, value)| r#gen::TextRowsOption {
-                                name: name.clone(),
-                                value: value.clone(),
-                            })
-                            .collect(),
+                        options: text_file_options(reader.options()),
                         session_timezone: reader.session_timezone().to_string(),
                         format: reader.format().to_string(),
                     })
@@ -500,18 +494,19 @@ impl RemoteExecutionCodec {
                     datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())
                         .map_err(|e| plan_datafusion_err!("failed to encode text sink: {e}"))?,
                 )?;
-                let writer_options = sink.writer_options();
+                let writer = sink.writer();
                 let compression_type_variant =
-                    self.try_encode_compression_type_variant(writer_options.compression)?;
-                let line_sep = vec![writer_options.line_sep];
+                    self.try_encode_compression_type_variant(sink.compression())?;
                 let schema = try_encode_schema(data_sink.schema().as_ref())?;
                 NodeKind::TextSink(r#gen::TextSinkExecNode {
                     input,
                     base_config,
                     schema,
-                    line_sep,
                     compression_type_variant,
                     sort_order,
+                    format: writer.format().to_string(),
+                    options: text_file_options(writer.options()),
+                    session_timezone: writer.session_timezone().to_string(),
                 })
             } else {
                 return plan_err!("unsupported data sink node: {data_sink:?}");
@@ -822,4 +817,14 @@ impl RemoteExecutionCodec {
         node.encode(buf)
             .map_err(|e| plan_datafusion_err!("failed to encode plan: {e}"))
     }
+}
+
+fn text_file_options(options: &[(String, String)]) -> Vec<r#gen::TextFileOption> {
+    options
+        .iter()
+        .map(|(name, value)| r#gen::TextFileOption {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect()
 }

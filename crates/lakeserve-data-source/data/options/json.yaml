@@ -133,9 +133,9 @@
     Defaults to the configuration option `session.time_zone` (to be implemented).
   default:
     value: ""
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - write
   origins:
@@ -143,12 +143,12 @@
       keys:
         - time_zone
         - timeZone
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.time_zone
         - option.timeZone
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: primitives_as_string
   description: |
@@ -423,10 +423,10 @@
   description: |
     Sets the string that indicates a date format. Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
   default:
-    value: "yyyy-MM-dd"
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - write
   origins:
@@ -434,12 +434,12 @@
       keys:
         - date_format
         - dateFormat
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.date_format
         - option.dateFormat
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: timestamp_format
   description: |
@@ -467,10 +467,10 @@
   description: |
     Sets the string that indicates a timestamp format. Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
   default:
-    value: "yyyy-MM-dd'T'HH:mm:ss[.SSS][XXX]"
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - write
   origins:
@@ -478,12 +478,12 @@
       keys:
         - timestamp_format
         - timestampFormat
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.timestamp_format
         - option.timestampFormat
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: timestamp_ntz_format
   description: |
@@ -513,10 +513,10 @@
     Sets the string that indicates a timestamp without timezone format.
     Custom date formats follow the formats at Datetime Patterns (https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
   default:
-    value: "yyyy-MM-dd'T'HH:mm:ss[.SSS]"
-    parser: crate::options::parsers::parse_string
-  supported: false
-  rust_type: String
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - write
   origins:
@@ -524,12 +524,12 @@
       keys:
         - timestamp_ntz_format
         - timestampNTZFormat
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.timestamp_ntz_format
         - option.timestampNTZFormat
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: enable_date_time_parsing_fallback
   description: |
@@ -606,19 +606,22 @@
     For example UTF-16BE, UTF-32LE. The default value is detected automatically when `multi_line` is set to true.
     JSON built-in functions ignore this option.
     For writing, specifies encoding (charset) of saved JSON files. JSON built-in functions ignore this option.
-  supported: false
-  rust_type: String
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - write
   origins:
     - type: option
       keys:
         - encoding
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.encoding
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: line_sep
   description: |
@@ -651,8 +654,11 @@
     Sets the single character line separator that should be used for parsing.
     JSON built-in functions ignore this option. Supports \\r, \\r\\n and \\n.
     For reading, defaults to None (CRLF: \\r, \\r\\n and \\n).
-  supported: false
-  rust_type: String
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
   scopes:
     - write
   origins:
@@ -661,13 +667,13 @@
         - line_sep
         - lineSep
         - terminator
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.line_sep
         - option.lineSep
         - option.terminator
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_optional_string
 
 - key: sampling_ratio
   description: |
@@ -762,8 +768,10 @@
 - key: ignore_null_fields
   description: |
     Whether to ignore null fields when generating JSON objects.
-    Defaults to the configuration option `json_generator.ignore_null_fields` (to be implemented).
-  supported: false
+  default:
+    value: "true"
+    parser: crate::options::parsers::parse_bool
+  supported: true
   rust_type: bool
   scopes:
     - write

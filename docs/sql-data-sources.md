@@ -268,14 +268,30 @@ These options are accepted and ignored.
 
 ### Write options
 
+Values are written as `to_csv` writes them. Arrays, maps, structs and variants cannot be written. As
+in Spark, a timestamp has three digits after the seconds unless `timestampFormat` says otherwise, and
+a row of one column that is null has no line.
+
 | Property | Default | Meaning | Status |
 |---|---|---|---|
-| `sep` (`delimiter`) | `,` | Field separator, a single character. | Stable |
+| `sep` (`delimiter`) | `,` | Field separator, of one or more characters. | Stable |
 | `header` | `false` | Writes the column names as the first line. | Stable |
 | `nullValue` (`null_value`) | empty | String written for null values. | Stable |
 | `quote` | `"` | Quote character, a single character. Empty writes NUL (`\u0000`) as the quote, as Spark does. Read such files with an empty `quote`. | Stable |
-| `escape` | `\` | Written before a quote or itself in a quoted value: `a"b` becomes `"a\"b"`, `a\"b` becomes `"a\\\"b"`. Any value containing it is quoted (Spark writes `C:\dir`, Lakeserve `"C:\\dir"`, which read back the same). Header names and `nullValue` containing it are quoted but it is not doubled, so a column name ending with it cannot be read back. Set to `"` or empty, quotes are doubled instead (Spark writes NUL as the escape when empty). | Stable |
-| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed`. | Stable |
+| `escape` | `\` | Written before a quote or itself in a quoted value: `a"b` becomes `"a\"b"`, `x,\` becomes `"x,\\"`. Set to `"` or empty, quotes are doubled instead (Spark writes NUL as the escape when empty). | Stable |
+| `emptyValue` (`empty_value`) | `""` | String written for empty strings. | Experimental |
+| `quoteAll` (`quote_all`) | `false` | Quotes every value. Otherwise those with a separator, a quote or a line break are quoted. | Experimental |
+| `escapeQuotes` (`escape_quotes`) | `true` | `false` does not quote a value only because it has a quote. | Experimental |
+| `charToEscapeQuoteEscaping` (`char_to_escape_quote_escaping`) | `escape` | Written before the escape character in a quoted value. | Experimental |
+| `ignoreLeadingWhiteSpace` (`ignore_leading_white_space`), `ignoreTrailingWhiteSpace` (`ignore_trailing_white_space`) | `true` | Trims white space around values, as Spark does for writes. | Experimental |
+| `dateFormat` (`date_format`) | `yyyy-MM-dd` | Date pattern. | Experimental |
+| `timestampFormat` (`timestamp_format`) | `yyyy-MM-dd'T'HH:mm:ss.SSSXXX` | Timestamp pattern. | Experimental |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | `yyyy-MM-dd'T'HH:mm:ss.SSS` | Pattern of timestamps without time zone. | Experimental |
+| `timeZone` (`time_zone`) | of the session | The time zone that timestamps are written in. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | `\n` | What ends a line, one or two characters. | Experimental |
+| `encoding` (`charset`) | `UTF-8` | Character set of the files. Any other than UTF-8 is an error. | Experimental |
+| `extension` | `csv` | File extension of the files, of letters alone. That of the compression follows it. | Experimental |
+| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed` (`none`). | Stable |
 
 ### Not implemented
 
@@ -283,26 +299,13 @@ These options are accepted and ignored.
 
 | Property | Scope | Meaning in Spark | Status |
 |---|---|---|---|
-| `dateFormat` (`date_format`) | Write | Date pattern. | Not implemented |
-| `timestampFormat` (`timestamp_format`) | Write | Timestamp pattern. | Not implemented |
-| `timestampNTZFormat` (`timestamp_ntz_format`) | Write | Timestamp without time zone pattern. | Not implemented |
-| `timeZone` (`time_zone`) | Write | Time zone for timestamps. | Not implemented |
 | `locale` | Read | Locale for dates and timestamps. | Not implemented |
 | `enableDateTimeParsingFallback` (`enable_date_time_parsing_fallback`) | Read | Legacy date and timestamp parsing. | Not implemented |
-| `emptyValue` (`empty_value`) | Write | String for empty values. | Not implemented |
-| `ignoreLeadingWhiteSpace` (`ignore_leading_white_space`) | Write | Trims leading white space. | Not implemented |
-| `ignoreTrailingWhiteSpace` (`ignore_trailing_white_space`) | Write | Trims trailing white space. | Not implemented |
 | `unescapedQuoteHandling` (`unescaped_quote_handling`) | Read | Handling of unescaped quotes. | Not implemented |
-| `charToEscapeQuoteEscaping` (`char_to_escape_quote_escaping`) | Write | Escape for the escape character. | Not implemented |
 | `maxColumns` (`max_columns`) | Read | Maximum number of columns. | Not implemented |
 | `maxCharsPerColumn` (`max_chars_per_column`) | Read | Maximum length of a value. | Not implemented |
 | `samplingRatio` (`sampling_ratio`) | Read | Fraction of rows used for inference. | Not implemented |
-| `encoding` (`charset`) | Write | Character set of the files. Files are written as UTF-8. | Not implemented |
-| `lineSep` (`line_sep`, `terminator`) | Write | Line separator of written files. Lines end with `\n`. | Not implemented |
 | `compression` (`codec`) | Read | Ignored: each file's extension gives its compression. Any value is accepted, where Spark rejects unknown codecs. | Not implemented |
-| `quoteAll` (`quote_all`) | Write | Quotes every value. | Not implemented |
-| `escapeQuotes` (`escape_quotes`) | Write | `false` leaves values with a quote unquoted. Lakeserve always quotes them. To double quotes instead, set `escape` to `"`. | Not implemented |
-| `extension` | Write | File extension of written files. | Not implemented |
 
 ## JSON
 
@@ -343,9 +346,18 @@ line. Set `mode` to `PERMISSIVE` to read on past such lines.
 
 ### Write options
 
+Rows are written as `to_json` writes them.
+
 | Property | Default | Meaning | Status |
 |---|---|---|---|
-| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed`. | Stable |
+| `ignoreNullFields` (`ignore_null_fields`) | `true` | Leaves fields that are null out of the objects. | Experimental |
+| `dateFormat` (`date_format`) | `yyyy-MM-dd` | Date pattern. | Experimental |
+| `timestampFormat` (`timestamp_format`) | `yyyy-MM-dd'T'HH:mm:ss.SSSXXX` | Timestamp pattern. | Experimental |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | `yyyy-MM-dd'T'HH:mm:ss.SSS` | Pattern of timestamps without time zone. | Experimental |
+| `timeZone` (`time_zone`) | of the session | The time zone that timestamps are written in. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | `\n` | What ends a line. | Experimental |
+| `encoding` | `UTF-8` | Character set of the files. Any other than UTF-8 is an error. | Experimental |
+| `compression` (`codec`) | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`) or `uncompressed` (`none`). | Stable |
 
 ### Not implemented
 
@@ -354,16 +366,9 @@ These options are accepted and ignored.
 | Property | Scope | Meaning in Spark | Status |
 |---|---|---|---|
 | `compression` (`codec`) | Read | Ignored: each file's extension gives its compression. Any value is accepted, where Spark rejects unknown codecs. | Not implemented |
-| `dateFormat` (`date_format`) | Write | Date pattern. | Not implemented |
-| `timestampFormat` (`timestamp_format`) | Write | Timestamp pattern. | Not implemented |
-| `timestampNTZFormat` (`timestamp_ntz_format`) | Write | Timestamp without time zone pattern. | Not implemented |
-| `timeZone` (`time_zone`) | Write | Time zone for timestamps. | Not implemented |
 | `locale` | Read | Locale for dates and timestamps. | Not implemented |
 | `enableDateTimeParsingFallback` (`enable_date_time_parsing_fallback`) | Read | Legacy date and timestamp parsing. | Not implemented |
-| `encoding` | Write | Character set of the files. | Not implemented |
-| `lineSep` (`line_sep`, `terminator`) | Write | Line separator. | Not implemented |
 | `samplingRatio` (`sampling_ratio`) | Read | Fraction of records used for inference. | Not implemented |
-| `ignoreNullFields` (`ignore_null_fields`) | Write | Leaves null fields out of written objects. | Not implemented |
 | `useUnsafeRow` (`use_unsafe_row`) | Read | Spark-internal row representation. | Not implemented |
 
 ## Text

@@ -1,5 +1,4 @@
 use datafusion::catalog::Session;
-use datafusion_common::parsers::CompressionTypeVariant;
 use lakeserve_source::datasource::OptionLayer;
 
 use crate::error::{DataSourceError, DataSourceResult};
@@ -28,38 +27,6 @@ impl TextReadOptions {
         Ok(TableTextOptions {
             whole_text,
             line_sep,
-            ..TableTextOptions::default()
-        })
-    }
-}
-
-impl TextWriteOptions {
-    pub fn into_table_options(self) -> DataSourceResult<TableTextOptions> {
-        let TextWriteOptions {
-            line_sep,
-            compression,
-        } = self;
-        char_to_u8(line_sep, "line_sep").map_err(|e| DataSourceError::InvalidOption {
-            key: "line_sep".to_string(),
-            value: line_sep.to_string(),
-            cause: Some(e.to_string()),
-        })?;
-        let compression_str = if compression.to_uppercase() == "NONE" {
-            "UNCOMPRESSED"
-        } else {
-            compression.as_str()
-        };
-        let compression = compression_str
-            .parse::<CompressionTypeVariant>()
-            .map_err(|e| DataSourceError::InvalidOption {
-                key: "compression".to_string(),
-                value: compression.to_string(),
-                cause: Some(e.to_string()),
-            })?;
-        Ok(TableTextOptions {
-            line_sep: Some(line_sep),
-            compression,
-            ..TableTextOptions::default()
         })
     }
 }
@@ -89,6 +56,7 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use datafusion_common::parsers::CompressionTypeVariant;
 
+    use crate::formats::text::write_compression;
     use crate::options::r#gen::{TextReadOptions, TextWriteOptions};
     use crate::options::{ResolveOptions, option_list};
 
@@ -103,7 +71,6 @@ mod tests {
             .map_err(datafusion_common::DataFusionError::from)?;
         assert!(!options.whole_text);
         assert_eq!(options.line_sep, None);
-        assert_eq!(options.compression, CompressionTypeVariant::UNCOMPRESSED);
 
         let kv = option_list(&[("whole_text", "true"), ("line_sep", "\r")]);
         let options = TextReadOptions::resolve(&state, vec![kv])
@@ -122,17 +89,21 @@ mod tests {
 
         let kv = option_list(&[]);
         let options = TextWriteOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
             .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.line_sep, Some('\n'));
-        assert_eq!(options.compression, CompressionTypeVariant::UNCOMPRESSED);
+        assert_eq!(options.line_sep, '\n');
+        assert_eq!(
+            write_compression(&options.compression)?,
+            CompressionTypeVariant::UNCOMPRESSED
+        );
 
         let kv = option_list(&[("line_sep", "\r"), ("compression", "bzip2")]);
         let options = TextWriteOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
             .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.line_sep, Some('\r'));
-        assert_eq!(options.compression, CompressionTypeVariant::BZIP2);
+        assert_eq!(options.line_sep, '\r');
+        assert_eq!(
+            write_compression(&options.compression)?,
+            CompressionTypeVariant::BZIP2
+        );
 
         Ok(())
     }

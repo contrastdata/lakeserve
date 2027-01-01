@@ -126,6 +126,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The column of a cast of a cast is named as in Spark: `CAST(CAST(s AS INT) AS BIGINT)`, and `s`
   before. The cast of a column still has the column's name.
 
+- CSV and JSON files are written as `to_csv` and `to_json` write values, and as Spark writes them. A
+  timestamp is `2020-07-02T03:04:05.123Z`, with three digits after the seconds unless
+  `timestampFormat` says otherwise, binary values in CSV are `[61 62 63]`, and an empty string is
+  `""`, where NULL stays empty. CSV values are trimmed, and no longer quoted for a backslash alone.
+  The options `quoteAll`, `escapeQuotes`, `emptyValue`, `dateFormat`, `timestampFormat`,
+  `timestampNTZFormat`, `timeZone`, `lineSep`, `ignoreNullFields`, `extension`,
+  `ignoreLeadingWhiteSpace`, `ignoreTrailingWhiteSpace` and `charToEscapeQuoteEscaping`, which were
+  ignored, [are honoured](docs/sql-data-sources.md#csv).
+
 - CSV files with types are read as Spark reads them. A value that is not one of its column's type
   reads as NULL, and `mode` decides what becomes of its row; it failed the query. `inferSchema`
   infers `INT`, `DECIMAL`, `DATE` and `TIMESTAMP` where Spark does (whole numbers were all `BIGINT`),

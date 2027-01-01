@@ -14,6 +14,7 @@ use crate::functions_utils::make_scalar_function;
 use crate::scalar::csv::options::{
     CsvFunction, options_of, parse_bool_option, reject_null_entries, separator, validate_options,
 };
+use crate::scalar::text_format::TextOptions;
 use crate::scalar::value_text::{
     ColumnWriter, DateTimeFormats, WriteValue, decoded, list_elements, map_elements,
     required_plain_writer,
@@ -34,12 +35,14 @@ pub struct SparkToCsv {
     signature: Signature,
 }
 
-/// Configuration options for the `to_csv` function.
-#[derive(Debug)]
-struct SparkToCsvOptions {
+/// The options of `to_csv` and of writes of CSV files.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SparkToCsvOptions {
     sep: String,
     quote: char,
     escape: char,
+    /// Written before an escape character, if not itself.
+    escape_escape: char,
     escape_quotes: bool,
     quote_all: bool,
     null_value: String,
@@ -48,6 +51,7 @@ struct SparkToCsvOptions {
     ignore_leading_whitespace: bool,
     ignore_trailing_whitespace: bool,
     formats: DateTimeFormats,
+    timezone: Option<String>,
 }
 
 impl SparkToCsvOptions {
@@ -64,15 +68,16 @@ impl SparkToCsvOptions {
     pub const IGNORE_LEADING_WHITESPACE_OPTION: &'static str = "ignoreLeadingWhiteSpace";
     pub const IGNORE_TRAILING_WHITESPACE_OPTION: &'static str = "ignoreTrailingWhiteSpace";
 
-    /// Build `SparkToCsvOptions` from a DataFusion `MapArray` of key-value pairs.
-    fn from_map(map: &MapArray) -> Result<Self> {
-        let options = options_of(Some(map));
-        validate_options(&options, CsvFunction::To)?;
+    pub(crate) fn try_new(options: &TextOptions, function: CsvFunction) -> Result<Self> {
+        validate_options(options, function)?;
 
-        let sep = separator(&options)?;
+        let sep = separator(options)?;
 
         let quote = parse_char_option(options.get(Self::QUOTE_OPTION), Self::QUOTE_DEFAULT);
         let escape = parse_char_option(options.get(Self::ESCAPE_OPTION), Self::ESCAPE_DEFAULT);
+        let escape_escape = options.get("charToEscapeQuoteEscaping");
+        let escape_escape = escape_escape.and_then(|escape| escape.chars().next());
+        let escape_escape = escape_escape.unwrap_or(escape);
         let escape_quotes = parse_bool_option(
             options.get(Self::ESCAPE_QUOTES_OPTION),
             Self::ESCAPE_QUOTES_OPTION,
@@ -105,6 +110,7 @@ impl SparkToCsvOptions {
             sep,
             quote,
             escape,
+            escape_escape,
             escape_quotes,
             quote_all,
             null_value,
@@ -113,6 +119,7 @@ impl SparkToCsvOptions {
             ignore_leading_whitespace,
             ignore_trailing_whitespace,
             formats: DateTimeFormats::try_new(|name| options.get(name).map(str::to_string))?,
+            timezone: options.get("timeZone").map(str::to_string),
         })
     }
 }
@@ -123,6 +130,7 @@ impl Default for SparkToCsvOptions {
             sep: Self::SEP_DEFAULT.to_string(),
             quote: Self::QUOTE_DEFAULT,
             escape: Self::ESCAPE_DEFAULT,
+            escape_escape: Self::ESCAPE_DEFAULT,
             escape_quotes: true,
             quote_all: false,
             null_value: String::new(),
@@ -131,6 +139,7 @@ impl Default for SparkToCsvOptions {
             ignore_leading_whitespace: true,
             ignore_trailing_whitespace: true,
             formats: DateTimeFormats::default(),
+            timezone: None,
         }
     }
 }
@@ -245,7 +254,7 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
 
     let num_rows = struct_array.len();
 
-    // Option values are validated lazily (inside `from_map`), so a bad option is not seen when
+    // Option values are validated lazily (inside `try_new`), so a bad option is not seen when
     // every input struct is NULL; a structurally invalid map (NULL key/value) is rejected eagerly.
     let options: SparkToCsvOptions = if let Some(opts) = args.get(1) {
         let map = opts.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
@@ -256,7 +265,7 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
         })?;
         reject_null_entries(map, CsvFunction::To)?;
         if struct_array.null_count() < num_rows {
-            SparkToCsvOptions::from_map(map)?
+            SparkToCsvOptions::try_new(&options_of(Some(map)), CsvFunction::To)?
         } else {
             SparkToCsvOptions::default()
         }
@@ -264,44 +273,91 @@ fn spark_to_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Array
         SparkToCsvOptions::default()
     };
 
-    let columns = csv_writers(struct_array, &options, session_timezone)?;
+    let mut rows = CsvWriter::try_new(struct_array, &options, session_timezone)?;
 
-    // Each field (and the separator) is written straight into the reused `row`, then appended
-    // once into the Arrow buffer. Only the item count is reserved: the CSV row length is
-    // unknown up front, and the value buffer grows on its own.
+    // Each row is written into the reused `text`, then appended once into the Arrow buffer. Only
+    // the item count is reserved: the length is unknown up front, and the value buffer grows on
+    // its own.
     let mut builder = StringBuilder::with_capacity(num_rows, 0);
-    let mut row = String::new();
-    let mut value = String::new();
-
-    for row_idx in 0..num_rows {
-        if struct_array.is_null(row_idx) {
-            builder.append_null();
-            continue;
+    let mut text = String::new();
+    for row in 0..num_rows {
+        text.clear();
+        if !struct_array.is_null(row) {
+            rows.write(row, &mut text)?;
         }
-
-        row.clear();
-        for (col_idx, column) in columns.iter().enumerate() {
-            if col_idx > 0 {
-                row.push_str(&options.sep);
-            }
-            if column.is_null(row_idx) {
-                row.push_str(&write_csv_null_field(&options));
-            } else {
-                value.clear();
-                column.write(row_idx, &mut value)?;
-                row.push_str(&write_csv_field(&value, &options));
-            }
-        }
-
         // Spark's writer has no text for a line without any.
-        if row.is_empty() {
-            builder.append_null();
-            continue;
+        match text.is_empty() {
+            true => builder.append_null(),
+            false => builder.append_value(&text),
         }
-        builder.append_value(&row);
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Writes rows, whose columns are the fields of a struct.
+pub(crate) struct CsvWriter<'a> {
+    columns: Vec<ColumnWriter<'a>>,
+    options: &'a SparkToCsvOptions,
+    null: String,
+    /// The bytes that a value without quotes may not have, or that start what it may not have.
+    marks: [bool; 256],
+    value: String,
+}
+
+impl<'a> CsvWriter<'a> {
+    pub(crate) fn try_new(
+        rows: &StructArray,
+        options: &'a SparkToCsvOptions,
+        session_timezone: &str,
+    ) -> Result<Self> {
+        let timezone = options.timezone.as_deref().unwrap_or(session_timezone);
+        let mut null = String::new();
+        options.push_replacement(&options.null_value, &mut null);
+        let mut marks = [options.quote_all; 256];
+        let mut quote = [0; 4];
+        let quote = options.quote.encode_utf8(&mut quote);
+        for text in [&options.sep, &*quote, "\n", "\r"] {
+            if let Some(byte) = text.bytes().next() {
+                marks[usize::from(byte)] = true;
+            }
+        }
+        Ok(Self {
+            columns: csv_writers(rows, options, timezone)?,
+            options,
+            null,
+            marks,
+            value: String::new(),
+        })
     }
 
-    Ok(Arc::new(builder.finish()))
+    /// Appends the text of a row.
+    pub(crate) fn write(&mut self, row: usize, output: &mut String) -> Result<()> {
+        for (index, column) in self.columns.iter().enumerate() {
+            if index > 0 {
+                output.push_str(&self.options.sep);
+            }
+            if column.is_null(row) {
+                output.push_str(&self.null);
+            } else {
+                let start = output.len();
+                column.write(row, output)?;
+                if !self.is_plain(&output.as_bytes()[start..]) {
+                    self.value.clear();
+                    self.value.push_str(&output[start..]);
+                    output.truncate(start);
+                    self.options.push_field(&self.value, output);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a value is written as it is: it has no marks, and no blanks around it.
+    fn is_plain(&self, value: &[u8]) -> bool {
+        let ends = [value.first(), value.last()];
+        ends.iter().all(|end| end.is_some_and(u8::is_ascii_graphic))
+            && !value.iter().any(|byte| self.marks[usize::from(*byte)])
+    }
 }
 
 fn csv_writers<'a>(
@@ -455,67 +511,83 @@ fn parse_char_option(value: Option<&str>, default: char) -> char {
     }
 }
 
-/// Applies Spark CSV writer-style field preparation and quoting:
-/// - leading/trailing whitespace is trimmed by default
-/// - empty strings use `emptyValue`, which defaults to `""`
-/// - fields are quoted for separator/newline, `quoteAll`, or quote characters when escaping is
-///   enabled
-/// - quote and escape characters are escaped after quoting, even when quoting was forced by
-///   another reason
-/// - NULL fields are handled upstream and never reach here
-fn write_csv_field(value: &str, options: &SparkToCsvOptions) -> String {
-    let value = trim_csv_field(value, options);
-    if value.is_empty() {
-        write_csv_replacement(&options.empty_value, options)
-    } else {
-        quote_csv_field(value, options)
-    }
-}
-
-fn write_csv_null_field(options: &SparkToCsvOptions) -> String {
-    write_csv_replacement(&options.null_value, options)
-}
-
-fn write_csv_replacement(value: &str, options: &SparkToCsvOptions) -> String {
-    let value = trim_csv_field(value, options);
-    let quoted_empty = format!("{}{}", options.quote, options.quote);
-    if value == quoted_empty {
-        return value.to_string();
-    }
-    quote_csv_field(value, options)
-}
-
-fn trim_csv_field<'a>(mut value: &'a str, options: &SparkToCsvOptions) -> &'a str {
-    if options.ignore_leading_whitespace {
-        value = value.trim_start();
-    }
-    if options.ignore_trailing_whitespace {
-        value = value.trim_end();
-    }
-    value
-}
-
-fn quote_csv_field(value: &str, options: &SparkToCsvOptions) -> String {
-    let contains_quote = value.contains(options.quote);
-    let needs_quoting = options.quote_all
-        || value.contains(&options.sep)
-        || value.contains('\n')
-        || value.contains('\r')
-        || (options.escape_quotes && contains_quote);
-
-    if needs_quoting {
-        let mut output = String::with_capacity(value.len() + 2);
-        output.push(options.quote);
-        for ch in value.chars() {
-            if ch == options.quote || ch == options.escape {
-                output.push(options.escape);
-            }
-            output.push(ch);
+impl SparkToCsvOptions {
+    /// Appends a value as Spark's writer does:
+    /// - leading/trailing whitespace is trimmed by default
+    /// - empty strings use `emptyValue`, which defaults to `""`
+    /// - fields are quoted for separator/newline, `quoteAll`, or quote characters when escaping is
+    ///   enabled
+    /// - quote and escape characters are escaped after quoting, even when quoting was forced by
+    ///   another reason
+    pub(crate) fn push_field(&self, value: &str, output: &mut String) {
+        let trimmed = self.trim(value);
+        if trimmed.is_empty() {
+            self.push_replacement(&self.empty_value, output);
+        } else {
+            self.push_quoted(trimmed, output);
         }
-        output.push(options.quote);
-        output
-    } else {
-        value.to_string()
+    }
+
+    /// Appends a row of strings.
+    pub(crate) fn push_row<'a>(&self, values: impl Iterator<Item = &'a str>, output: &mut String) {
+        for (index, value) in values.enumerate() {
+            if index > 0 {
+                output.push_str(&self.sep);
+            }
+            self.push_field(value, output);
+        }
+    }
+
+    /// Appends the text that stands for a NULL or an empty string.
+    fn push_replacement(&self, value: &str, output: &mut String) {
+        let value = self.trim(value);
+        let mut chars = value.chars();
+        let quotes = (chars.next(), chars.next(), chars.next());
+        if quotes == (Some(self.quote), Some(self.quote), None) {
+            output.push_str(value);
+        } else {
+            self.push_quoted(value, output);
+        }
+    }
+
+    fn trim<'a>(&self, mut value: &'a str) -> &'a str {
+        if self.ignore_leading_whitespace {
+            value = value.trim_start();
+        }
+        if self.ignore_trailing_whitespace {
+            value = value.trim_end();
+        }
+        value
+    }
+
+    /// Whether a value is written in quotes.
+    fn needs_quotes(&self, value: &str) -> bool {
+        let separator = |value: &str| match self.sep.as_bytes() {
+            [separator] => value.as_bytes().contains(separator),
+            _ => value.contains(&self.sep),
+        };
+        self.quote_all
+            || separator(value)
+            || value.bytes().any(|byte| matches!(byte, b'\n' | b'\r'))
+            || (self.escape_quotes && value.contains(self.quote))
+    }
+
+    /// Appends a value, in quotes if it needs them.
+    fn push_quoted(&self, value: &str, output: &mut String) {
+        if !self.needs_quotes(value) {
+            output.push_str(value);
+            return;
+        }
+        output.push(self.quote);
+        for c in value.chars() {
+            if c == self.quote {
+                output.push(self.escape);
+            } else if c == self.escape {
+                output.push(self.escape_escape);
+            }
+            output.push(c);
+        }
+        output.push(self.quote);
     }
 }
 

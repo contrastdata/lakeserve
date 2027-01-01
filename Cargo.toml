@@ -79,6 +79,7 @@ prettyplease = "0.3.0"
 phf = { version = "0.14.0", features = ["macros"] }
 either = "1.16.0"
 num-bigint = "0.5.1"
+zmij = "1.0.23"
 rand = "0.10.1"
 rand_distr = "0.6.0"
 url = "2.5.8"

@@ -479,12 +479,9 @@ impl RemoteExecutionCodec {
                     self.try_decode_file_compression_type(file_compression_type)?;
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
-                let options = options
-                    .into_iter()
-                    .map(|option| (option.name, option.value));
                 let reader = TextFileReader::try_new(
                     &format,
-                    options.collect(),
+                    text_file_options(options),
                     Arc::from(session_timezone),
                 )?;
                 let source = parse_protobuf_file_scan_config(
@@ -700,27 +697,27 @@ impl RemoteExecutionCodec {
                 input,
                 base_config,
                 schema,
-                line_sep,
                 compression_type_variant,
                 sort_order,
+                format,
+                options,
+                session_timezone,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 let schema = try_decode_schema(&schema)?;
                 let compression_type_variant =
                     self.try_decode_compression_type_variant(compression_type_variant)?;
-                let line_sep = if line_sep.len() == 1 {
-                    line_sep[0]
-                } else {
-                    return plan_err!(
-                        "try_decode: line separator must be a single byte, got: {line_sep:?}"
-                    );
-                };
                 let file_sink_config: datafusion_proto::protobuf::FileSinkConfig =
                     try_decode_message(&base_config)?;
                 let file_sink_config = FileSinkConfig::try_from(&file_sink_config)?;
-                let writer_options = TextWriterOptions::new(line_sep, compression_type_variant);
-                let data_sink = TextSink::new(file_sink_config, writer_options);
+                let writer = TextFileWriter::try_new(
+                    &format,
+                    text_file_options(options),
+                    Arc::from(session_timezone),
+                )?;
+                let data_sink =
+                    TextSink::new(file_sink_config, Arc::new(writer), compression_type_variant);
                 let physical_sort_expr_nodes = if let Some(sort_order) = sort_order {
                     let physical_sort_expr_nodes: Vec<PhysicalSortExprNode> = sort_order
                         .physical_sort_expr_nodes
@@ -1226,4 +1223,9 @@ fn mark_steered(
             }
         })
         .collect()
+}
+
+fn text_file_options(options: Vec<r#gen::TextFileOption>) -> Vec<(String, String)> {
+    let options = options.into_iter();
+    options.map(|option| (option.name, option.value)).collect()
 }

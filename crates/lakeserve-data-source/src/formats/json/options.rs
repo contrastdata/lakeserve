@@ -1,11 +1,8 @@
-use std::str::FromStr;
-
 use datafusion::catalog::Session;
 use datafusion_common::config::JsonOptions;
-use datafusion_datasource::file_compression_type::FileCompressionType;
 use lakeserve_source::datasource::OptionLayer;
 
-use crate::error::{DataSourceError, DataSourceResult};
+use crate::error::DataSourceResult;
 use crate::options::r#gen::{
     JsonReadOptions, JsonReadPartialOptions, JsonWriteOptions, JsonWritePartialOptions,
 };
@@ -24,6 +21,7 @@ impl BuildPartialOptions<JsonWritePartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonWritePartialOptions> {
         Ok(JsonWritePartialOptions {
             compression: Some(self.compression.to_string()),
+            ..JsonWritePartialOptions::default()
         })
     }
 }
@@ -98,19 +96,30 @@ impl JsonReadOptions {
 }
 
 impl JsonWriteOptions {
-    pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
-        let JsonWriteOptions { compression } = self;
-        let compression = FileCompressionType::from_str(&compression)
-            .map_err(|e| DataSourceError::InvalidOption {
-                key: "compression".to_string(),
-                value: compression.to_string(),
-                cause: Some(e.to_string()),
-            })?
-            .into();
-        Ok(JsonOptions {
-            compression,
-            ..JsonOptions::default()
-        })
+    /// The options that say how the text is written, by their names in Spark.
+    pub(super) fn text_options(&self) -> Vec<(String, String)> {
+        let JsonWriteOptions {
+            compression: _,
+            date_format,
+            timestamp_format,
+            timestamp_ntz_format,
+            time_zone,
+            encoding,
+            line_sep,
+            ignore_null_fields,
+        } = self;
+        [
+            ("dateFormat", date_format.clone()),
+            ("timestampFormat", timestamp_format.clone()),
+            ("timestampNTZFormat", timestamp_ntz_format.clone()),
+            ("timeZone", time_zone.clone()),
+            ("encoding", encoding.clone()),
+            ("lineSep", line_sep.clone()),
+            ("ignoreNullFields", Some(ignore_null_fields.to_string())),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value?)))
+        .collect()
     }
 }
 
@@ -173,9 +182,9 @@ mod tests {
 
         let kv = option_list(&[("compression", "bzip2")]);
         let options = JsonWriteOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
             .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.compression, CompressionTypeVariant::BZIP2);
+        assert_eq!(options.compression, "bzip2");
+        assert!(options.ignore_null_fields);
 
         Ok(())
     }

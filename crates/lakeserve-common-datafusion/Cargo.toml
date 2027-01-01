@@ -30,6 +30,7 @@ thiserror = { workspace = true }
 either = { workspace = true }
 educe = { workspace = true }
 num-bigint = { workspace = true }
+zmij = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -4186,6 +4186,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "zmij",
 ]
 
 [[package]]

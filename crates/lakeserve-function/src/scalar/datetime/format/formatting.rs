@@ -40,8 +40,13 @@ pub struct DateTimeFormatInput<'a> {
 impl DateTimeFormat {
     pub fn format(&self, input: DateTimeFormatInput<'_>) -> Result<String> {
         let mut output = String::with_capacity(32);
-        format_items(&self.items, input, self.locale.data(), &mut output)?;
+        self.format_to(input, &mut output)?;
         Ok(output)
+    }
+
+    /// Appends the text of a timestamp.
+    pub fn format_to(&self, input: DateTimeFormatInput<'_>, output: &mut String) -> Result<()> {
+        format_items(&self.items, input, self.locale.data(), output)
     }
 }
 
@@ -72,7 +77,10 @@ fn format_items(
 }
 
 fn format_year(year: i32, count: usize, output: &mut String) {
-    if count == 2 {
+    if count == 4 && (0..10_000).contains(&year) {
+        push_two_digits(year as usize / 100, output);
+        push_two_digits(year as usize % 100, output);
+    } else if count == 2 {
         push_padded((year % 100).abs() as i64, 2, output);
     } else {
         if count >= 4 && year > 0 && year.ilog10() as usize >= count {
@@ -210,8 +218,22 @@ fn push_offset(
     }
 }
 
+/// Appends a number below 100.
+fn push_two_digits(number: usize, output: &mut String) {
+    const NUMBERS: &str = "\
+        0001020304050607080910111213141516171819\
+        2021222324252627282930313233343536373839\
+        4041424344454647484950515253545556575859\
+        6061626364656667686970717273747576777879\
+        8081828384858687888990919293949596979899";
+    output.push_str(&NUMBERS[2 * number..2 * number + 2]);
+}
+
 /// Appends a number with zeros in front up to `width` digits.
 fn push_padded(value: i64, width: usize, output: &mut String) {
+    if width == 2 && (0..100).contains(&value) {
+        return push_two_digits(value as usize, output);
+    }
     if value < 0 {
         output.push('-');
     }
@@ -446,6 +468,14 @@ mod tests {
             let mut output = String::new();
             push_padded(value, width, &mut output);
             assert_eq!(output, expected);
+        }
+        for number in 0..10_100 {
+            let (mut padded, mut year) = (String::new(), String::new());
+            push_padded(number, 2, &mut padded);
+            format_year(number as i32, 4, &mut year);
+            assert_eq!(padded, format!("{number:02}"));
+            let sign = if number > 9999 { "+" } else { "" };
+            assert_eq!(year, format!("{sign}{number:04}"));
         }
         let mut output = String::new();
         format_fraction(1_234_567, 6, &mut output);

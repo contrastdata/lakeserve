@@ -6,6 +6,7 @@ use lakeserve_function::scalar::json::JsonFileReader;
 use lakeserve_function::scalar::text_files::TextFileReader;
 use lakeserve_source::datasource::OptionLayer;
 
+use crate::formats::text::{TextFileWriteFormat, write_compression};
 use crate::listing::source::{FormatFactory, ListingDataSource};
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
@@ -15,10 +16,8 @@ use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 
 mod options;
 mod read;
-mod write;
 
 pub use read::JsonReadFormat;
-pub use write::JsonWriteFormat;
 
 pub type JsonDataSource = ListingDataSource<JsonFormatFactory>;
 
@@ -27,7 +26,7 @@ pub struct JsonFormatFactory;
 
 impl FormatFactory for JsonFormatFactory {
     type Read = JsonReadFormat;
-    type Write = JsonWriteFormat;
+    type Write = TextFileWriteFormat;
 
     fn name() -> &'static str {
         "json"
@@ -46,6 +45,9 @@ impl FormatFactory for JsonFormatFactory {
 
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = JsonWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
-        Ok(JsonWriteFormat { options })
+        let compression = write_compression(&options.compression).map_err(DataFusionError::from)?;
+        let text_options = options.text_options();
+        let extension = "json".to_string();
+        TextFileWriteFormat::try_new(ctx, Self::name(), text_options, extension, compression)
     }
 }

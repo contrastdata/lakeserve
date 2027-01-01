@@ -342,21 +342,25 @@ impl TextOptions {
 
     /// Checks the options that say how files of a format are divided into lines.
     pub(crate) fn check_text_of_files(&self, format: &str) -> Result<()> {
-        if let Some(encoding) = self.get("encoding").or(self.get("charset"))
-            && !["UTF-8", "UTF8", "US-ASCII"]
-                .iter()
-                .any(|name| encoding.eq_ignore_ascii_case(name))
-        {
-            return not_impl_err!(
-                "{format} files in the encoding {encoding}. They are read as UTF-8"
-            );
-        }
+        self.check_encoding_of_files()?;
         if let Some(separator) = self.get("lineSep")
             && !(separator.len() == 1 || separator == "\r\n")
         {
             return not_impl_err!(
                 "the line separator {separator:?} of {format} files. It is one ASCII character"
             );
+        }
+        Ok(())
+    }
+
+    /// Checks the character set of files.
+    pub(crate) fn check_encoding_of_files(&self) -> Result<()> {
+        if let Some(encoding) = self.get("encoding").or(self.get("charset"))
+            && !["UTF-8", "UTF8", "US-ASCII"]
+                .iter()
+                .any(|name| encoding.eq_ignore_ascii_case(name))
+        {
+            return not_impl_err!("files in the encoding {encoding}. Files are in UTF-8");
         }
         Ok(())
     }

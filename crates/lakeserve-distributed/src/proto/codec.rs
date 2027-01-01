@@ -111,7 +111,7 @@ use lakeserve_data_source::formats::csv::CsvSource;
 use lakeserve_data_source::formats::noop::NoopSinkExec;
 use lakeserve_data_source::formats::text::rows::TextRowsSource;
 use lakeserve_data_source::formats::text::source::TextSource;
-use lakeserve_data_source::formats::text::writer::{TextSink, TextWriterOptions};
+use lakeserve_data_source::formats::text::writer::TextSink;
 use lakeserve_data_source::listing::delete::FileDeleteExec;
 use lakeserve_function::aggregate::approx_percentile::{
     PercentileAlgorithm, PercentileSpec, SparkApproxPercentile,
@@ -267,7 +267,7 @@ use lakeserve_function::scalar::string::spark_to_binary::{SparkToBinary, SparkTr
 use lakeserve_function::scalar::string::spark_to_char::SparkToChar;
 use lakeserve_function::scalar::string::spark_to_number::SparkToNumber;
 use lakeserve_function::scalar::struct_function::StructFunction;
-use lakeserve_function::scalar::text_files::TextFileReader;
+use lakeserve_function::scalar::text_files::{TextFileReader, TextFileWriter};
 use lakeserve_function::scalar::update_struct_field::UpdateStructField;
 use lakeserve_function::scalar::url::parse_url::ParseUrl;
 use lakeserve_function::scalar::url::spark_try_parse_url::SparkTryParseUrl;

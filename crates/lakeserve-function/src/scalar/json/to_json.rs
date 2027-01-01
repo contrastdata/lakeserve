@@ -16,10 +16,10 @@ use datafusion_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
-use lakeserve_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
+use lakeserve_common_datafusion::display::{write_spark_f32, write_spark_f64};
 
 use crate::functions_nested_utils::opt_downcast_arg;
-use crate::scalar::text_format::find_option_ignore_case;
+use crate::scalar::text_format::TextOptions;
 use crate::scalar::value_text::{
     ColumnWriter, DateTimeFormats, WriteValue, decoded, list_elements, map_elements,
     required_plain_writer,
@@ -27,10 +27,12 @@ use crate::scalar::value_text::{
 use crate::scalar::variant::spark_variant_to_json::variant_to_json_columnar;
 use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
-/// Options for to_json function
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct ToJsonOptions {
+/// The options of `to_json` and of writes of JSON files.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ToJsonOptions {
     formats: DateTimeFormats,
+    /// The time zone of timestamps, if it is not that of their type.
+    timezone: Option<String>,
     sort_keys: bool,
     ignore_null_fields: bool,
     pretty: bool,
@@ -44,20 +46,26 @@ impl ToJsonOptions {
     const PRETTY_OPTION: &'static str = "pretty";
     const ASCII_OPTION: &'static str = "writeNonAsciiCharacterAsCodePoint";
 
-    /// Build ToJsonOptions from a DataFusion MapArray of key-value pairs.
-    fn from_map(map: &MapArray) -> Result<Self> {
-        let flag = |name, default| match find_option_ignore_case(map, name) {
-            Some(value) => parse_boolean_option(&value),
+    pub(crate) fn try_new(options: &TextOptions) -> Result<Self> {
+        let flag = |name, default| match options.get(name) {
+            Some(value) => parse_boolean_option(value),
             None => Ok(default),
         };
         Ok(Self {
-            formats: DateTimeFormats::try_new(|name| find_option_ignore_case(map, name))?,
+            formats: DateTimeFormats::try_new(|name| options.get(name).map(str::to_string))?,
+            timezone: options.get("timeZone").map(str::to_string),
             sort_keys: flag(Self::SORT_KEYS_OPTION, false)?,
             // TODO: Honor spark.sql.jsonGenerator.ignoreNullFields.
             ignore_null_fields: flag(Self::IGNORE_NULL_FIELDS_OPTION, true)?,
             pretty: flag(Self::PRETTY_OPTION, false)?,
             ascii: flag(Self::ASCII_OPTION, false)?,
         })
+    }
+
+    /// Sets the time zone of timestamps when no option does.
+    pub(crate) fn or_timezone(mut self, timezone: &str) -> Self {
+        self.timezone.get_or_insert_with(|| timezone.to_string());
+        self
     }
 
     /// Starts a line for a member of an object at `depth`, or for its end.
@@ -73,6 +81,7 @@ impl Default for ToJsonOptions {
     fn default() -> Self {
         Self {
             formats: DateTimeFormats::default(),
+            timezone: None,
             sort_keys: false,
             ignore_null_fields: true,
             pretty: false,
@@ -169,7 +178,7 @@ impl ScalarUDFImpl for SparkToJson {
                          `map()` function for options."
                     );
                 };
-                ToJsonOptions::from_map(options)?
+                ToJsonOptions::try_new(&TextOptions::from_map(Some(options)))?
             }
             None => ToJsonOptions::default(),
         };
@@ -214,7 +223,7 @@ fn column_to_json(array: &ArrayRef, field: &Field, options: &ToJsonOptions) -> R
 
 /// Writes the values of a column as Spark's `JacksonGenerator` does. `depth` counts the objects
 /// around them.
-fn json_writer<'a>(
+pub(crate) fn json_writer<'a>(
     array: &ArrayRef,
     field: &Field,
     options: &'a ToJsonOptions,
@@ -243,16 +252,14 @@ fn json_writer<'a>(
             let values = array.as_primitive::<Float32Type>().clone();
             Box::new(move |index, json| {
                 let value = values.value(index);
-                push_float(value.is_finite(), &spark_f32_to_string(value), json);
-                Ok(())
+                push_float(value.is_finite(), json, |json| write_spark_f32(value, json))
             })
         }
         DataType::Float64 => {
             let values = array.as_primitive::<Float64Type>().clone();
             Box::new(move |index, json| {
                 let value = values.value(index);
-                push_float(value.is_finite(), &spark_f64_to_string(value), json);
-                Ok(())
+                push_float(value.is_finite(), json, |json| write_spark_f64(value, json))
             })
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
@@ -300,14 +307,27 @@ fn json_writer<'a>(
                 })
             }
             None => {
-                let write = required_plain_writer("to_json", array, field, &options.formats, None)?;
+                let write = required_plain_writer(
+                    "to_json",
+                    array,
+                    field,
+                    &options.formats,
+                    options.timezone.as_deref(),
+                )?;
                 if array.data_type() == &DataType::Boolean || array.data_type().is_numeric() {
                     write
                 } else {
                     Box::new(move |index, json| {
-                        let mut text = String::new();
-                        write(index, &mut text)?;
-                        push_json_string(&text, ascii, json);
+                        json.push('"');
+                        let start = json.len();
+                        write(index, json)?;
+                        if has_escapes(&json[start..], ascii) {
+                            let text = json.split_off(start);
+                            json.pop();
+                            push_json_string(&text, ascii, json);
+                        } else {
+                            json.push('"');
+                        }
                         Ok(())
                     })
                 }
@@ -478,7 +498,13 @@ fn key_writer<'a>(
                     push_values((elements.range)(index).map(|index| (&values, index)), text)
                 })
             }
-            None => required_plain_writer("to_json", array, field, &options.formats, None)?,
+            None => required_plain_writer(
+                "to_json",
+                array,
+                field,
+                &options.formats,
+                options.timezone.as_deref(),
+            )?,
         },
     };
     Ok(ColumnWriter::new(array, write))
@@ -510,17 +536,33 @@ fn push_key(key: &str, options: &ToJsonOptions, json: &mut String) {
 }
 
 /// JSON has no numbers for NaN and the infinities, which are strings.
-fn push_float(finite: bool, text: &str, json: &mut String) {
-    if finite {
-        json.push_str(text);
-    } else {
-        json.push('"');
-        json.push_str(text);
-        json.push('"');
-    }
+fn push_float(
+    finite: bool,
+    json: &mut String,
+    write: impl Fn(&mut String) -> std::fmt::Result,
+) -> Result<()> {
+    let quote = if finite { "" } else { "\"" };
+    json.push_str(quote);
+    write(json)?;
+    json.push_str(quote);
+    Ok(())
+}
+
+/// Whether a string has characters that are not written as they are.
+fn has_escapes(value: &str, ascii: bool) -> bool {
+    // Without an early end, many bytes are compared at once.
+    value.bytes().fold(false, |found, byte| {
+        found | (byte < b' ') | (byte == b'"') | (byte == b'\\') | (ascii & !byte.is_ascii())
+    })
 }
 
 fn push_json_string(value: &str, ascii: bool, json: &mut String) {
+    if !has_escapes(value, ascii) {
+        json.push('"');
+        json.push_str(value);
+        json.push('"');
+        return;
+    }
     let push_unit = |unit: u16, json: &mut String| {
         json.push_str("\\u");
         for shift in [12, 8, 4, 0] {
@@ -687,7 +729,10 @@ mod tests {
             Arc::new(StringArray::from(vec!["TRUE"])),
             vec![0, 1],
         )?;
-        let sorted_json = json(outer, &ToJsonOptions::from_map(&option_map)?)?;
+        let sorted_json = json(
+            outer,
+            &ToJsonOptions::try_new(&TextOptions::from_map(Some(&option_map)))?,
+        )?;
         assert_eq!(
             sorted_json,
             r#"{"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}}"#
@@ -717,6 +762,16 @@ mod tests {
             let mut json = String::new();
             push_json_string(value, ascii, &mut json);
             assert_eq!(json, expected);
+        }
+    }
+
+    #[test]
+    fn escapes_are_found_among_other_characters() {
+        for c in (0..0x300).chain(0xffff..0x10001).filter_map(char::from_u32) {
+            let text = format!("{c}{}", "x".repeat(20));
+            let special = c < ' ' || c == '"' || c == '\\';
+            assert_eq!(has_escapes(&text, false), special, "{c:?}");
+            assert_eq!(has_escapes(&text, true), special || !c.is_ascii(), "{c:?}");
         }
     }
 }

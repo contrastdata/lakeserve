@@ -4,7 +4,7 @@
 //! A writer is prepared once for a column, and those of its nested columns with it, and then
 //! writes one value at a time.
 
-use std::fmt::{Display, Write};
+use std::fmt::{Display, NumBuffer, Write};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use lakeserve_common::spec::{
     YearMonthIntervalField,
 };
 use lakeserve_common_datafusion::display::{
-    array_value_to_string, spark_f32_to_string, spark_f64_to_string,
+    array_value_to_string, write_spark_f32, write_spark_f64,
 };
 use lakeserve_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
@@ -184,11 +184,11 @@ pub(crate) fn map_elements(map: &MapArray) -> Elements<MapColumns> {
     }
 }
 
-macro_rules! display_writer {
+macro_rules! integer_writer {
     ($array:expr, $t:ty) => {{
         let values = $array.as_primitive::<$t>().clone();
         Box::new(move |index, output: &mut String| {
-            write!(output, "{}", values.value(index))?;
+            output.push_str(values.value(index).format_into(&mut NumBuffer::new()));
             Ok(())
         })
     }};
@@ -231,27 +231,21 @@ pub(crate) fn plain_writer<'a>(
                 Ok(())
             })
         }
-        DataType::Int8 => display_writer!(array, Int8Type),
-        DataType::Int16 => display_writer!(array, Int16Type),
-        DataType::Int32 => display_writer!(array, Int32Type),
-        DataType::Int64 => display_writer!(array, Int64Type),
-        DataType::UInt8 => display_writer!(array, UInt8Type),
-        DataType::UInt16 => display_writer!(array, UInt16Type),
-        DataType::UInt32 => display_writer!(array, UInt32Type),
-        DataType::UInt64 => display_writer!(array, UInt64Type),
+        DataType::Int8 => integer_writer!(array, Int8Type),
+        DataType::Int16 => integer_writer!(array, Int16Type),
+        DataType::Int32 => integer_writer!(array, Int32Type),
+        DataType::Int64 => integer_writer!(array, Int64Type),
+        DataType::UInt8 => integer_writer!(array, UInt8Type),
+        DataType::UInt16 => integer_writer!(array, UInt16Type),
+        DataType::UInt32 => integer_writer!(array, UInt32Type),
+        DataType::UInt64 => integer_writer!(array, UInt64Type),
         DataType::Float32 => {
             let values = array.as_primitive::<Float32Type>().clone();
-            Box::new(move |index, output| {
-                output.push_str(&spark_f32_to_string(values.value(index)));
-                Ok(())
-            })
+            Box::new(move |index, output| Ok(write_spark_f32(values.value(index), output)?))
         }
         DataType::Float64 => {
             let values = array.as_primitive::<Float64Type>().clone();
-            Box::new(move |index, output| {
-                output.push_str(&spark_f64_to_string(values.value(index)));
-                Ok(())
-            })
+            Box::new(move |index, output| Ok(write_spark_f64(values.value(index), output)?))
         }
         DataType::Decimal32(_, scale) => decimal_writer!(array, Decimal32Type, *scale),
         DataType::Decimal64(_, scale) => decimal_writer!(array, Decimal64Type, *scale),
@@ -269,14 +263,14 @@ pub(crate) fn plain_writer<'a>(
                 let datetime = DateTime::<Utc>::from_timestamp(i64::from(days) * 86_400, 0)
                     .ok_or_else(|| exec_datafusion_err!("date out of range: {days} days"))?
                     .naive_utc();
-                output.push_str(&formats.date.format(DateTimeFormatInput {
+                let input = DateTimeFormatInput {
                     datetime,
                     timezone: None,
                     zone_id: None,
                     timestamp_kind: TimestampKind::Normal,
                     precision: TimePrecision::Second,
-                })?);
-                Ok(())
+                };
+                formats.date.format_to(input, output)
             })
         }
         DataType::Timestamp(_, zone) => timestamp_writer(
@@ -367,20 +361,20 @@ fn timestamp_writer<'a>(
     };
     let Some(name) = timezone else {
         return Ok(Box::new(move |index, output| {
-            output.push_str(&formats.timestamp_ntz.format(DateTimeFormatInput {
+            let input = DateTimeFormatInput {
                 datetime: datetime(values.value(index))?.naive_utc(),
                 timezone: None,
                 zone_id: None,
                 timestamp_kind: TimestampKind::Normal,
                 precision: TimePrecision::Microsecond,
-            })?);
-            Ok(())
+            };
+            formats.timestamp_ntz.format_to(input, output)
         }));
     };
     let zone: Tz = name.parse()?;
     Ok(Box::new(move |index, output| {
         let local = datetime(values.value(index))?.with_timezone(&zone);
-        output.push_str(&formats.timestamp.format(DateTimeFormatInput {
+        let input = DateTimeFormatInput {
             datetime: local.naive_local(),
             timezone: Some(TimeZoneDisplay {
                 offset: local.offset().fix(),
@@ -389,8 +383,8 @@ fn timestamp_writer<'a>(
             zone_id: Some(&name),
             timestamp_kind: TimestampKind::Normal,
             precision: TimePrecision::Microsecond,
-        })?);
-        Ok(())
+        };
+        formats.timestamp.format_to(input, output)
     }))
 }
 

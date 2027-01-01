@@ -1,8 +1,5 @@
-use std::str::FromStr;
-
 use datafusion::catalog::Session;
 use datafusion_common::config::CsvOptions;
-use datafusion_datasource::file_compression_type::FileCompressionType;
 use lakeserve_source::datasource::OptionLayer;
 
 use crate::error::{DataSourceError, DataSourceResult};
@@ -37,13 +34,14 @@ impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
 impl BuildPartialOptions<CsvWritePartialOptions> for CsvOptions {
     fn build_partial_options(self) -> DataSourceResult<CsvWritePartialOptions> {
         Ok(CsvWritePartialOptions {
-            delimiter: Some(self.delimiter as char),
+            delimiter: Some((self.delimiter as char).to_string()),
             quote: Some(Some(self.quote as char)),
             // As for reading, DataFusion's lack of an escape character is not a setting.
             escape: self.escape.map(|b| Some(b as char)),
             header: self.has_header,
             null_value: self.null_value,
             compression: Some(self.compression.to_string()),
+            ..CsvWritePartialOptions::default()
         })
     }
 }
@@ -282,68 +280,67 @@ impl CsvReadOptions {
 }
 
 impl CsvWriteOptions {
-    pub fn into_table_options(self) -> DataSourceResult<CsvOptions> {
+    /// The options that say how the text is written, by their names in Spark.
+    pub(super) fn text_options(&self) -> Vec<(String, String)> {
         let CsvWriteOptions {
             delimiter,
             quote,
             escape,
             header,
             null_value,
-            compression,
+            compression: _,
+            escape_quotes,
+            quote_all,
+            date_format,
+            timestamp_format,
+            timestamp_ntz_format,
+            time_zone,
+            encoding,
+            line_sep,
+            char_to_escape_quote_escaping,
+            ignore_leading_white_space,
+            ignore_trailing_white_space,
+            empty_value,
+            extension: _,
         } = self;
-        let delimiter =
-            char_to_u8(delimiter, "delimiter").map_err(|e| DataSourceError::InvalidOption {
-                key: "delimiter".to_string(),
-                value: delimiter.to_string(),
-                cause: Some(e.to_string()),
-            })?;
-        let quote = quote
-            .map(|c| {
-                char_to_u8(c, "quote").map_err(|e| DataSourceError::InvalidOption {
-                    key: "quote".to_string(),
-                    value: c.to_string(),
-                    cause: Some(e.to_string()),
-                })
-            })
-            .transpose()?
-            // An empty `quote` writes the NUL character as the quote, as in Spark.
-            .unwrap_or(b'\0');
-        let escape = escape
-            .map(|c| {
-                char_to_u8(c, "escape").map_err(|e| DataSourceError::InvalidOption {
-                    key: "escape".to_string(),
-                    value: c.to_string(),
-                    cause: Some(e.to_string()),
-                })
-            })
-            .transpose()?;
-        // As in Spark, a quote inside a quoted value is written with the escape character before
-        // it, and the quote is doubled only when it is its own escape character or there is none.
-        // The writer then quotes every value with the escape character in it, and the plan doubles
-        // that character in string values (`super::write`).
-        let double_quote = escape.is_none_or(|escape| escape == quote);
-        let null_value = if null_value.is_empty() {
-            None
-        } else {
-            Some(null_value)
-        };
-        let compression = FileCompressionType::from_str(&compression)
-            .map_err(|e| DataSourceError::InvalidOption {
-                key: "compression".to_string(),
-                value: compression.to_string(),
-                cause: Some(e.to_string()),
-            })?
-            .into();
-        Ok(CsvOptions {
-            has_header: Some(header),
-            delimiter,
-            quote,
-            escape,
-            null_value,
-            double_quote: Some(double_quote),
-            compression,
-            ..CsvOptions::default()
-        })
+        let character = |character: &Option<char>| character.map(String::from).unwrap_or_default();
+        [
+            ("sep", Some(delimiter.clone())),
+            ("quote", Some(character(quote))),
+            // Spark writes the NUL character before a quote when `escape` is empty, which most
+            // readers take for a part of the value. Quotes are doubled instead.
+            ("escape", Some(character(&escape.or(*quote)))),
+            ("header", Some(header.to_string())),
+            // Without a value it is not written inside nested values.
+            (
+                "nullValue",
+                Some(null_value.clone()).filter(|null| !null.is_empty()),
+            ),
+            ("escapeQuotes", Some(escape_quotes.to_string())),
+            ("quoteAll", Some(quote_all.to_string())),
+            ("dateFormat", date_format.clone()),
+            ("timestampFormat", timestamp_format.clone()),
+            ("timestampNTZFormat", timestamp_ntz_format.clone()),
+            ("timeZone", time_zone.clone()),
+            ("encoding", encoding.clone()),
+            ("lineSep", line_sep.clone()),
+            (
+                "charToEscapeQuoteEscaping",
+                char_to_escape_quote_escaping.clone(),
+            ),
+            (
+                "ignoreLeadingWhiteSpace",
+                Some(ignore_leading_white_space.to_string()),
+            ),
+            (
+                "ignoreTrailingWhiteSpace",
+                Some(ignore_trailing_white_space.to_string()),
+            ),
+            ("emptyValue", Some(empty_value.clone())),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value?)))
+        .collect()
     }
 }
 
@@ -498,41 +495,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_resolve_csv_write_options() -> datafusion_common::Result<()> {
-        let ctx = SessionContext::default();
-        let state = ctx.state();
-
-        let kv = option_list(&[
-            ("delimiter", "!"),
-            ("quote", "("),
-            ("escape", "*"),
-            ("escape_quotes", "true"),
-            ("header", "true"),
-            ("null_value", "MEOW"),
-            ("compression", "bzip2"),
-        ]);
-        let options = CsvWriteOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
-            .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.delimiter, b'!');
-        assert_eq!(options.quote, b'(');
-        assert_eq!(options.escape, Some(b'*'));
-        // `escape_quotes` is ignored: a quote is escaped with the escape character.
-        assert_eq!(options.double_quote, Some(false));
-        assert_eq!(options.has_header, Some(true));
-        assert_eq!(options.null_value, Some("MEOW".to_string()));
-        assert_eq!(options.compression, CompressionTypeVariant::BZIP2);
-
-        let kv = option_list(&[("quote", "")]);
-        let options = CsvWriteOptions::resolve(&state, vec![kv])
-            .and_then(|o| o.into_table_options())
-            .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.quote, b'\0');
-
-        Ok(())
-    }
-
     /// The session's CSV defaults are DataFusion's, which have no escape character: Spark's `\`
     /// must still be the default, for reading and writing.
     #[test]
@@ -547,9 +509,15 @@ mod tests {
                 .map_err(datafusion_common::DataFusionError::from)
         };
         let write = |kv: &[(&str, &str)]| {
-            CsvWriteOptions::resolve(&state, vec![option_list(kv)])
-                .and_then(|o| o.into_table_options())
-                .map_err(datafusion_common::DataFusionError::from)
+            let options = CsvWriteOptions::resolve(&state, vec![option_list(kv)])
+                .map_err(datafusion_common::DataFusionError::from)?;
+            let options = options.text_options().into_iter();
+            Ok::<_, datafusion_common::DataFusionError>(
+                options
+                    .filter(|(name, _)| name == "escape" || name == "quote")
+                    .map(|(_, value)| value)
+                    .collect::<Vec<_>>(),
+            )
         };
 
         assert_eq!(read(&[])?.escape, Some(b'\\'));
@@ -557,17 +525,14 @@ mod tests {
         assert_eq!(read(&[("escape", "")])?.escape, None);
 
         // A quote is written as `\"` by default, and doubled when `escape` is the quote or empty.
-        for (kv, escape, double_quote) in [
-            (&[][..], Some(b'\\'), false),
-            (&[("escape", "\"")][..], Some(b'"'), true),
-            (&[("escape", "")][..], None, true),
-            (&[("escape", "'"), ("quote", "'")][..], Some(b'\''), true),
-            (&[("escapeQuotes", "true")][..], Some(b'\\'), false),
-            (&[("escapeQuotes", "false")][..], Some(b'\\'), false),
+        for (kv, quote_and_escape) in [
+            (&[][..], ["\"", "\\"]),
+            (&[("escape", "\"")][..], ["\"", "\""]),
+            (&[("escape", "")][..], ["\"", "\""]),
+            (&[("escape", "'"), ("quote", "'")][..], ["'", "'"]),
+            (&[("quote", "")][..], ["", "\\"]),
         ] {
-            let options = write(kv)?;
-            assert_eq!(options.escape, escape, "{kv:?}");
-            assert_eq!(options.double_quote, Some(double_quote), "{kv:?}");
+            assert_eq!(write(kv)?, quote_and_escape, "{kv:?}");
         }
 
         // A session that sets an escape character keeps it.

@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::fmt::{self, Write};
 
 use num_bigint::BigUint;
 
@@ -100,7 +101,39 @@ fn push_digits(result: &mut String, digits: &[u8]) {
     result.extend(digits.iter().map(|digit| char::from(b'0' + digit)));
 }
 
-pub(crate) fn format_f64(value: f64) -> String {
+/// Writes a number as Java does. Its digits are those of [`any_f64`], which may be more than the
+/// fewest that read back as the number. No two decimals of up to 15 digits are the same DOUBLE,
+/// however, so that Java has such a decimal as well.
+pub(crate) fn write_f64(value: f64, output: &mut (impl Write + ?Sized)) -> fmt::Result {
+    write_short(value, value.abs() >= 1e-3 && value.abs() < 1e7, 15, output)
+        .unwrap_or_else(|| output.write_str(&any_f64(value)))
+}
+
+/// As [`write_f64`] for a FLOAT, for which a decimal of up to 6 digits is the only one.
+pub(crate) fn write_f32(value: f32, output: &mut (impl Write + ?Sized)) -> fmt::Result {
+    write_short(value, value.abs() >= 1e-3 && value.abs() < 1e7, 6, output)
+        .unwrap_or_else(|| output.write_str(&any_f32(value)))
+}
+
+/// Writes the shortest decimal of a number, unless it has more than `max_digits`. Java writes a
+/// number without an exponent only if it is `plain`.
+fn write_short(
+    value: impl zmij::Float,
+    plain: bool,
+    max_digits: usize,
+    output: &mut (impl Write + ?Sized),
+) -> Option<fmt::Result> {
+    if !plain {
+        return None;
+    }
+    let mut buffer = zmij::Buffer::new();
+    let text = buffer.format_finite(value);
+    // The point is none of the digits.
+    let digits = text.trim_start_matches('-').len() - 1;
+    (digits <= max_digits).then(|| output.write_str(text))
+}
+
+fn any_f64(value: f64) -> String {
     let bits = value.to_bits();
     let negative = bits >> 63 != 0;
     let mut exponent = ((bits >> 52) & DOUBLE_EXPONENT_MASK) as i32;
@@ -140,7 +173,7 @@ pub(crate) fn format_f64(value: f64) -> String {
     .render()
 }
 
-pub(crate) fn format_f32(value: f32) -> String {
+fn any_f32(value: f32) -> String {
     let bits = value.to_bits();
     let negative = bits >> 31 != 0;
     let mut exponent = ((bits >> 23) & FLOAT_EXPONENT_MASK) as i32;
@@ -483,4 +516,44 @@ fn estimate_decimal_exponent(fraction: u64, binary_exponent: i32) -> i32 {
         + 0.176_091_259
         + f64::from(binary_exponent) * 0.301_029_995_663_981)
         .floor() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_decimals_have_the_digits_of_java() -> fmt::Result {
+        let check = |value: f64| {
+            let (mut double, mut float) = (String::new(), String::new());
+            write_f64(value, &mut double)?;
+            write_f32(value as f32, &mut float)?;
+            assert_eq!(double, any_f64(value));
+            assert_eq!(float, any_f32(value as f32));
+            Ok(())
+        };
+        for value in [
+            0.0,
+            -0.0,
+            1e-3,
+            9.999e-4,
+            1e7,
+            9_999_999.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            check(value)?;
+        }
+        for number in 0..20_000_u64 {
+            let bits = number.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            check(f64::from_bits(bits))?;
+            // From 2^-11 to 2^25, with all the bits of a DOUBLE and with few digits.
+            let value = f64::from_bits((bits >> 12) | ((1012 + number % 36) << 52));
+            check(value)?;
+            check(-value)?;
+            let scale = 10_f64.powi((number % 8) as i32);
+            check((value * scale).round() / scale)?;
+        }
+        Ok(())
+    }
 }

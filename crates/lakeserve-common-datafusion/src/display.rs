@@ -564,12 +564,28 @@ macro_rules! primitive_display {
 
 /// Formats a `f64` with the notation used by Java `Double.toString` and Spark casts.
 pub fn spark_f64_to_string(value: f64) -> String {
-    crate::java_float::format_f64(value)
+    let mut text = String::new();
+    // Nothing fails to be written to a string.
+    let _ = write_spark_f64(value, &mut text);
+    text
+}
+
+/// Writes the text of [`spark_f64_to_string`].
+pub fn write_spark_f64(value: f64, output: &mut (impl Write + ?Sized)) -> std::fmt::Result {
+    crate::java_float::write_f64(value, output)
 }
 
 /// Formats an `f32` with the notation used by Java `Float.toString` and Spark casts.
 pub fn spark_f32_to_string(value: f32) -> String {
-    crate::java_float::format_f32(value)
+    let mut text = String::new();
+    // Nothing fails to be written to a string.
+    let _ = write_spark_f32(value, &mut text);
+    text
+}
+
+/// Writes the text of [`spark_f32_to_string`].
+pub fn write_spark_f32(value: f32, output: &mut (impl Write + ?Sized)) -> std::fmt::Result {
+    crate::java_float::write_f32(value, output)
 }
 
 macro_rules! primitive_display_float {
@@ -578,7 +594,7 @@ macro_rules! primitive_display_float {
         {
             fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
                 let value = self.value(idx);
-                f.write_str(&$formatter(value))?;
+                $formatter(value, f)?;
                 Ok(())
             }
         })+
@@ -588,8 +604,8 @@ macro_rules! primitive_display_float {
 primitive_display!(Int8Type, Int16Type, Int32Type, Int64Type);
 primitive_display!(UInt8Type, UInt16Type, UInt32Type, UInt64Type);
 primitive_display_float!(
-    Float32Type => spark_f32_to_string,
-    Float64Type => spark_f64_to_string
+    Float32Type => write_spark_f32,
+    Float64Type => write_spark_f64
 );
 
 impl DisplayIndex for &PrimitiveArray<Float16Type> {
