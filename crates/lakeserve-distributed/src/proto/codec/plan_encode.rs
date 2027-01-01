@@ -535,6 +535,21 @@ impl RemoteExecutionCodec {
                 column_name: monotonic_id.column_name().to_string(),
                 schema,
             })
+        } else if let Some(rows) = node.downcast_ref::<TextRowsExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                rows.input().clone(),
+            )?;
+            let reader = rows.reader();
+            NodeKind::TextColumnRows(r#gen::TextColumnRowsExecNode {
+                input,
+                options: text_file_options(reader.options()),
+                session_timezone: reader.session_timezone().to_string(),
+                format: reader.format().to_string(),
+                text_schema: try_encode_schema(rows.text_schema())?,
+                schema: try_encode_schema(rows.schema().as_ref())?,
+            })
         } else if let Some(spark_partition_id) = node.downcast_ref::<SparkPartitionIdExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,

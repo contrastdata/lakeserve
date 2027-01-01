@@ -807,8 +807,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
-
-
 - Iceberg writes take `snapshot-property.<key>` as an option or, for a whole session, as
   `spark.sql.iceberg.snapshot-property.<key>`, and add it to the snapshot's summary. The session
   settings `spark.sql.iceberg.distribution-mode`, `compression-codec`, `compression-level`,
@@ -887,6 +885,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `SHOW CURRENT NAMESPACE`, and `REFRESH 'path'`, after which queries of the files at the path see
   new ones at once. They were syntax errors.
+
+- `spark.read.json(df)` and `spark.read.csv(df)` parse a DataFrame of strings, with the options of the
+  file readers and, without a schema, the types that the strings have. They were rejected.
 
 - `ALTER DATABASE ... SET` and `UNSET DBPROPERTIES`, `SET LOCATION` and `COMMENT ON DATABASE`, also
   with `SCHEMA` or `NAMESPACE`, in memory, Iceberg REST and Glue catalogs. They were rejected.

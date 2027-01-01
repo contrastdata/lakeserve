@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::dataframe::DataFrame;
-use datafusion::execution::SessionState;
+use datafusion::execution::{SendableRecordBatchStream, SessionState};
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::SessionContext;
 use datafusion_common::Result;
@@ -64,14 +64,25 @@ pub(crate) async fn collect_logical_plan(
     plan: LogicalPlan,
 ) -> Result<Vec<RecordBatch>> {
     let room = room_to_plan(&plan)?;
-    room.future(async move {
-        let plan = execute_logical_plan(ctx, plan)
-            .await?
-            .create_physical_plan()
-            .await?;
-        execute_query(plan, ctx.task_ctx())?.try_collect().await
-    })
-    .await
+    room.future(async move { run_logical_plan(ctx, plan).await?.try_collect().await })
+        .await
+}
+
+/// As [`collect_logical_plan`], for rows that are more than memory may hold.
+pub(crate) async fn stream_logical_plan(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+) -> Result<SendableRecordBatchStream> {
+    let room = room_to_plan(&plan)?;
+    room.future(run_logical_plan(ctx, plan)).await
+}
+
+async fn run_logical_plan(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+) -> Result<SendableRecordBatchStream> {
+    let plan = execute_logical_plan(ctx, plan).await?;
+    execute_query(plan.create_physical_plan().await?, ctx.task_ctx())
 }
 
 /// The physical plan of `plan`.

@@ -55,6 +55,7 @@ message ExtendedPhysicalPlanNode {
     InputFileMetadataExecNode input_file_metadata = 41;
     PartitionedUnionExecNode partitioned_union = 42;
     TextRowsExecNode text_rows = 43;
+    TextColumnRowsExecNode text_column_rows = 44;
   }
 }
 
@@ -744,6 +745,16 @@ message TextRowsExecNode {
 message TextFileOption {
   string name = 1;
   string value = 2;
+}
+
+// The rows that the reader of a text format finds in the texts of a column
+message TextColumnRowsExecNode {
+  bytes input = 1;
+  repeated TextFileOption options = 2;
+  string session_timezone = 3;
+  string format = 4;
+  bytes text_schema = 5;
+  bytes schema = 6;
 }
 
 message BinarySourceExecNode {

@@ -28,6 +28,7 @@ mod lookahead;
 mod misc;
 mod missing_input;
 mod na;
+mod parse;
 mod pivoting;
 mod project;
 pub(crate) mod read;

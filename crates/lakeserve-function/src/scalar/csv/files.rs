@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::compute::concat;
-use datafusion::arrow::datatypes::{DataType, Field, Fields, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion_common::cast::as_string_array;
 use datafusion_common::{Result, exec_err, internal_err, not_impl_err};
 
@@ -66,8 +66,39 @@ impl CsvFileReader {
         self.options.line_separator()
     }
 
-    fn has_header(&self) -> Result<bool> {
+    /// Whether the first record of a file has the names of the columns.
+    pub fn has_header(&self) -> Result<bool> {
         self.options.flag("header", false)
+    }
+
+    /// Whether the columns get the types of their values, rather than STRING.
+    pub fn infers_types(&self) -> Result<bool> {
+        self.options.flag("inferSchema", false)
+    }
+
+    /// The first of `lines` that is a record.
+    pub fn first_record<'a>(&self, lines: &'a StringArray) -> Result<Option<&'a str>> {
+        let (format, multi_line) = (self.format()?, self.multi_line()?);
+        let mut lines = lines.iter().flatten();
+        Ok(lines.find(|line| !is_skipped(line, multi_line, &format)))
+    }
+
+    /// Checks the names in the header `line` against those of `schema`, unless the schema holds
+    /// whatever the header says.
+    pub fn check_header(&self, line: &str, schema: &Schema) -> Result<()> {
+        if self.options.flag("enforceSchema", true)? {
+            return Ok(());
+        }
+        let lines = StringArray::from_iter_values([line]);
+        let mut lines = Lines::new(&lines, false);
+        if let NextRecord::Values(header, _) = next_record(&self.format()?, &mut lines, false, true)
+        {
+            let mode = ReadMode::of_files(&self.options);
+            let names = schema.fields().iter().map(|field| field.name().clone());
+            let names: Vec<_> = names.filter(|n| n != &mode.corrupt_record).collect();
+            check_header(&header, &names)?;
+        }
+        Ok(())
     }
 
     fn format(&self) -> Result<CsvFormat> {

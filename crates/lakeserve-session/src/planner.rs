@@ -51,6 +51,7 @@ use lakeserve_logical_plan::schema_pivot::SchemaPivotNode;
 use lakeserve_logical_plan::show_string::ShowStringNode;
 use lakeserve_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 use lakeserve_logical_plan::spark_partition_id::SparkPartitionIdNode;
+use lakeserve_logical_plan::text_rows::TextRowsNode;
 use lakeserve_physical_plan::append::AppendExec;
 use lakeserve_physical_plan::barrier::BarrierExec;
 use lakeserve_physical_plan::catalog_command::CatalogCommandExec;
@@ -66,6 +67,7 @@ use lakeserve_physical_plan::schema_pivot::SchemaPivotExec;
 use lakeserve_physical_plan::session_variable::SessionVariableExec;
 use lakeserve_physical_plan::show_string::ShowStringExec;
 use lakeserve_physical_plan::spark_partition_id::SparkPartitionIdExec;
+use lakeserve_physical_plan::text_rows::TextRowsExec;
 use lakeserve_plan::catalog::CatalogCommandNode;
 use lakeserve_plan::procedure::LakeProcedureNode;
 use lakeserve_plan::session_variable::SessionVariableNode;
@@ -406,6 +408,16 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
             Arc::new(SparkPartitionIdExec::try_new(
                 input.clone(),
                 node.column_name().to_string(),
+                UserDefinedLogicalNode::schema(node).inner().clone(),
+            )?)
+        } else if let Some(node) = node.as_any().downcast_ref::<TextRowsNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!("TextRowsExec requires exactly one physical input");
+            };
+            Arc::new(TextRowsExec::try_new(
+                input.clone(),
+                Arc::clone(node.reader()),
+                Arc::clone(node.text_schema()),
                 UserDefinedLogicalNode::schema(node).inner().clone(),
             )?)
         } else if let Some(node) = node.as_any().downcast_ref::<SortWithinPartitionsNode>() {

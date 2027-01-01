@@ -315,6 +315,7 @@ use lakeserve_physical_plan::remote_checkpoint::{
 use lakeserve_physical_plan::schema_pivot::SchemaPivotExec;
 use lakeserve_physical_plan::show_string::ShowStringExec;
 use lakeserve_physical_plan::spark_partition_id::SparkPartitionIdExec;
+use lakeserve_physical_plan::text_rows::TextRowsExec;
 use lakeserve_source::datasource::PhysicalSinkMode;
 use lakeserve_source::lakeprocedure::LakeProcedureRootPlacement;
 use lakeserve_system_store::catalog::SystemTable;

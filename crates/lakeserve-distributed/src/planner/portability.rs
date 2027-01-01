@@ -396,6 +396,7 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["SerialScalarSubqueryExec"]),
     Entry::new(&["ShowStringExec"]),
     Entry::new(&["SystemTableExec"]),
+    Entry::new(&["TextRowsExec"]),
     Entry::new(&["TransferLeafExec"]),
     Entry::new(&["UnnestExec"]),
     Entry::new(&["WorkTableExec"]),

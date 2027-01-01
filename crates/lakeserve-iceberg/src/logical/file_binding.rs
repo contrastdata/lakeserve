@@ -35,6 +35,7 @@ const READ_ONLY_EXTENSIONS: &[&str] = &[
     "ShowString",
     "SortWithinPartitions",
     "SparkPartitionId",
+    "TextRows",
 ];
 
 /// The session option of the fewest data files for which a scan of a read-only query of several

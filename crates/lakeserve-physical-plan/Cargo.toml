@@ -17,6 +17,7 @@ lakeserve-storage = { path = "../lakeserve-storage" }
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
 lakeserve-source = { path = "../lakeserve-source" }
 lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
+lakeserve-function = { path = "../lakeserve-function" }
 
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }

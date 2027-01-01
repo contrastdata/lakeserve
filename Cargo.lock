@@ -4620,6 +4620,7 @@ dependencies = [
  "futures",
  "lakeserve-catalog",
  "lakeserve-common-datafusion",
+ "lakeserve-function",
  "lakeserve-logical-plan",
  "lakeserve-source",
  "lakeserve-storage",

@@ -782,6 +782,23 @@ impl RemoteExecutionCodec {
                     Arc::new(schema),
                 )?))
             }
+            NodeKind::TextColumnRows(r#gen::TextColumnRowsExecNode {
+                input,
+                options,
+                session_timezone,
+                format,
+                text_schema,
+                schema,
+            }) => Ok(Arc::new(TextRowsExec::try_new(
+                try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
+                Arc::new(TextFileReader::try_new(
+                    &format,
+                    text_file_options(options),
+                    Arc::from(session_timezone),
+                )?),
+                Arc::new(try_decode_schema(&text_schema)?),
+                Arc::new(try_decode_schema(&schema)?),
+            )?)),
             NodeKind::SparkPartitionId(r#gen::SparkPartitionIdExecNode {
                 input,
                 column_name,

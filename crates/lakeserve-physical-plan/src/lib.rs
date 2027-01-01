@@ -20,3 +20,4 @@ pub mod serial_subqueries;
 pub mod session_variable;
 pub mod show_string;
 pub mod spark_partition_id;
+pub mod text_rows;
