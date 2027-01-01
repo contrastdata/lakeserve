@@ -54,6 +54,7 @@ message ExtendedPhysicalPlanNode {
     IcebergMetadataRelationExecNode iceberg_metadata_relation = 40;
     InputFileMetadataExecNode input_file_metadata = 41;
     PartitionedUnionExecNode partitioned_union = 42;
+    JsonTextExecNode json_text = 43;
   }
 }
 
@@ -729,6 +730,18 @@ message TextExecNode {
   CompressionTypeVariant file_compression_type = 2;
   bool whole_text = 3;
   optional bytes line_sep = 4;
+}
+
+message JsonTextExecNode {
+  bytes base_config = 1;
+  CompressionTypeVariant file_compression_type = 2;
+  repeated JsonTextOption options = 3;
+  string session_timezone = 4;
+}
+
+message JsonTextOption {
+  string name = 1;
+  string value = 2;
 }
 
 message BinarySourceExecNode {

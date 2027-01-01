@@ -108,6 +108,7 @@ use lakeserve_common_datafusion::schema_evolution::{
 };
 use lakeserve_data_source::formats::binary::source::BinarySource;
 use lakeserve_data_source::formats::csv::CsvSource;
+use lakeserve_data_source::formats::json::source::JsonTextSource;
 use lakeserve_data_source::formats::noop::NoopSinkExec;
 use lakeserve_data_source::formats::text::source::TextSource;
 use lakeserve_data_source::formats::text::writer::{TextSink, TextWriterOptions};
@@ -192,7 +193,7 @@ use lakeserve_function::scalar::geo::st_asbinary::StAsBinary;
 use lakeserve_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
 use lakeserve_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
 use lakeserve_function::scalar::json::{
-    JsonObjectKeys, SparkFromJson, SparkSchemaOfJson, SparkToJson,
+    JsonFileReader, JsonObjectKeys, SparkFromJson, SparkSchemaOfJson, SparkToJson,
 };
 use lakeserve_function::scalar::map::map_entries::SparkMapEntries;
 use lakeserve_function::scalar::map::map_from::{SparkMapFromArrays, SparkMapFromEntries};

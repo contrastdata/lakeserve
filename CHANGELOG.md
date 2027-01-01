@@ -795,6 +795,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Workers need the same registration. See
   [the server's extensions](docs/architecture.md#building-a-server-with-extensions).
 
+- The options of Spark's JSON reader: `mode`, `columnNameOfCorruptRecord`, `multiLine`, `lineSep`,
+  `dateFormat`, `timestampFormat`, `timestampNTZFormat`, `timeZone`, `primitivesAsString`,
+  `prefersDecimal`, `inferTimestamp` and those that start with `allow`. They were ignored. Files
+  that are read with one of them, or into a column `_corrupt_record`, are read
+  [as in Spark](docs/sql-data-sources.md#json). `from_json` and `schema_of_json` take them too.
+
+- A `schema` argument of `read_json`, `read_csv` and `read_files`, as in
+  `read_json('a.json', schema => 'id BIGINT, tags ARRAY<STRING>')`.
+
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that
   the planner must keep together.

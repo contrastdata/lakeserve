@@ -73,6 +73,17 @@ impl TextSource {
         self
     }
 
+    /// Opens files for a source that reads their text in another way.
+    pub(crate) fn into_opener(
+        mut self,
+        batch_size: Option<usize>,
+        compression: FileCompressionType,
+        object_store: Arc<dyn ObjectStore>,
+    ) -> TextOpener {
+        self.batch_size = batch_size;
+        TextOpener::new(Arc::new(self), compression, object_store)
+    }
+
     fn open<R: Read>(&self, reader: R) -> Result<text::reader::Reader<R>> {
         Ok(self.builder()?.build(reader)?)
     }

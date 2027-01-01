@@ -12,8 +12,7 @@ use datafusion_expr_common::signature::Volatility;
 
 use crate::functions_utils::make_scalar_function;
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, find_option_ignore_case, has_variant, nullable,
-    parse_ddl_schema,
+    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, nullable, parse_ddl_schema,
 };
 use crate::scalar::xml::xml_reader::{XmlFormat, read_xml};
 
@@ -173,14 +172,13 @@ fn spark_from_xml_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
         session_timezone,
         SchemaReader::Xml,
     )?);
-    let timezone = options.and_then(|options| find_option_ignore_case(options, "timeZone"));
+    let text_options = TextOptions::from_map(options);
     read_xml(
         as_string_array(documents)?.iter(),
         &data_type,
         &XmlFormat::try_new(options)?,
-        &TextFormats::try_new(options, timezone.as_deref().unwrap_or(session_timezone))?
-            .or_date_format("yyyy-MM-dd"),
-        &ReadMode::try_new(options, SparkFromXml::FROM_XML_NAME)?,
+        &TextFormats::try_new(&text_options, session_timezone)?.or_date_format("yyyy-MM-dd"),
+        &ReadMode::try_new(&text_options, SparkFromXml::FROM_XML_NAME)?,
     )
 }
 

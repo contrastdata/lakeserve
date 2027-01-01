@@ -17,11 +17,9 @@ use lakeserve_sql_analyzer::parser as lakeserve_parser;
 use crate::functions_nested_utils::*;
 use crate::functions_utils::make_scalar_function;
 use crate::scalar::csv::csv_reader::{CsvFormat, read_csv};
-use crate::scalar::csv::options::{
-    CsvFunction, find_option, reject_null_entries, validate_options,
-};
+use crate::scalar::csv::options::{CsvFunction, reject_null_entries, validate_options};
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, schema_literal, spec_to_arrow_data_type,
+    ReadMode, SchemaReader, TextFormats, TextOptions, schema_literal, spec_to_arrow_data_type,
 };
 
 const DEFAULT_SESSION_TIMEZONE: &str = "UTC";
@@ -150,13 +148,13 @@ fn spark_from_csv_inner(args: &[ArrayRef], session_timezone: &str) -> Result<Arr
     if let Some(options) = options {
         validate_options(options, CsvFunction::From)?;
     }
-    let timezone = options.and_then(|options| find_option(options, "timeZone"));
+    let text_options = TextOptions::from_map(options);
     read_csv(
         lines.iter(),
         &data_type,
         &CsvFormat::try_new(options)?,
-        &TextFormats::try_new(options, timezone.unwrap_or(session_timezone))?,
-        &ReadMode::try_new(options, SparkFromCSV::FROM_CSV_NAME)?,
+        &TextFormats::try_new(&text_options, session_timezone)?,
+        &ReadMode::try_new(&text_options, SparkFromCSV::FROM_CSV_NAME)?,
     )
 }
 

@@ -8,32 +8,69 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{Result, exec_err};
+use datafusion::arrow::datatypes::{DataType, Fields};
+use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
 use lakeserve_common_datafusion::display::spark_f64_to_string;
 
 use crate::scalar::text_columns::{Column, Struct, push_other};
-use crate::scalar::text_format::{ReadMode, TextFormats, is_java_blank, parse_decimal};
+use crate::scalar::text_format::{
+    ReadMode, TextFormats, TextOptions, is_java_blank, parse_decimal,
+};
 
 /// Jackson's `StreamReadConstraints`.
 const MAX_DEPTH: usize = 1000;
 const MAX_NUMBER_LEN: usize = 1000;
 
 /// The text is not JSON.
-struct Malformed;
+pub(super) struct Malformed;
 
-type Scanned<T> = std::result::Result<T, Malformed>;
+pub(super) type Scanned<T> = std::result::Result<T, Malformed>;
+
+/// What is read besides JSON, by the options of the same names, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Syntax {
+    comments: bool,
+    unquoted_field_names: bool,
+    single_quotes: bool,
+    numeric_leading_zeros: bool,
+    backslash_escaping_any_character: bool,
+    unquoted_control_chars: bool,
+    non_numeric_numbers: bool,
+    /// Whether a field of type STRING takes a value of another type as it is written, which Spark
+    /// does for files. Otherwise the value is written again.
+    pub(super) exact: bool,
+}
+
+impl Syntax {
+    pub(super) fn try_new(options: &TextOptions) -> Result<Self> {
+        Ok(Self {
+            comments: options.flag("allowComments", false)?,
+            unquoted_field_names: options.flag("allowUnquotedFieldNames", false)?,
+            single_quotes: options.flag("allowSingleQuotes", true)?,
+            numeric_leading_zeros: options.flag("allowNumericLeadingZeros", false)?,
+            backslash_escaping_any_character: options
+                .flag("allowBackslashEscapingAnyCharacter", false)?,
+            unquoted_control_chars: options.flag("allowUnquotedControlChars", false)?,
+            non_numeric_numbers: options.flag("allowNonNumericNumbers", true)?,
+            exact: false,
+        })
+    }
+
+    fn is_quote(self, byte: u8) -> bool {
+        byte == b'"' || byte == b'\'' && self.single_quotes
+    }
+}
 
 /// A string without its quotes.
 #[derive(Clone, Copy)]
-struct Text<'a> {
+pub(super) struct Text<'a> {
     raw: &'a str,
     escaped: bool,
 }
 
 /// A scalar, or the start of an object or array whose content is still to be read.
 #[derive(Clone, Copy)]
-enum Token<'a> {
+pub(super) enum Token<'a> {
     Object,
     Array,
     String(Text<'a>),
@@ -45,21 +82,37 @@ enum Token<'a> {
     Null,
 }
 
-struct Scanner<'a> {
+pub(super) struct Scanner<'a> {
     text: &'a str,
+    syntax: Syntax,
     at: usize,
+    /// Where the last token starts.
+    token_at: usize,
     depth: usize,
     /// Whether a value did not have the type of its field.
     mismatch: bool,
 }
 
 impl<'a> Scanner<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(super) fn new(text: &'a str, syntax: Syntax) -> Self {
         Self {
             text,
+            syntax,
             at: 0,
+            token_at: 0,
             depth: 0,
             mismatch: false,
+        }
+    }
+
+    /// The error of a function that only takes JSON.
+    pub(super) fn error(&self, function: &str) -> DataFusionError {
+        match self.depth > MAX_DEPTH {
+            true => exec_datafusion_err!("the JSON nests more than {MAX_DEPTH} levels"),
+            false => exec_datafusion_err!(
+                "`{function}` cannot read the JSON at character {}",
+                self.text[..self.at.min(self.text.len())].chars().count()
+            ),
         }
     }
 
@@ -68,30 +121,51 @@ impl<'a> Scanner<'a> {
         self.text.as_bytes().get(self.at).copied()
     }
 
-    /// The next byte that is not whitespace.
+    /// The next byte that is not whitespace or of a comment.
     #[inline]
     fn next_byte(&mut self) -> Scanned<u8> {
         while let Some(byte) = self.peek() {
             self.at += 1;
-            if !matches!(byte, b' ' | b'\n' | b'\r' | b'\t') {
+            if byte == b'/' && self.syntax.comments {
+                self.comment()?;
+            } else if !matches!(byte, b' ' | b'\n' | b'\r' | b'\t') {
                 return Ok(byte);
             }
         }
         Err(Malformed)
     }
 
-    fn value(&mut self) -> Scanned<Token<'a>> {
+    /// Skips a comment of Java or C++ after its first slash.
+    fn comment(&mut self) -> Scanned<()> {
+        let rest = &self.text.as_bytes()[self.at..];
+        let length = match rest.first() {
+            Some(b'*') => rest[1..]
+                .windows(2)
+                .position(|bytes| bytes == b"*/")
+                .map(|end| end + 3),
+            Some(b'/') => {
+                let end = rest.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+                Some(end.unwrap_or(rest.len()))
+            }
+            _ => None,
+        };
+        self.at += length.ok_or(Malformed)?;
+        Ok(())
+    }
+
+    pub(super) fn value(&mut self) -> Scanned<Token<'a>> {
         let first = self.next_byte()?;
         self.value_after(first)
     }
 
     #[inline]
     fn value_after(&mut self, first: u8) -> Scanned<Token<'a>> {
+        self.token_at = self.at - 1;
         match first {
-            b'"' | b'\'' => Ok(Token::String(self.string(first)?)),
+            quote if self.syntax.is_quote(quote) => Ok(Token::String(self.string(quote)?)),
             b'0'..=b'9' => self.number(self.at - 1),
             b'-' => match self.peek() {
-                Some(b'I') => self
+                Some(b'I') if self.syntax.non_numeric_numbers => self
                     .infinity()
                     .map(|()| Token::NonFinite(f64::NEG_INFINITY)),
                 _ => self.number(self.at - 1),
@@ -101,6 +175,7 @@ impl<'a> Scanner<'a> {
             b't' => self.keyword("rue", Token::Boolean(true)),
             b'f' => self.keyword("alse", Token::Boolean(false)),
             b'n' => self.keyword("ull", Token::Null),
+            _ if !self.syntax.non_numeric_numbers => Err(Malformed),
             b'N' => self.keyword("aN", Token::NonFinite(f64::NAN)),
             b'I' => self.keyword("nfinity", Token::NonFinite(f64::INFINITY)),
             b'+' => self.infinity().map(|()| Token::NonFinite(f64::INFINITY)),
@@ -152,9 +227,10 @@ impl<'a> Scanner<'a> {
                         }
                         self.at += 5;
                     }
+                    _ if self.syntax.backslash_escaping_any_character => self.at += 1,
                     _ => return Err(Malformed),
                 }
-            } else if byte < b' ' {
+            } else if byte < b' ' && !self.syntax.unquoted_control_chars {
                 return Err(Malformed);
             }
         }
@@ -175,7 +251,8 @@ impl<'a> Scanner<'a> {
         }
         let whole = self.at;
         let digits = self.digits();
-        if digits == 0 || digits > 1 && self.text.as_bytes()[whole] == b'0' {
+        let leading_zero = digits > 1 && self.text.as_bytes()[whole] == b'0';
+        if digits == 0 || leading_zero && !self.syntax.numeric_leading_zeros {
             return Err(Malformed);
         }
         let mut integer = true;
@@ -209,7 +286,7 @@ impl<'a> Scanner<'a> {
 
     /// The key of the next member of an object, or `None` at its end. The colon is read too.
     #[inline]
-    fn key(&mut self, first: bool) -> Scanned<Option<Text<'a>>> {
+    pub(super) fn key(&mut self, first: bool) -> Scanned<Option<Text<'a>>> {
         let mut byte = self.next_byte()?;
         if byte == b'}' {
             self.depth -= 1;
@@ -221,19 +298,38 @@ impl<'a> Scanner<'a> {
             }
             byte = self.next_byte()?;
         }
-        if !matches!(byte, b'"' | b'\'') {
-            return Err(Malformed);
-        }
-        let key = self.string(byte)?;
+        let key = match byte {
+            quote if self.syntax.is_quote(quote) => self.string(quote)?,
+            _ if self.syntax.unquoted_field_names => self.unquoted_name()?,
+            _ => return Err(Malformed),
+        };
         match self.next_byte()? {
             b':' => Ok(Some(key)),
             _ => Err(Malformed),
         }
     }
 
+    /// A name without quotes, whose first byte is read already.
+    fn unquoted_name(&mut self) -> Scanned<Text<'a>> {
+        let rest = &self.text[self.at - 1..];
+        let end = rest.find(|c: char| {
+            let named = matches!(c, '_' | '$' | '@' | '#' | '*' | '+' | '-');
+            c.is_ascii() && !c.is_ascii_alphanumeric() && !named
+        });
+        let raw = &rest[..end.unwrap_or(rest.len())];
+        if raw.is_empty() {
+            return Err(Malformed);
+        }
+        self.at += raw.len() - 1;
+        Ok(Text {
+            raw,
+            escaped: false,
+        })
+    }
+
     /// The next element of an array, or `None` at its end.
     #[inline]
-    fn element(&mut self, first: bool) -> Scanned<Option<Token<'a>>> {
+    pub(super) fn element(&mut self, first: bool) -> Scanned<Option<Token<'a>>> {
         let mut byte = self.next_byte()?;
         if byte == b']' {
             self.depth -= 1;
@@ -300,7 +396,17 @@ impl<'a> Scanner<'a> {
                 out.push(b']');
             }
             Token::String(text) => write_quoted(text, out),
-            Token::Integer(text) => out.extend_from_slice(text.as_bytes()),
+            Token::Integer(text) => {
+                let digits = text.trim_start_matches('-');
+                let number = digits.trim_start_matches('0');
+                if number.len() < digits.len() && digits.len() > 1 {
+                    // Jackson drops leading zeros.
+                    out.extend_from_slice(&text.as_bytes()[..text.len() - digits.len()]);
+                    out.extend_from_slice(if number.is_empty() { "0" } else { number }.as_bytes());
+                } else {
+                    out.extend_from_slice(text.as_bytes());
+                }
+            }
             Token::Float(text) => {
                 let value = text.parse().unwrap_or(f64::NAN);
                 write_float(value, out);
@@ -397,7 +503,7 @@ impl Text<'_> {
     }
 
     /// Calls `f` with the text without escapes.
-    fn with<T>(&self, f: impl FnOnce(&str) -> T) -> T {
+    pub(super) fn with<T>(&self, f: impl FnOnce(&str) -> T) -> T {
         if !self.escaped {
             return f(self.raw);
         }
@@ -464,6 +570,11 @@ impl Column {
             (Self::String(column), token) => {
                 match token {
                     Token::String(text) => text.decode(&mut column.data),
+                    token if json.syntax.exact => {
+                        let start = json.token_at;
+                        json.skip(token)?;
+                        column.data.extend(&json.text.as_bytes()[start..json.at]);
+                    }
                     token => json.copy(token, &mut column.data)?,
                 }
                 column.end(true);
@@ -481,13 +592,13 @@ impl Column {
             (Self::Float64(column), token) => match token {
                 Token::Integer(text) | Token::Float(text) => column.push(text.parse().ok()),
                 Token::NonFinite(value) => column.push(Some(value)),
-                Token::String(text) => column.push(non_finite(text)),
+                Token::String(text) => column.push(json.non_finite(text)),
                 other => json.skip(other).map(|()| false)?,
             },
             (Self::Float32(column), token) => match token {
                 Token::Integer(text) | Token::Float(text) => column.push(text.parse().ok()),
                 Token::NonFinite(value) => column.push(Some(value as f32)),
-                Token::String(text) => column.push(non_finite(text).map(|value| value as f32)),
+                Token::String(text) => column.push(json.non_finite(text).map(|value| value as f32)),
                 other => json.skip(other).map(|()| false)?,
             },
             (Self::Decimal(column, precision, scale), token) => match token {
@@ -602,20 +713,35 @@ impl Column {
     }
 }
 
-/// The numbers that Spark also reads from a string.
-fn non_finite(text: Text) -> Option<f64> {
-    match text.raw {
-        "NaN" => Some(f64::NAN),
-        "Infinity" | "+Infinity" | "+INF" => Some(f64::INFINITY),
-        "-Infinity" | "-INF" => Some(f64::NEG_INFINITY),
-        _ => None,
+impl Scanner<'_> {
+    /// The numbers that Spark also reads from a string.
+    fn non_finite(&self, text: Text) -> Option<f64> {
+        match text.raw {
+            _ if !self.syntax.non_numeric_numbers => None,
+            "NaN" => Some(f64::NAN),
+            "Infinity" | "+Infinity" | "+INF" => Some(f64::INFINITY),
+            "-Infinity" | "-INF" => Some(f64::NEG_INFINITY),
+            _ => None,
+        }
     }
+}
+
+/// Whether there is nothing to read in a text.
+pub(super) fn is_blank(text: &str) -> bool {
+    text.bytes().all(|byte| byte <= b' ')
+}
+
+pub(super) fn malformed(text: &str) -> DataFusionError {
+    exec_datafusion_err!(
+        "[MALFORMED_RECORD_IN_PARSING] Malformed records are detected in record parsing: {text}. Parse Mode: FAILFAST."
+    )
 }
 
 /// Reads each row as a value of `data_type`, which is a struct, list or map.
 pub(super) fn read_json<'a>(
     rows: impl ExactSizeIterator<Item = Option<&'a str>>,
     data_type: &DataType,
+    syntax: Syntax,
     formats: &TextFormats,
     mode: &ReadMode,
 ) -> Result<ArrayRef> {
@@ -625,11 +751,11 @@ pub(super) fn read_json<'a>(
     }
     for (row, text) in rows.enumerate() {
         // Spark reads a blank string as NULL.
-        let Some(text) = text.filter(|text| text.bytes().any(|byte| byte > b' ')) else {
+        let Some(text) = text.filter(|text| !is_blank(text)) else {
             column.append_null();
             continue;
         };
-        let mut json = Scanner::new(text);
+        let mut json = Scanner::new(text, syntax);
         let matches = json
             .value()
             .and_then(|token| read_root(&mut column, &mut json, token, formats));
@@ -642,9 +768,7 @@ pub(super) fn read_json<'a>(
             continue;
         }
         if mode.fail_fast {
-            return exec_err!(
-                "[MALFORMED_RECORD_IN_PARSING] Malformed records are detected in record parsing: {text}. Parse Mode: FAILFAST."
-            );
+            return Err(malformed(text));
         }
         if !matches!(matches, Ok(true)) {
             column.truncate(row);
@@ -658,6 +782,66 @@ pub(super) fn read_json<'a>(
         }
     }
     column.finish()
+}
+
+/// Reads the rows of each text of a file: one for an object, and one for each element of an array.
+pub(super) fn read_rows<'a>(
+    texts: impl ExactSizeIterator<Item = &'a str>,
+    fields: &Fields,
+    syntax: Syntax,
+    formats: &TextFormats,
+    mode: &ReadMode,
+) -> Result<ArrayRef> {
+    let mut column = Column::try_new(&DataType::Struct(fields.clone()), texts.len())?;
+    if let Column::Struct(root) = &mut column {
+        root.set_corrupt_record(&mode.corrupt_record)?;
+    }
+    for text in texts.filter(|text| !is_blank(text)) {
+        let start = column.len();
+        let mut json = Scanner::new(text, syntax);
+        let json_rows = read_elements(&mut column, &mut json, formats);
+        if json_rows.is_ok() && !json.mismatch {
+            continue;
+        }
+        if mode.fail_fast {
+            return Err(malformed(text));
+        }
+        if mode.drop || json_rows.is_err() {
+            column.truncate(start);
+        }
+        if let Column::Struct(root) = &mut column
+            && !mode.drop
+        {
+            if json_rows.is_err() {
+                root.append(true);
+            }
+            for row in start..root.valid.len() {
+                root.write_corrupt_record(row, text);
+            }
+        }
+    }
+    column.finish()
+}
+
+fn read_elements(column: &mut Column, json: &mut Scanner, formats: &TextFormats) -> Scanned<()> {
+    let root = json.value()?;
+    match root {
+        Token::Object => {
+            column.read(json, root, formats)?;
+        }
+        Token::Array => {
+            let mut first = true;
+            while let Some(element) = json.element(first)? {
+                first = false;
+                let Token::Object = element else {
+                    return Err(Malformed);
+                };
+                column.read(json, element, formats)?;
+            }
+        }
+        _ => return Err(Malformed),
+    }
+    Ok(())
 }
 
 fn read_root<'a>(

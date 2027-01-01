@@ -19,7 +19,7 @@ You can also use `CREATE TABLE ... USING <format> OPTIONS (...)`. Pass options w
 snake_case alias.
 
 > **Unknown and unsupported option keys are silently ignored.** This includes keys listed as Not
-> implemented, misspelled keys and Spark options Lakeserve lacks (such as JSON `multiLine` or CSV
+> implemented, misspelled keys and Spark options Lakeserve lacks (such as JSON `locale` or CSV
 > `dateFormat`). The read uses the default behaviour. An invalid value for an implemented option
 > is an error.
 
@@ -42,7 +42,8 @@ glob, on the local file system or S3 (see [where files are read from](#where-fil
   (`events.csv.gz` is CSV). A path without one of these, such as a directory, needs
   `read_files(path, format => '...')`.
 - Each further string argument is another path. Named arguments (`key => value`) are the format's
-  read options below, with constant values.
+  read options below, with constant values, and `schema => 'id INT, name STRING'` gives the columns
+  instead of reading them from the files.
 - Unlike ``<format>.`path` `` and `spark.read`, the functions and quoted paths read CSV with
   `header` and `inferSchema` on, unless their arguments say otherwise.
 - `read_iceberg(path)` reads the Iceberg table at `path`, as `spark.read.format("iceberg")` does.
@@ -53,7 +54,7 @@ glob, on the local file system or S3 (see [where files are read from](#where-fil
 |---|---|---|---|
 | `parquet` | Yes | Yes | Stable |
 | `csv` | Yes | Yes | Stable |
-| `json` | Yes, newline-delimited only | Yes, newline-delimited | Experimental |
+| `json` | Yes | Yes, newline-delimited | Experimental |
 | `text` | Yes | Yes | Stable |
 | `binaryFile` | Yes | No (error) | Stable |
 | `avro` | No (error) | No (error) | Not implemented |
@@ -296,8 +297,13 @@ These options are accepted and ignored.
 
 ## JSON
 
-Reads and writes newline-delimited JSON, one object per line. Multi-line documents are not
-supported. A malformed line fails the read. Compressed files are recognized as for CSV.
+Reads and writes newline-delimited JSON, one object per line. Compressed files are recognized as
+for CSV.
+
+Without options, a malformed line fails the read. With any of the options from `mode` on in the
+table below, or a column `_corrupt_record` in the schema, files are read as Spark reads them: a
+line with an array has a row for each element, and the `mode` says what becomes of a malformed
+line. Set `mode` to `PERMISSIVE` to read on past such lines.
 
 ### Read options
 
@@ -306,6 +312,25 @@ supported. A malformed line fails the read. Compressed files are recognized as f
 | `schemaInferMaxRecords` (`schema_infer_max_records`) | `1000` | Number of lines read to infer the schema, across the sampled files. | Stable |
 | `dropFieldIfAllNull` (`drop_field_if_all_null`) | `false` | Drops fields whose values are all null or empty arrays from the inferred schema. | Stable |
 | `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Stable |
+| `mode` | none | For malformed rows, and values that are not of the type of their column. `PERMISSIVE` reads them as NULL, `DROPMALFORMED` leaves the row out, `FAILFAST` fails. | Experimental |
+| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | `_corrupt_record` | The column for the text of such rows, if the schema has it. An inferred schema has it when the sampled lines need it. | Experimental |
+| `multiLine` (`multi_line`) | `false` | Reads each file as one document: an object, or an array with an object for each row. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | `\n`, `\r` or `\r\n` | The ASCII character that ends a line. | Experimental |
+| `primitivesAsString` (`primitives_as_string`) | `false` | Infers numbers and booleans as strings. | Experimental |
+| `prefersDecimal` (`prefers_decimal`) | `false` | Infers numbers with a decimal point, and strings that are numbers, as decimals. | Experimental |
+| `inferTimestamp` (`infer_timestamp`) | `false` | Infers strings that are timestamps as such. | Experimental |
+| `dateFormat` (`date_format`) | as in a cast | Date pattern. | Experimental |
+| `timestampFormat` (`timestamp_format`) | as in a cast | Timestamp pattern. | Experimental |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | as in a cast | Pattern of timestamps without time zone. | Experimental |
+| `timeZone` (`time_zone`) | of the session | The time zone of timestamps that do not name one. | Experimental |
+| `allowComments` (`allow_comments`) | `false` | Allows Java and C++ comments. | Experimental |
+| `allowUnquotedFieldNames` (`allow_unquoted_field_names`) | `false` | Allows unquoted field names. | Experimental |
+| `allowSingleQuotes` (`allow_single_quotes`) | `true` | Allows single quotes. | Experimental |
+| `allowNumericLeadingZeros` (`allow_numeric_leading_zeros`) | `false` | Allows leading zeros in numbers. | Experimental |
+| `allowBackslashEscapingAnyCharacter` (`allow_backslash_escaping_any_character`) | `false` | Allows a backslash before any character. | Experimental |
+| `allowUnquotedControlChars` (`allow_unquoted_control_chars`) | `false` | Allows unescaped control characters in strings. | Experimental |
+| `allowNonNumericNumbers` (`allow_non_numeric_numbers`) | `true` | Allows `NaN` and `Infinity` tokens. | Experimental |
+| `encoding` | `UTF-8` | Character set of the files. Any other than UTF-8 is an error. | Experimental |
 
 ### Write options
 
@@ -320,26 +345,14 @@ These options are accepted and ignored.
 | Property | Scope | Meaning in Spark | Status |
 |---|---|---|---|
 | `compression` (`codec`) | Read | Ignored: each file's extension gives its compression. Any value is accepted, where Spark rejects unknown codecs. | Not implemented |
-| `multiLine` (`multi_line`) | Read | Reads one JSON document per file, spanning lines. | Not implemented |
-| `mode` | Read | Handling of malformed records. Malformed lines always fail the read. | Not implemented |
-| `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | Read | Column that receives malformed records. | Not implemented |
-| `primitivesAsString` (`primitives_as_string`) | Read | Infers every primitive value as a string. | Not implemented |
-| `prefersDecimal` (`prefers_decimal`) | Read | Infers floating-point values as decimals. | Not implemented |
-| `allowComments` (`allow_comments`) | Read | Allows Java and C++ comments. | Not implemented |
-| `allowUnquotedFieldNames` (`allow_unquoted_field_names`) | Read | Allows unquoted field names. | Not implemented |
-| `allowSingleQuotes` (`allow_single_quotes`) | Read | Allows single quotes. | Not implemented |
-| `allowNumericLeadingZeros` (`allow_numeric_leading_zeros`) | Read | Allows leading zeros in numbers. | Not implemented |
-| `allowBackslashEscapingAnyCharacter` (`allow_backslash_escaping_any_character`) | Read | Allows a backslash before any character. | Not implemented |
-| `allowUnquotedControlChars` (`allow_unquoted_control_chars`) | Read | Allows unescaped control characters in strings. | Not implemented |
-| `allowNonNumericNumbers` (`allow_non_numeric_numbers`) | Read | Allows `NaN` and `Infinity` tokens. | Not implemented |
-| `dateFormat` (`date_format`) | Read, write | Date pattern. | Not implemented |
-| `timestampFormat` (`timestamp_format`) | Read, write | Timestamp pattern. | Not implemented |
-| `timestampNTZFormat` (`timestamp_ntz_format`) | Read, write | Timestamp without time zone pattern. | Not implemented |
-| `timeZone` (`time_zone`) | Read, write | Time zone for timestamps. | Not implemented |
+| `dateFormat` (`date_format`) | Write | Date pattern. | Not implemented |
+| `timestampFormat` (`timestamp_format`) | Write | Timestamp pattern. | Not implemented |
+| `timestampNTZFormat` (`timestamp_ntz_format`) | Write | Timestamp without time zone pattern. | Not implemented |
+| `timeZone` (`time_zone`) | Write | Time zone for timestamps. | Not implemented |
 | `locale` | Read | Locale for dates and timestamps. | Not implemented |
 | `enableDateTimeParsingFallback` (`enable_date_time_parsing_fallback`) | Read | Legacy date and timestamp parsing. | Not implemented |
-| `encoding` | Read, write | Character set of the files. | Not implemented |
-| `lineSep` (`line_sep`, `terminator`) | Read, write | Line separator. | Not implemented |
+| `encoding` | Write | Character set of the files. | Not implemented |
+| `lineSep` (`line_sep`, `terminator`) | Write | Line separator. | Not implemented |
 | `samplingRatio` (`sampling_ratio`) | Read | Fraction of records used for inference. | Not implemented |
 | `ignoreNullFields` (`ignore_null_fields`) | Write | Leaves null fields out of written objects. | Not implemented |
 | `useUnsafeRow` (`use_unsafe_row`) | Read | Spark-internal row representation. | Not implemented |

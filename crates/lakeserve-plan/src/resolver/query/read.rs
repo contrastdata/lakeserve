@@ -26,6 +26,8 @@ use lakeserve_source::datasource::{DataSourceRegistry, FileSample, OptionLayer, 
 use lakeserve_source::lakerelation::{
     LakeRelationAccess, LakeRelationResolution, LakeRelationTimeTravel,
 };
+use lakeserve_sql_analyzer::data_type::from_ast_data_type;
+use lakeserve_sql_analyzer::parser::parse_data_type;
 use rand::{RngExt, rng};
 
 use super::recursion::invalid_recursive_cte;
@@ -727,8 +729,8 @@ impl PlanResolver<'_> {
 
     /// A read of the files that the string arguments of the table function `function_name` name,
     /// such as `read_parquet('data/*.parquet')`, in `format`, or else the format that the
-    /// `format` argument or the first path's extension names. The other named arguments are the
-    /// data source's options; CSV reads the first line as the header and infers the column types
+    /// `format` argument or the first path's extension names. The `schema` argument has the columns,
+    /// such as `'a INT, b STRING'`. The other named arguments are the data source's options; CSV reads the first line as the header and infers the column types
     /// unless they say otherwise, and a `.tsv` file is read as CSV separated by tabs.
     async fn resolve_query_read_files(
         &self,
@@ -757,6 +759,7 @@ impl PlanResolver<'_> {
         }
         let extension = file_format_of_path(first);
         let mut format = format.map(str::to_string);
+        let mut schema = None;
         let mut options: Vec<(String, String)> = Vec::new();
         for (name, value) in named_arguments {
             let name = String::from(name);
@@ -770,6 +773,11 @@ impl PlanResolver<'_> {
                     )));
                 }
                 format = Some(value.to_ascii_lowercase());
+            } else if name.eq_ignore_ascii_case("schema") {
+                // The names and types of columns, or a struct of them.
+                let columns = parse_data_type(&value)
+                    .or_else(|_| parse_data_type(&format!("STRUCT<{value}>")))?;
+                schema = Some(from_ast_data_type(columns)?.into_schema("value", true));
             } else {
                 options.push((name, value));
             }
@@ -801,7 +809,7 @@ impl PlanResolver<'_> {
         }
         let source = spec::ReadDataSource {
             format: Some(format),
-            schema: None,
+            schema,
             options,
             paths,
             predicates: vec![],

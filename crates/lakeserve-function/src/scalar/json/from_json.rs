@@ -19,10 +19,10 @@ use serde_json::Value;
 
 use crate::functions_nested_utils::*;
 use crate::functions_utils::make_scalar_function;
-use crate::scalar::json::json_reader::read_json;
+use crate::scalar::json::json_reader::{Syntax, read_json};
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, has_variant, nullable, parse_ddl_schema, schema_literal,
-    spec_to_arrow_data_type,
+    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, nullable, parse_ddl_schema,
+    schema_literal, spec_to_arrow_data_type,
 };
 
 /// Spark's `from_json`: parses a column of JSON strings with a schema into a Struct, Array,
@@ -32,8 +32,9 @@ use crate::scalar::text_format::{
 /// - The first input is a `StringArray` containing JSON-formatted values.
 /// - The second input is a schema specifying the target type, either as a DDL string
 ///   (e.g., "a INT, b DOUBLE") or as a typed literal (Struct/Map/List).
-/// - Optionally, a third input as a `MapArray` containing parsing options
-///   (timestampFormat, timestampNTZFormat, dateFormat, mode, columnNameOfCorruptRecord).
+/// - Optionally, a third input as a `MapArray` containing parsing options (timestampFormat,
+///   timestampNTZFormat, dateFormat, timeZone, mode, columnNameOfCorruptRecord and those of
+///   [`Syntax`]).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkFromJson {
     session_timezone: Arc<str>,
@@ -145,12 +146,14 @@ fn from_json_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef
             );
         }
     };
-    let formats = TextFormats::try_new(options, session_timezone)?;
-    let mode = ReadMode::try_new(options, SparkFromJson::FROM_JSON_NAME)?;
+    let options = TextOptions::from_map(options);
+    let formats = TextFormats::try_new(&options, session_timezone)?;
+    let mode = ReadMode::try_new(&options, SparkFromJson::FROM_JSON_NAME)?;
+    let syntax = Syntax::try_new(&options)?;
     let data_type = value_type(schema, session_timezone)?;
     match &data_type {
         DataType::Struct(_) | DataType::Map(_, _) | DataType::List(_) => {
-            read_json(rows.iter(), &data_type, &formats, &mode)
+            read_json(rows.iter(), &data_type, syntax, &formats, &mode)
         }
         other => exec_err!(
             "`{}` function doesn't support target schema type {other}",

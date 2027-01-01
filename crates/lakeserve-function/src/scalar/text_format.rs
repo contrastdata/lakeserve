@@ -3,7 +3,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, MapArray, StringArray};
+use datafusion::arrow::array::{Array, MapArray, StringArray, StructArray};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, plan_err};
 use lakeserve_common::spec::{
@@ -274,32 +274,94 @@ pub(crate) fn nullable(data_type: &DataType) -> DataType {
     }
 }
 
+/// The options of a reader, whose names are looked up without regard to case as in Spark.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct TextOptions(Vec<(String, String)>);
+
+impl TextOptions {
+    pub(crate) fn new(options: Vec<(String, String)>) -> Self {
+        Self(options)
+    }
+
+    /// The options in the first row of the argument of a function. One that is NULL counts as
+    /// absent.
+    pub(crate) fn from_map(options: Option<&MapArray>) -> Self {
+        let options = options.filter(|options| !options.is_empty());
+        let entries = options.map(|options| options.value(0));
+        let strings = |entries: &StructArray, name| {
+            let column = entries.column_by_name(name)?;
+            column.as_any().downcast_ref::<StringArray>().cloned()
+        };
+        let columns = entries.and_then(|entries| {
+            let keys = strings(&entries, ARROW_MAP_KEY_FIELD_NAME)?;
+            Some((keys, strings(&entries, ARROW_MAP_VALUE_FIELD_NAME)?))
+        });
+        let Some((keys, values)) = columns else {
+            return Self::default();
+        };
+        let entries = keys.iter().zip(values.iter());
+        let entries = entries.filter_map(|(key, value)| Some((key?.into(), value?.into())));
+        Self(entries.collect())
+    }
+
+    pub(crate) fn entries(&self) -> &[(String, String)] {
+        &self.0
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        let mut options = self.0.iter();
+        options
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// An option that is `true` or `false`.
+    pub(crate) fn flag(&self, key: &str, default: bool) -> Result<bool> {
+        match self.get(key).map(str::to_ascii_lowercase).as_deref() {
+            None => Ok(default),
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            Some(value) => exec_err!("Invalid boolean value `{value}` for option `{key}`"),
+        }
+    }
+}
+
 /// How to treat a row that is malformed or has a value of another type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReadMode {
     /// Fail, rather than return NULL.
     pub(crate) fail_fast: bool,
+    /// Leave the row out. Only files can be read so, as a function returns a value for each row.
+    pub(crate) drop: bool,
     /// The name of the field that takes the text of the row.
     pub(crate) corrupt_record: String,
 }
 
 impl ReadMode {
-    pub(crate) fn try_new(options: Option<&MapArray>, function: &str) -> Result<Self> {
-        let option = |key| options.and_then(|options| find_option_ignore_case(options, key));
-        let mode = option("mode").map(|mode| mode.to_uppercase());
-        Ok(Self {
-            fail_fast: match mode.as_deref() {
-                None | Some("PERMISSIVE") => false,
-                Some("FAILFAST") => true,
-                Some(other) => {
-                    return exec_err!(
-                        "`{function}` function doesn't support the {other} mode. Acceptable modes are PERMISSIVE and FAILFAST."
-                    );
-                }
-            },
-            corrupt_record: option("columnNameOfCorruptRecord")
-                .unwrap_or_else(|| "_corrupt_record".to_string()),
-        })
+    pub(crate) const DEFAULT_CORRUPT_RECORD: &'static str = "_corrupt_record";
+
+    /// The mode of a function.
+    pub(crate) fn try_new(options: &TextOptions, function: &str) -> Result<Self> {
+        let mode = Self::of_files(options);
+        match options.get("mode").map(str::to_uppercase).as_deref() {
+            None | Some("PERMISSIVE" | "FAILFAST") => Ok(mode),
+            Some(other) => exec_err!(
+                "`{function}` function doesn't support the {other} mode. Acceptable modes are PERMISSIVE and FAILFAST."
+            ),
+        }
+    }
+
+    /// The mode of a read of files. As in Spark, any other word means `PERMISSIVE`.
+    pub(crate) fn of_files(options: &TextOptions) -> Self {
+        let mode = options.get("mode").unwrap_or_default();
+        Self {
+            fail_fast: mode.eq_ignore_ascii_case("FAILFAST"),
+            drop: mode.eq_ignore_ascii_case("DROPMALFORMED"),
+            corrupt_record: options
+                .get("columnNameOfCorruptRecord")
+                .unwrap_or(Self::DEFAULT_CORRUPT_RECORD)
+                .to_string(),
+        }
     }
 }
 
@@ -312,19 +374,19 @@ pub(crate) struct TextFormats {
 }
 
 impl TextFormats {
-    pub(crate) fn try_new(options: Option<&MapArray>, session_timezone: &str) -> Result<Self> {
+    /// The option `timeZone` takes the place of the session time zone.
+    pub(crate) fn try_new(options: &TextOptions, session_timezone: &str) -> Result<Self> {
         let format = |key| {
-            options
-                .and_then(|options| find_option_ignore_case(options, key))
-                .map(|pattern| DateTimeFormat::for_parsing(&pattern))
-                .transpose()
+            let pattern = options.get(key);
+            pattern.map(DateTimeFormat::for_parsing).transpose()
         };
+        let timezone = options.get("timeZone").unwrap_or(session_timezone);
         Ok(Self {
             date: format("dateFormat")?,
             timestamp: format("timestampFormat")?,
             timestamp_ntz: format("timestampNTZFormat")?,
             session: TimestampParser::Ltz {
-                default_timezone: session_timezone.to_string(),
+                default_timezone: timezone.to_string(),
             },
         })
     }

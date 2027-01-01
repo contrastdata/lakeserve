@@ -15,8 +15,7 @@ impl BuildPartialOptions<JsonReadPartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonReadPartialOptions> {
         Ok(JsonReadPartialOptions {
             schema_infer_max_records: self.schema_infer_max_rec,
-            drop_field_if_all_null: None,
-            path_glob_filter: None,
+            ..JsonReadPartialOptions::default()
         })
     }
 }
@@ -31,15 +30,70 @@ impl BuildPartialOptions<JsonWritePartialOptions> for JsonOptions {
 
 impl JsonReadOptions {
     pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
-        let JsonReadOptions {
-            schema_infer_max_records,
-            drop_field_if_all_null: _,
-            path_glob_filter: _,
-        } = self;
         Ok(JsonOptions {
-            schema_infer_max_rec: Some(schema_infer_max_records),
+            schema_infer_max_rec: Some(self.schema_infer_max_records),
             ..JsonOptions::default()
         })
+    }
+
+    /// The options that are set for how the text is read, by their names in Spark.
+    pub(super) fn text_options(&self) -> Vec<(String, String)> {
+        let JsonReadOptions {
+            schema_infer_max_records: _,
+            path_glob_filter: _,
+            drop_field_if_all_null,
+            time_zone,
+            primitives_as_string,
+            prefers_decimal,
+            infer_timestamp,
+            allow_comments,
+            allow_unquoted_field_names,
+            allow_single_quotes,
+            allow_numeric_leading_zeros,
+            allow_backslash_escaping_any_character,
+            allow_unquoted_control_chars,
+            allow_non_numeric_numbers,
+            mode,
+            column_name_of_corrupt_record,
+            date_format,
+            timestamp_format,
+            timestamp_ntz_format,
+            multi_line,
+            encoding,
+            line_sep,
+        } = self;
+        let mut options: Vec<_> = [
+            ("timeZone", time_zone),
+            ("primitivesAsString", primitives_as_string),
+            ("prefersDecimal", prefers_decimal),
+            ("inferTimestamp", infer_timestamp),
+            ("allowComments", allow_comments),
+            ("allowUnquotedFieldNames", allow_unquoted_field_names),
+            ("allowSingleQuotes", allow_single_quotes),
+            ("allowNumericLeadingZeros", allow_numeric_leading_zeros),
+            (
+                "allowBackslashEscapingAnyCharacter",
+                allow_backslash_escaping_any_character,
+            ),
+            ("allowUnquotedControlChars", allow_unquoted_control_chars),
+            ("allowNonNumericNumbers", allow_non_numeric_numbers),
+            ("mode", mode),
+            ("columnNameOfCorruptRecord", column_name_of_corrupt_record),
+            ("dateFormat", date_format),
+            ("timestampFormat", timestamp_format),
+            ("timestampNTZFormat", timestamp_ntz_format),
+            ("multiLine", multi_line),
+            ("encoding", encoding),
+            ("lineSep", line_sep),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
+        .collect();
+        // Without any of these, the schema does not need them for this one.
+        if *drop_field_if_all_null && !options.is_empty() {
+            options.push(("dropFieldIfAllNull".to_string(), "true".to_string()));
+        }
+        options
     }
 }
 

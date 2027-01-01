@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
+use lakeserve_function::scalar::json::JsonFileReader;
 use lakeserve_source::datasource::OptionLayer;
 
 use crate::listing::source::{FormatFactory, ListingDataSource};
@@ -11,6 +14,7 @@ use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 
 mod options;
 mod read;
+pub mod source;
 mod write;
 
 pub use read::JsonReadFormat;
@@ -31,7 +35,13 @@ impl FormatFactory for JsonFormatFactory {
 
     fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read> {
         let options = JsonReadOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
-        Ok(JsonReadFormat { options })
+        let execution = &ctx.config_options().execution;
+        let time_zone = execution.time_zone.as_ref().map_or("UTC", |tz| tz.as_str());
+        let reader = JsonFileReader::try_new(options.text_options(), Arc::from(time_zone))?;
+        Ok(JsonReadFormat {
+            options,
+            reader: Arc::new(reader),
+        })
     }
 
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {

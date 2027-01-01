@@ -66,6 +66,7 @@ mod tests {
     mod insert;
     mod insert_partition;
     mod joined_ranges;
+    mod json_file_options;
     mod kept_plans;
     mod lateral_joins;
     mod lateral_views;
