@@ -40,6 +40,16 @@ fn join_type_name(join_type: &str) -> String {
     join_type.to_lowercase().replace('_', "")
 }
 
+/// The columns of a table with `schema`. Without one it has those of its files.
+fn table_columns(schema: Option<sc::DataType>) -> SparkResult<Vec<spec::TableColumnDefinition>> {
+    let Some(schema) = schema else {
+        return Ok(vec![]);
+    };
+    let schema = spec::DataType::try_from(schema)?.into_schema(DEFAULT_FIELD_NAME, true);
+    let columns = schema.fields.into_iter();
+    Ok(columns.map(table_column_definition_from_field).collect())
+}
+
 fn table_column_definition_from_field(field: &Arc<spec::Field>) -> spec::TableColumnDefinition {
     use lakeserve_common_datafusion::catalog::SPARK_GENERATION_EXPRESSION_METADATA_KEY;
     use lakeserve_common_datafusion::column_features::ColumnFeatureKey;
@@ -1510,14 +1520,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     schema,
                     options,
                 } = x;
-                let schema = schema.required("create external table schema")?;
-                let schema: spec::DataType = schema.try_into()?;
-                let schema = schema.into_schema(DEFAULT_FIELD_NAME, true);
-                let columns = schema
-                    .fields
-                    .into_iter()
-                    .map(table_column_definition_from_field)
-                    .collect();
+                let columns = table_columns(schema)?;
                 Ok(spec::CommandNode::CreateTable {
                     table: object_name(&table_name)?,
                     definition: spec::TableDefinition {
@@ -1548,14 +1551,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
                     options,
                 } = x;
                 let options: Vec<(String, String)> = options.into_iter().collect();
-                let schema = schema.required("create external table schema")?;
-                let schema: spec::DataType = schema.try_into()?;
-                let schema = schema.into_schema(DEFAULT_FIELD_NAME, true);
-                let columns = schema
-                    .fields
-                    .into_iter()
-                    .map(table_column_definition_from_field)
-                    .collect();
+                let columns = table_columns(schema)?;
                 Ok(spec::CommandNode::CreateTable {
                     table: object_name(&table_name)?,
                     definition: spec::TableDefinition {

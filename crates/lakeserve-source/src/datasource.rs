@@ -413,6 +413,21 @@ pub struct MergeAssignment {
     pub value: Expr,
 }
 
+/// Whether the option of the name `key` has the path of the data.
+pub fn is_path_option(key: &str) -> bool {
+    key.eq_ignore_ascii_case("path") || key.eq_ignore_ascii_case("location")
+}
+
+/// Whether `a` and `b` name the same local directory or the same URL.
+pub fn is_same_location(a: &str, b: &str) -> bool {
+    fn path(location: &str) -> &str {
+        let path = location.strip_prefix("file:").unwrap_or(location);
+        let path = path.strip_prefix("//").unwrap_or(path);
+        path.trim_end_matches('/')
+    }
+    path(a) == path(b)
+}
+
 /// Returns the path from options, or `None` if not set.
 /// Checks the `"path"` key first, then `"location"`.
 /// Key comparison is case-insensitive.

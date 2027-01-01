@@ -13,6 +13,7 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
+use lakeserve_source::datasource::is_path_option;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -124,8 +125,9 @@ impl PlanResolver<'_> {
         &self,
         table: spec::ObjectName,
         layout: TableLayout,
-        definition: spec::TableDefinition,
+        mut definition: spec::TableDefinition,
     ) -> PlanResult<LogicalPlan> {
+        take_path_as_location(&mut definition)?;
         let spec::TableDefinition {
             external,
             comment,
@@ -139,7 +141,7 @@ impl PlanResolver<'_> {
             ..
         } = definition;
         check_collation(&properties)?;
-        let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
+        let is_external = external || location.is_some();
         if row_format.is_some() {
             return Err(PlanError::todo("ROW FORMAT in CREATE TABLE statement"));
         }
@@ -197,11 +199,12 @@ impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_catalog_create_table_as_select(
         &self,
         table: spec::ObjectName,
-        definition: spec::TableDefinition,
+        mut definition: spec::TableDefinition,
         query: spec::QueryPlan,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         use super::super::write::{WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget};
+        take_path_as_location(&mut definition)?;
         let spec::TableDefinition {
             external,
             columns,
@@ -220,7 +223,7 @@ impl PlanResolver<'_> {
         } = definition;
         check_collation(&properties)?;
 
-        let is_external = external || spec::has_path_or_location(location.as_deref(), &options);
+        let is_external = external || location.is_some();
         if row_format.is_some() {
             return Err(PlanError::todo(
                 "ROW FORMAT in CREATE TABLE AS SELECT statement",
@@ -845,6 +848,29 @@ fn check_collation(properties: &[(String, String)]) -> PlanResult<()> {
                 "collation {value}: only UTF8_BINARY is supported"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Takes the path that the options of a table can give as its location: it is not an option of the
+/// table's format.
+fn take_path_as_location(definition: &mut spec::TableDefinition) -> PlanResult<()> {
+    let (paths, options) = std::mem::take(&mut definition.options)
+        .into_iter()
+        .partition::<Vec<_>, _>(|(key, _)| is_path_option(key));
+    definition.options = options;
+    for (_, path) in paths {
+        if path.trim().is_empty() {
+            continue;
+        }
+        if let Some(location) = &definition.location {
+            return Err(PlanError::analysis(format!(
+                "Duplicated table paths found: '{location}' and '{path}'. LOCATION and the case \
+                 insensitive key 'path' in OPTIONS are all used to indicate the custom table path, \
+                 you can only specify one of them."
+            )));
+        }
+        definition.location = Some(path);
     }
     Ok(())
 }

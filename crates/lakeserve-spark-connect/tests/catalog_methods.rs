@@ -138,3 +138,25 @@ async fn databases() {
     })
     .await;
 }
+
+/// `spark.catalog.createTable(name, path, source)`, which needs no schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_of_files_has_their_columns() {
+    with_client(|mut client| async move {
+        let client = &mut client;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data").display().to_string();
+        let files = format!("INSERT OVERWRITE DIRECTORY '{path}' USING parquet SELECT 1 a, 'x' b");
+        client.run(&[files.as_str()]).await;
+        let create = CatType::CreateTable(sc::CreateTable {
+            table_name: "of_files".to_string(),
+            path: Some(path),
+            source: Some("parquet".to_string()),
+            ..Default::default()
+        });
+        call(client, create).await.unwrap();
+        let rows = client.rows(sql("SELECT a, b FROM of_files")).await;
+        assert_eq!(rows.unwrap(), ["1|x"]);
+    })
+    .await;
+}

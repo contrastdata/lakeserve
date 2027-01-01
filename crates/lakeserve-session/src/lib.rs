@@ -170,6 +170,7 @@ mod tests {
     mod struct_comparisons;
     mod table_options;
     mod tables;
+    mod tables_by_path;
     mod temporary_view_names;
 
     mod text_files;

@@ -22,18 +22,25 @@ const STATE_PROPERTIES: [&str; 8] = [
     "table_type",
 ];
 
-/// The statement that creates a table or a view with `properties`, in the layout of Spark's.
+/// The statement that creates a table or a view with `properties_of_table`, in the layout of Spark's.
 pub fn create_statement<'a>(
     status: &TableStatus,
-    properties: impl IntoIterator<Item = (&'a String, &'a String)>,
+    properties_of_table: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> CatalogResult<String> {
     let mut name = status.database.clone();
     name.extend(std::iter::once(status.name.clone()));
-    let mut properties: Vec<_> = properties
-        .into_iter()
-        .filter(|(key, _)| !STATE_PROPERTIES.iter().any(|x| key.eq_ignore_ascii_case(x)))
-        .map(|(key, value)| format!("  {} = {}", string_literal(key), string_literal(value)))
-        .collect();
+    let (mut options, mut properties) = (vec![], vec![]);
+    for (key, value) in properties_of_table {
+        if STATE_PROPERTIES.iter().any(|x| key.eq_ignore_ascii_case(x)) {
+            continue;
+        }
+        let setting = |key| format!("  {} = {}", string_literal(key), string_literal(value));
+        match key.strip_prefix("option.") {
+            Some(key) => options.push(setting(key)),
+            None => properties.push(setting(key)),
+        }
+    }
+    options.sort();
     properties.sort();
     let mut output = String::new();
     match &status.kind {
@@ -55,6 +62,12 @@ pub fn create_statement<'a>(
             );
             line(&mut output, format_args!("{})", columns.join(",\n")));
             line(&mut output, format_args!("USING {format}"));
+            if !options.is_empty() {
+                line(
+                    &mut output,
+                    format_args!("OPTIONS (\n{})", options.join(",\n")),
+                );
+            }
             if !partition_by.is_empty() {
                 let fields = partition_by.iter().map(partition_field).collect::<Vec<_>>();
                 line(

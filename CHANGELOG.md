@@ -464,6 +464,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `left` and `right` of a negative length give an empty string: `left('abcd', -2)` was `ab`.
 
+- `CREATE TABLE t USING parquet OPTIONS (path '/data/t')` is a table of the files at that path, as in
+  Spark. The path was ignored, so that the table was empty. `SHOW CREATE TABLE` prints the options of
+  a table as `OPTIONS`, and `spark.catalog.createTable("t", path, "parquet")` needs no schema.
+- `df.write.option("path", p).saveAsTable("t")` fails if the table exists at another path. It wrote
+  to the path of the table and ignored the other.
 - `concat_ws` takes arrays of other types than strings, and `nanvl(1D, 1 / 0D)` does not compute the
   value that it does not need.
 

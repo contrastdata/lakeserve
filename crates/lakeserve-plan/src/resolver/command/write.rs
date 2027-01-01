@@ -38,6 +38,7 @@ use lakeserve_function::scalar::misc::raise_error::RaiseError;
 use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo, find_path_in_options,
+    is_path_option, is_same_location,
 };
 
 use crate::error::{PlanError, PlanResult};
@@ -423,7 +424,7 @@ impl PlanResolver<'_> {
                             "cannot specify table properties when writing to an existing table",
                         ));
                     }
-                    info.validate_write_info(&write_format, &sink_info)?;
+                    info.validate_write_info(&table, &write_format, &sink_info)?;
                     let lake_source_merge_schema = info.format.eq_ignore_ascii_case("iceberg")
                         && Self::has_truthy_option(
                             &sink_info.options,
@@ -544,13 +545,7 @@ impl PlanResolver<'_> {
                             OptionLayer::OptionList { items } => items
                                 .into_iter()
                                 .filter_map(|(k, v)| {
-                                    if !k.eq_ignore_ascii_case("path")
-                                        && !k.eq_ignore_ascii_case("location")
-                                    {
-                                        Some((format!("option.{k}"), v))
-                                    } else {
-                                        None
-                                    }
+                                    (!is_path_option(&k)).then(|| (format!("option.{k}"), v))
                                 })
                                 .collect(),
                             OptionLayer::TablePropertyList { items } => items,
@@ -2055,7 +2050,23 @@ impl TableInfo {
         Schema::new(fields)
     }
 
-    fn validate_write_info(&self, format: &str, info: &SinkInfo) -> PlanResult<()> {
+    fn validate_write_info(
+        &self,
+        table: &spec::ObjectName,
+        format: &str,
+        info: &SinkInfo,
+    ) -> PlanResult<()> {
+        if let Some(location) = &self.location
+            && let Some(path) = find_path_in_options(&info.options)
+            && !self.format.eq_ignore_ascii_case("iceberg")
+            && !is_same_location(location, &path)
+        {
+            return Err(PlanError::analysis(format!(
+                "The location of the existing table {} is `{location}`. It doesn't match the \
+                 specified location `{path}`.",
+                quoted_name(table.parts())
+            )));
+        }
         if !self.format.eq_ignore_ascii_case("iceberg")
             && !self.is_empty_or_equivalent_partitioning(&info.partition_by)
         {
