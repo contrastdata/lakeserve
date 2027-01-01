@@ -3,6 +3,68 @@
 use super::tables::{Result, Tables, rows_of};
 
 #[tokio::test]
+async fn between_can_be_called_as_a_function() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT between(2, 1, 3), between(4, 1, 3), between(NULL, 1, 3), \
+               between('b', 'a', 'c'), between(1, 1.5, 2)";
+    assert_eq!(
+        rows_of(&tables.sql(sql).await?)?,
+        ["true|false||true|false"]
+    );
+    let error = tables.sql("SELECT between(2, 1)").await;
+    assert!(error.is_err_and(|e| e.to_string().contains("WRONG_NUM_ARGS")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_constant_in_the_order_of_a_group_is_not_a_position() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY 1), \
+               percentile_disc(0.5) WITHIN GROUP (ORDER BY 0), \
+               listagg(b, ',') WITHIN GROUP (ORDER BY 7) \
+               FROM VALUES (1, 'x'), (2, 'x') AS t(a, b)";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["1.0|0.0|x,x"]);
+    let sql = "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY 1) OVER () \
+               FROM VALUES (4), (6) AS t(a)";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["1.0", "1.0"]);
+    Ok(())
+}
+
+/// A constant that the optimizer finds is not NULL leaves the types of an array's values different
+/// in what can be NULL in them.
+#[tokio::test]
+async fn the_values_of_an_array_differ_in_what_can_be_null() -> Result<()> {
+    let tables = Tables::new()?;
+    tables
+        .sql("CREATE TABLE n USING parquet AS SELECT * FROM VALUES (1, 1), (2, NULL) AS t(id, a)")
+        .await?;
+    let sql = "SELECT * FROM (SELECT id, try_element_at(array(1), 1) AS x, a AS y FROM n) \
+               UNPIVOT INCLUDE NULLS (v FOR k IN (x, y)) ORDER BY ALL";
+    assert_eq!(
+        rows_of(&tables.sql(sql).await?)?,
+        ["1|x|1", "1|y|1", "2|x|1", "2|y|"]
+    );
+    for constant in [
+        "array(try_element_at(array(1), 1))",
+        "named_struct('a', try_element_at(array(1), 1))",
+        "map('a', try_element_at(array(1), 1))",
+    ] {
+        let value = constant.replace("try_element_at(array(1), 1)", "a");
+        let sql = format!(
+            "SELECT to_json(array({constant}, {value})), to_json(array({value}, {constant})) \
+             FROM n ORDER BY id"
+        );
+        let rows = rows_of(&tables.sql(&sql).await?)?;
+        assert_eq!(rows.len(), 2, "{constant}");
+        assert!(
+            rows[1].contains("null") || rows[1].contains("{}"),
+            "{rows:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn days_of_the_week_count_as_in_spark() -> Result<()> {
     let tables = Tables::new()?;
     let sql = "SELECT weekday(d), dayofweek(d), extract(dow FROM d), date_part('DayOfWeek', d), \

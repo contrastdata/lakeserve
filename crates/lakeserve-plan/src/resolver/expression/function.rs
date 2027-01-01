@@ -137,6 +137,15 @@ impl PlanResolver<'_> {
         if registered.is_none() && !has_star {
             check_argument_count(&canonical_function_name, arguments.len())?;
         }
+        let plain = !is_distinct && filter.is_none() && order_by.is_none();
+        if registered.is_none() && !has_star && plain && canonical_function_name == "between" {
+            let [value, low, high] = arguments.try_into().map_err(|_| {
+                PlanError::internal("between has three arguments once they are counted")
+            })?;
+            return self
+                .resolve_expression_between(value, false, low, high, schema, state)
+                .await;
+        }
         // For functions that accept a date-part keyword as the first argument
         // (e.g., DATEDIFF(DAY, start, end)), convert the unresolved attribute
         // to a string literal before resolution.
@@ -280,7 +289,7 @@ impl PlanResolver<'_> {
                             };
                             let order_by = match order_by {
                                 Some(x) => Some(
-                                    self.resolve_written_sort_orders(x, true, schema, state)
+                                    self.resolve_written_sort_orders(x, false, schema, state)
                                         .await?,
                                 ),
                                 None => None,

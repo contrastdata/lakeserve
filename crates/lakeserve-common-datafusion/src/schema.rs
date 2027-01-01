@@ -158,6 +158,31 @@ pub(crate) fn normalize_data_type(
     }
 }
 
+/// `data_type` with values that may be null where they may be in it or in `other`, which has the
+/// same shape.
+pub fn with_nulls_of(data_type: &DataType, other: &DataType) -> DataType {
+    let merged = |field: &FieldRef, other: &FieldRef| -> FieldRef {
+        let data_type = with_nulls_of(field.data_type(), other.data_type());
+        let nullable = field.is_nullable() || other.is_nullable();
+        let field = field.as_ref().clone().with_data_type(data_type);
+        Arc::new(field.with_nullable(nullable))
+    };
+    match (data_type, other) {
+        (DataType::List(field), DataType::List(other)) => DataType::List(merged(field, other)),
+        (DataType::LargeList(field), DataType::LargeList(other)) => {
+            DataType::LargeList(merged(field, other))
+        }
+        (DataType::Struct(fields), DataType::Struct(others)) if fields.len() == others.len() => {
+            let fields = fields.iter().zip(others);
+            DataType::Struct(fields.map(|(field, other)| merged(field, other)).collect())
+        }
+        (DataType::Map(entries, sorted), DataType::Map(others, _)) => {
+            DataType::Map(merged(entries, others), *sorted)
+        }
+        _ => data_type.clone(),
+    }
+}
+
 /// `data_type` with values that may be null wherever it holds any.
 pub fn with_nullable_values(data_type: &DataType) -> DataType {
     let values = |field: &FieldRef| -> FieldRef {
