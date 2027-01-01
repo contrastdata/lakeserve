@@ -26,7 +26,7 @@ use super::{
     DataFile, Manifest, ManifestEntry, ManifestEntryRef, ManifestMetadata, ManifestStatus,
 };
 use crate::spec::FormatVersion;
-use crate::spec::avro_utils::create_avro_writer;
+use crate::spec::avro_utils::{MetadataCompression, create_avro_writer};
 use crate::spec::manifest_list::{FieldSummary, ManifestContentType, ManifestFile};
 use crate::spec::types::{Datum, Literal, PrimitiveLiteral, PrimitiveType, Type};
 
@@ -211,6 +211,7 @@ pub struct ManifestWriter {
     snapshot_id: Option<i64>,
     key_metadata: Option<Vec<u8>>,
     metadata: ManifestMetadata,
+    compression: MetadataCompression,
     entries: Vec<ManifestEntryRef>,
 }
 
@@ -224,8 +225,14 @@ impl ManifestWriter {
             snapshot_id,
             key_metadata,
             metadata,
+            compression: MetadataCompression::default(),
             entries: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_compression(mut self, compression: MetadataCompression) -> Self {
+        self.compression = compression;
+        self
     }
 
     pub fn add(&mut self, file: DataFile) {
@@ -357,7 +364,7 @@ impl ManifestWriter {
             .map_err(|e| format!("Partition type error: {e}"))?;
         let (declared_schema, encoding_schema) =
             super::schema::manifest_entry_schemas(&partition_type, self.metadata.format_version);
-        let mut writer = create_avro_writer(&encoding_schema, Vec::new())
+        let mut writer = create_avro_writer(&encoding_schema, Vec::new(), self.compression)
             .map_err(|error| format!("Avro writer creation error: {error}"))?;
 
         use crate::equality_index::receipt;

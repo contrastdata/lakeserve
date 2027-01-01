@@ -145,7 +145,8 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pe
 indexmap = "2.14.0"
 pin-project-lite = "0.2.17"
 ordered-float = { version = "5.3.0", features = ["serde"] }
-apache-avro = { version = "0.22.0" }
+miniz_oxide = { version = "0.9.1", default-features = false }
+apache-avro = { version = "0.22.0", features = ["snappy", "zstandard"] }
 rust_decimal = "1.42.0"
 wiremock = "0.6.5"
 secrecy = { version = "0.10.3", features = ["serde"] }

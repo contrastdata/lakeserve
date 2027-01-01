@@ -251,6 +251,9 @@ commits a write, and an invalid value is an error.
 | `write.metadata.compression-codec` | `none` | `none` or `gzip` (written as `.gz.metadata.json`) for new metadata files. | Stable |
 | `write.metadata.previous-versions-max` | `100` | Earlier metadata files kept in the metadata log. | Stable |
 | `write.metadata.delete-after-commit.enabled` | `false` | `true` deletes the metadata files a commit drops from the metadata log. | Stable |
+| `write.manifest.compression-codec` | `uncompressed` | `uncompressed`, `gzip`, `zstd` or `snappy` for new manifests. Manifests and manifest lists of each of these are read, whatever the property says. Iceberg's default is `gzip`; a manifest takes a third less space in it and a fifth longer to read. Manifest lists are not compressed. | Stable |
+| `write.manifest.compression-level` | fastest for `gzip`, `1` for `zstd` | Level of `gzip` (0 to 9) or `zstd` (1 to 22). | Stable |
+| `write.summary.partition-limit` | `0` | A snapshot that changes at most this many partitions describes what it adds to and removes from each of them in its summary, as `partitions.<path>`. | Stable |
 | `commit.retry.num-retries` | `4` | Retries after a commit conflict. | Stable |
 | `commit.retry.min-wait-ms` | `100` | First wait before a retry, doubled each retry, with jitter. | Stable |
 | `commit.retry.max-wait-ms` | `60000` | Longest wait between retries. | Stable |
@@ -290,11 +293,10 @@ Lakeserve stores and ignores these. Other engines apply them as Iceberg defines.
 | `write.delete.parquet.*` | Iceberg's | Parquet settings of delete files (row group, page and dictionary size, codec, level, row group checks). | Not implemented |
 | `write.avro.*`, `write.delete.avro.*` | Iceberg's | Avro data and delete files. | Not implemented |
 | `write.orc.*`, `write.delete.orc.*` | Iceberg's | ORC data and delete files. | Not implemented |
-| `write.manifest.compression-codec`, `write.manifest.compression-level`, `write.manifest-lists.enabled` | Iceberg's | Manifest file compression. | Not implemented |
+| `write.manifest-lists.enabled` | `true` | Whether a version 1 snapshot has a manifest list. Lakeserve always writes one. | Not implemented |
 | `write.metadata.path` | `<table location>/metadata` | Where metadata files are written. | Not implemented |
 | `write.object-storage.path` | unset | Older name of a data location. Writes of a table with `write.object-storage.enabled` fail if it is set, as in Iceberg. Use `write.data.path`. | Not implemented |
 | `write.location-provider.impl` | unset | Custom location provider. | Not implemented |
-| `write.summary.partition-limit` | `0` | Partition summaries in snapshot summaries. | Not implemented |
 | `write.upsert.enabled` | `false` | Upsert writes. | Not implemented |
 | `write.spark.accept-any-schema`, `write.spark.auto-schema-evolution.enabled`, `write.spark.advisory-partition-size-bytes` | Iceberg's | Spark write behaviour. Use the `mergeSchema` write option for schema evolution. | Not implemented |
 | `commit.status-check.num-retries`, `commit.status-check.min-wait-ms`, `commit.status-check.max-wait-ms`, `commit.status-check.total-timeout-ms` | Iceberg's | Checks of an unknown commit outcome. | Not implemented |

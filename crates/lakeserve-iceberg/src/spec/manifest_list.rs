@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
 use crate::spec::FormatVersion;
-use crate::spec::avro_utils::create_avro_writer;
+use crate::spec::avro_utils::{MetadataCompression, create_avro_writer};
 mod schema;
 
 pub const UNASSIGNED_SEQUENCE_NUMBER: i64 = -1;
@@ -168,7 +168,7 @@ impl ManifestListWriter {
             FormatVersion::V2 => &MANIFEST_LIST_AVRO_SCHEMA_V2,
             FormatVersion::V3 => &MANIFEST_LIST_AVRO_SCHEMA_V3,
         };
-        let mut writer = create_avro_writer(schema, Vec::new())
+        let mut writer = create_avro_writer(schema, Vec::new(), MetadataCompression::default())
             .map_err(|error| format!("Avro writer creation error: {error}"))?;
         let mut metadata = vec![
             ("format-version", (version as u8).to_string()),

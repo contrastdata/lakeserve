@@ -2,10 +2,10 @@
 //! it adds and removes, each present only when not zero, the number of partitions it changes,
 //! and totals carried forward from the parent's summary.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::spec::snapshots::Summary;
-use crate::spec::{DataContentType, DataFile, Operation, PartitionKey};
+use crate::spec::{DataContentType, DataFile, Literal, Operation, PartitionKey};
 
 /// The summary property of the id a write-audit-publish snapshot is staged under.
 pub(crate) const WAP_ID: &str = "wap.id";
@@ -14,9 +14,9 @@ pub(crate) const PUBLISHED_WAP_ID: &str = "published-wap-id";
 /// That of the snapshot a cherry-pick took its changes from.
 pub(crate) const SOURCE_SNAPSHOT_ID: &str = "source-snapshot-id";
 
-/// What a snapshot adds and removes.
+/// The files and rows that a snapshot adds and removes.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SnapshotMetrics {
+struct Counters {
     added_files: u64,
     removed_files: u64,
     added_eq_delete_files: u64,
@@ -33,7 +33,32 @@ pub(crate) struct SnapshotMetrics {
     removed_pos_deletes: u64,
     added_eq_deletes: u64,
     removed_eq_deletes: u64,
-    partitions: HashSet<PartitionKey>,
+}
+
+/// What a snapshot adds and removes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SnapshotMetrics {
+    total: Counters,
+    partitions: HashMap<PartitionKey, PartitionMetrics>,
+}
+
+/// What a snapshot adds to a partition and removes from it.
+#[derive(Debug, Clone, Default)]
+struct PartitionMetrics {
+    partition: Vec<Option<Literal>>,
+    counters: Counters,
+}
+
+/// How many partitions a snapshot may change for its summary to describe each of them,
+/// `write.summary.partition-limit`.
+pub(crate) fn partition_limit(properties: &HashMap<String, String>) -> Result<usize, String> {
+    const PROPERTY: &str = "write.summary.partition-limit";
+    let Some(value) = properties.get(PROPERTY) else {
+        return Ok(0);
+    };
+    let limit = value.trim().parse::<i32>();
+    let limit = limit.map_err(|_| format!("invalid Iceberg table property {PROPERTY}={value}"))?;
+    Ok(usize::try_from(limit).unwrap_or(0))
 }
 
 /// The totals a summary carries forward, with the counters that change them.
@@ -58,10 +83,8 @@ const TOTALS: [(&str, &str, &str); 6] = [
     ),
 ];
 
-impl SnapshotMetrics {
-    pub(crate) fn added(&mut self, file: &DataFile) {
-        self.partitions
-            .insert(PartitionKey::new(file.partition_spec_id, &file.partition));
+impl Counters {
+    fn added(&mut self, file: &DataFile) {
         self.added_size += content_size(file);
         match file.content {
             DataContentType::Data => {
@@ -83,9 +106,7 @@ impl SnapshotMetrics {
         }
     }
 
-    pub(crate) fn removed(&mut self, file: &DataFile) {
-        self.partitions
-            .insert(PartitionKey::new(file.partition_spec_id, &file.partition));
+    fn removed(&mut self, file: &DataFile) {
         self.removed_size += content_size(file);
         match file.content {
             DataContentType::Data => {
@@ -107,7 +128,7 @@ impl SnapshotMetrics {
         }
     }
 
-    pub(crate) fn merge(&mut self, other: &Self) {
+    fn merge(&mut self, other: &Self) {
         self.added_files += other.added_files;
         self.removed_files += other.removed_files;
         self.added_eq_delete_files += other.added_eq_delete_files;
@@ -124,17 +145,15 @@ impl SnapshotMetrics {
         self.removed_pos_deletes += other.removed_pos_deletes;
         self.added_eq_deletes += other.added_eq_deletes;
         self.removed_eq_deletes += other.removed_eq_deletes;
-        self.partitions.extend(other.partitions.iter().cloned());
     }
 
-    /// The summary of a snapshot whose parent's summary is `previous`, or that has no parent.
-    pub(crate) fn summary(&self, operation: Operation, previous: Option<&Summary>) -> Summary {
+    /// The counters that are not zero, in Iceberg's order.
+    fn properties(&self) -> impl Iterator<Item = (&'static str, u64)> {
         let added_delete_files =
             self.added_eq_delete_files + self.added_pos_delete_files + self.added_dvs;
         let removed_delete_files =
             self.removed_eq_delete_files + self.removed_pos_delete_files + self.removed_dvs;
-        let mut summary = Summary::new(operation);
-        for (key, value) in [
+        [
             ("added-data-files", self.added_files),
             ("deleted-data-files", self.removed_files),
             ("added-equality-delete-files", self.added_eq_delete_files),
@@ -159,10 +178,80 @@ impl SnapshotMetrics {
             ("removed-position-deletes", self.removed_pos_deletes),
             ("added-equality-deletes", self.added_eq_deletes),
             ("removed-equality-deletes", self.removed_eq_deletes),
-        ] {
-            if value > 0 {
-                summary = summary.with_property(key, value.to_string());
+        ]
+        .into_iter()
+        .filter(|(_, value)| *value > 0)
+    }
+}
+
+impl SnapshotMetrics {
+    pub(crate) fn added(&mut self, file: &DataFile) {
+        self.total.added(file);
+        self.partition(file).added(file);
+    }
+
+    pub(crate) fn removed(&mut self, file: &DataFile) {
+        self.total.removed(file);
+        self.partition(file).removed(file);
+    }
+
+    fn partition(&mut self, file: &DataFile) -> &mut Counters {
+        let key = PartitionKey::new(file.partition_spec_id, &file.partition);
+        let metrics = self.partitions.entry(key);
+        &mut metrics
+            .or_insert_with(|| PartitionMetrics {
+                partition: file.partition.clone(),
+                counters: Counters::default(),
+            })
+            .counters
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.total.merge(&other.total);
+        for (key, changed) in &other.partitions {
+            match self.partitions.get_mut(key) {
+                Some(metrics) => metrics.counters.merge(&changed.counters),
+                None => {
+                    self.partitions.insert(key.clone(), changed.clone());
+                }
             }
+        }
+    }
+
+    /// Adds what changed in each partition to `summary`, if it is at most `limit` partitions.
+    /// `path` gives the path of a partition from its spec and values: partitions whose path is
+    /// unknown, as their spec's columns are dropped, leave the summary as it is.
+    pub(crate) fn describe_partitions(
+        &self,
+        mut summary: Summary,
+        limit: usize,
+        path: impl Fn(i32, &[Option<Literal>]) -> Option<String>,
+    ) -> Summary {
+        if self.partitions.is_empty() || self.partitions.len() > limit {
+            return summary;
+        }
+        let described = self.partitions.iter().map(|(key, metrics)| {
+            let counters = metrics.counters.properties();
+            let counters = counters.map(|(key, value)| format!("{key}={value}"));
+            let path = path(key.spec_id, &metrics.partition)?;
+            Some((path, counters.collect::<Vec<_>>().join(",")))
+        });
+        let Some(described) = described.collect::<Option<Vec<_>>>() else {
+            return summary;
+        };
+        for (path, counters) in described {
+            if !path.is_empty() {
+                summary = summary.with_property(format!("partitions.{path}"), counters);
+            }
+        }
+        summary.with_property("partition-summaries-included", "true")
+    }
+
+    /// The summary of a snapshot whose parent's summary is `previous`, or that has no parent.
+    pub(crate) fn summary(&self, operation: Operation, previous: Option<&Summary>) -> Summary {
+        let mut summary = Summary::new(operation);
+        for (key, value) in self.total.properties() {
+            summary = summary.with_property(key, value.to_string());
         }
         summary =
             summary.with_property("changed-partition-count", self.partitions.len().to_string());
@@ -211,10 +300,8 @@ fn content_size(file: &DataFile) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
-    use crate::spec::{DataFileFormat, Literal, PrimitiveLiteral};
+    use crate::spec::{DataFileFormat, PrimitiveLiteral};
 
     fn file(content: DataContentType, part: i32, records: u64, size: u64) -> DataFile {
         DataFile {
@@ -284,6 +371,56 @@ mod tests {
         ] {
             assert_eq!(get(&summary, key), value, "{key}");
         }
+    }
+
+    #[test]
+    fn a_few_partitions_are_described_one_by_one() {
+        let mut metrics = SnapshotMetrics::default();
+        metrics.added(&file(DataContentType::Data, 1, 10, 100));
+        let mut removed = SnapshotMetrics::default();
+        removed.removed(&file(DataContentType::Data, 1, 4, 40));
+        removed.removed(&file(DataContentType::PositionDeletes, 2, 3, 7));
+        metrics.merge(&removed);
+        let describe = |limit, path: fn(i32, &[Option<Literal>]) -> Option<String>| {
+            let summary = metrics.summary(Operation::Overwrite, None);
+            metrics.describe_partitions(summary, limit, path)
+        };
+        let path = |_, partition: &[Option<Literal>]| match partition {
+            [Some(Literal::Primitive(PrimitiveLiteral::Int(p)))] => Some(format!("p={p}")),
+            _ => None,
+        };
+        let summary = describe(2, path);
+        for (key, value) in [
+            ("partition-summaries-included", Some("true")),
+            (
+                "partitions.p=1",
+                Some(
+                    "added-data-files=1,deleted-data-files=1,added-records=10,deleted-records=4,\
+                     added-files-size=100,removed-files-size=40",
+                ),
+            ),
+            (
+                "partitions.p=2",
+                Some(
+                    "removed-position-delete-files=1,removed-delete-files=1,\
+                     removed-files-size=7,removed-position-deletes=3",
+                ),
+            ),
+        ] {
+            assert_eq!(get(&summary, key), value, "{key}");
+        }
+        for summary in [
+            describe(1, path),
+            describe(0, path),
+            describe(2, |_, _| None),
+        ] {
+            assert_eq!(get(&summary, "partition-summaries-included"), None);
+            assert_eq!(get(&summary, "partitions.p=1"), None);
+        }
+        // The only partition of an unpartitioned table has no name.
+        let summary = describe(2, |_, _| Some(String::new()));
+        assert_eq!(get(&summary, "partition-summaries-included"), Some("true"));
+        assert_eq!(get(&summary, "partitions."), None);
     }
 
     #[test]

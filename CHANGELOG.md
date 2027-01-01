@@ -327,6 +327,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   that it reads is gone or has another type, its queries fail with Spark's
   `INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION`.
 
+- Iceberg tables whose manifests are compressed with zstd or snappy, as
+  `write.manifest.compression-codec` makes other engines write them, can be read. Every query of one
+  failed with `Codec 'zstandard' is not supported/enabled`.
+
 - Parquet, CSV and JSON tables partitioned by a DOUBLE, DECIMAL or TIMESTAMP column have Spark's
   names for the directories, such as `x=1.0`.
 
@@ -885,10 +889,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   of a table of files. `MSCK REPAIR TABLE t`, `ALTER TABLE t RECOVER PARTITIONS` and
   `catalog.recoverPartitions` work too. A table has the partitions of its directories, so these
   only make it look for files again, which `REFRESH TABLE` now does as well.
-
 - [Avro files](docs/sql-data-sources.md#avro) can be read and written, with the types, the options and
   the schemas that Spark gives them: `read_avro('events/*.avro')`, `CREATE TABLE ... USING avro` and
   `spark.read.format("avro")`. They were refused.
+
+- Iceberg writes follow `write.manifest.compression-codec` and `write.manifest.compression-level`.
+  Manifests of tables that set no codec stay uncompressed, which is fastest to read. With
+  `write.summary.partition-limit`, the summary of a snapshot that changes no more partitions than that
+  says what it adds to each of them and removes from it.
 - Iceberg writes take `snapshot-property.<key>` as an option or, for a whole session, as
   `spark.sql.iceberg.snapshot-property.<key>`, and add it to the snapshot's summary. The session
   settings `spark.sql.iceberg.distribution-mode`, `compression-codec`, `compression-level`,

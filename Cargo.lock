@@ -182,6 +182,7 @@ dependencies = [
  "strum",
  "thiserror",
  "uuid",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -4428,6 +4429,7 @@ dependencies = [
  "lakeserve-sql-analyzer",
  "lakeserve-telemetry",
  "log",
+ "miniz_oxide",
  "moka",
  "murmur3",
  "object_store",

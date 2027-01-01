@@ -24,6 +24,8 @@ use crate::datasource::scan::snapshot_files::{
 };
 use crate::io::StoreContext;
 use crate::operation_metrics::IcebergOperation;
+use crate::operations::write::partition::build_partition_dir;
+use crate::spec::avro_utils::MetadataCompression;
 use crate::spec::manifest::ManifestEntry;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
@@ -301,6 +303,9 @@ pub struct SnapshotProducer<'a> {
     /// the newest delete file that they replace.
     added_delete_sequence_number: Option<i64>,
     manifest_merge: super::manifest_merge::ManifestMergeConfig,
+    pub(super) manifest_compression: MetadataCompression,
+    /// The most partitions whose changes the summary describes one by one.
+    partition_summary_limit: usize,
     /// The manifests to rewrite, rather than to merge.
     manifest_rewrite: Option<super::manifest_rewrite::ManifestRewrite>,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
@@ -451,6 +456,8 @@ impl<'a> SnapshotProducer<'a> {
             added_data_sequence_number: None,
             added_delete_sequence_number: None,
             manifest_merge: Default::default(),
+            manifest_compression: Default::default(),
+            partition_summary_limit: 0,
             manifest_rewrite: None,
             action_summary_properties: Default::default(),
             statistics: None,
@@ -472,13 +479,15 @@ impl<'a> SnapshotProducer<'a> {
         self
     }
 
-    /// Reads how the snapshot merges manifests from the table properties.
+    /// Reads how the snapshot writes its manifests and summary from the table properties.
     pub fn with_table_properties(
         mut self,
         properties: &std::collections::HashMap<String, String>,
     ) -> Result<Self, String> {
         self.manifest_merge =
             super::manifest_merge::ManifestMergeConfig::from_properties(properties)?;
+        self.manifest_compression = MetadataCompression::of_manifests(properties)?;
+        self.partition_summary_limit = super::summary::partition_limit(properties)?;
         Ok(self)
     }
 
@@ -878,6 +887,15 @@ impl<'a> SnapshotProducer<'a> {
 
         let previous_summary = parent_snapshot.map(Snapshot::summary);
         let mut summary = metrics.summary(operation, previous_summary);
+        summary =
+            metrics.describe_partitions(summary, self.partition_summary_limit, |id, partition| {
+                let spec = (self
+                    .partition_specs
+                    .iter()
+                    .chain([&metadata.partition_spec]))
+                .find(|spec| spec.spec_id() == id)?;
+                build_partition_dir(&spec.into(), &metadata.schema, partition).ok()
+            });
         if self.dynamic_partition_overwrite {
             summary = summary.with_property("replace-partitions", "true");
         }

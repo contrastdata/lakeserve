@@ -78,6 +78,7 @@ impl SnapshotProducer<'_> {
         writer: ManifestWriter,
         first_row_id: Option<i64>,
     ) -> Result<String, String> {
+        let writer = writer.with_compression(self.manifest_compression);
         let bytes = writer.to_avro_bytes_v2()?;
         let (location, object_path) = self.manifest_location();
         let entries = writer.entries().cloned().collect::<Vec<_>>();

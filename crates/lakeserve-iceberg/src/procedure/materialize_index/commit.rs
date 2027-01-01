@@ -23,6 +23,7 @@ use crate::operations::summary::SnapshotMetrics;
 use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::operations::{SnapshotProducer, Transaction};
 use crate::procedure::snapshot::PreparedSnapshotOperation;
+use crate::spec::avro_utils::MetadataCompression;
 use crate::spec::{
     DataFileFormat, FormatVersion, Literal, MAIN_BRANCH, Manifest, ManifestContentType,
     ManifestEntry, ManifestFile, ManifestListWriteContext, ManifestListWriter, ManifestStatus,
@@ -145,6 +146,7 @@ pub(super) struct Changes<'a> {
     read: &'a SnapshotFiles,
     store: &'a StoreContext,
     url: &'a Url,
+    compression: MetadataCompression,
     replacements: HashMap<&'a str, Replacement<'a>>,
 }
 
@@ -154,12 +156,14 @@ impl<'a> Changes<'a> {
         read: &'a SnapshotFiles,
         store: &'a StoreContext,
         url: &'a Url,
+        compression: MetadataCompression,
     ) -> Self {
         Self {
             snapshot_id: generate_session_snapshot_id(ctx.session_config()),
             read,
             store,
             url,
+            compression,
             replacements: HashMap::new(),
         }
     }
@@ -196,12 +200,13 @@ impl<'a> Changes<'a> {
         parent: &ManifestFile,
         entries: Manifest,
     ) -> Result<(ManifestFile, Path)> {
-        let id = self.snapshot_id;
+        let (id, compression) = (self.snapshot_id, self.compression);
         let relative = format!("metadata/{}-m0.avro", Uuid::new_v4());
         let path = absolute_location(self.url, &relative);
         let (mut replacement, bytes) = manifest_cpu(move || {
             let (entries, metadata) = entries.into_parts();
-            let mut writer = ManifestWriter::new(Some(id), None, metadata);
+            let mut writer =
+                ManifestWriter::new(Some(id), None, metadata).with_compression(compression);
             for entry in entries {
                 writer
                     .add_existing_entry(Arc::unwrap_or_clone(entry))

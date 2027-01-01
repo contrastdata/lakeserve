@@ -32,6 +32,7 @@ use crate::equality_index::{IndexWriter, IndexedField, MAX_ROWS, TextIndex, conf
 use crate::io::StoreContext;
 use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table, require_text_indexes};
 use crate::operations::write::uncommitted::UncommittedFiles;
+use crate::spec::avro_utils::MetadataCompression;
 use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, Manifest, ManifestFile, PartitionSpec, TableMetadata,
 };
@@ -511,7 +512,9 @@ pub(crate) async fn execute(
     };
     let mut uploads = UncommittedFiles::default();
     let deadline = PublishDeadline::start();
-    let mut changes = commit::Changes::new(ctx, &files, &store, &url);
+    let compression =
+        MetadataCompression::of_manifests(&base.properties).map_err(DataFusionError::Plan)?;
+    let mut changes = commit::Changes::new(ctx, &files, &store, &url, compression);
     let manifests = files.data_manifests();
     let reads = manifest_reads(
         (0..manifests.len()).map(|i| plan.read(&store, &cache, base, &manifests[i])),
