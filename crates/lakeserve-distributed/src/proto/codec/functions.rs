@@ -315,6 +315,7 @@ impl RemoteExecutionCodec {
             "make_valid_utf8" => Ok(Arc::new(ScalarUDF::from(MakeValidUtf8::new()))),
             "spark_bit_length" => Ok(Arc::new(ScalarUDF::from(SparkBitLength::new()))),
             "spark_octet_length" => Ok(Arc::new(ScalarUDF::from(SparkOctetLength::new()))),
+            "session_window" => Ok(Arc::new(ScalarUDF::from(SparkSessionWindow::new()))),
             "map_entries" => Ok(Arc::new(ScalarUDF::from(SparkMapEntries::new()))),
             "map_from_arrays" => Ok(Arc::new(ScalarUDF::from(MapFromArrays::new()))),
             "map_from_entries" => Ok(Arc::new(ScalarUDF::from(MapFromEntries::new()))),
@@ -651,6 +652,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkBitLength>()
             || node_inner.is::<SparkOctetLength>()
             || node_inner.is::<SparkMapEntries>()
+            || node_inner.is::<SparkSessionWindow>()
             || node_inner.is::<MapFromArrays>()
             || node_inner.is::<MapFromEntries>()
             || node_inner.is::<MultiExpr>()
@@ -1231,6 +1233,7 @@ impl RemoteExecutionCodec {
                 "last" | "last_value" => Ok(last_value_udwf()),
                 "lead" => Ok(lead_udwf()),
                 "nth_value" => Ok(nth_value_udwf()),
+                "merge_sessions" => Ok(Arc::new(WindowUDF::from(SparkMergeSessions::new()))),
                 "ntile" => Ok(Arc::new(WindowUDF::from(SparkNtile::new()))),
                 "rank" => Ok(rank_udwf()),
                 "row_number" => Ok(row_number_udwf()),
@@ -1253,32 +1256,33 @@ impl RemoteExecutionCodec {
     }
 
     pub(super) fn encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
-        let udwf_kind = if node.inner().is::<SparkNtile>() {
-            UdwfKind::Standard(r#gen::StandardUdwf {})
-        } else if let Some(func) = node.inner().downcast_ref::<SparkFirstLastValue>() {
-            UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
-                first: matches!(func.kind(), SparkFirstLastValueKind::First),
-                ignore_nulls: func.ignore_nulls(),
-            })
-        } else if matches!(
-            node.name(),
-            "cume_dist"
-                | "dense_rank"
-                | "first"
-                | "first_value"
-                | "lag"
-                | "last"
-                | "last_value"
-                | "lead"
-                | "nth_value"
-                | "rank"
-                | "row_number"
-                | "percent_rank"
-        ) {
-            UdwfKind::Standard(r#gen::StandardUdwf {})
-        } else {
-            return Ok(());
-        };
+        let udwf_kind =
+            if node.inner().is::<SparkNtile>() || node.inner().is::<SparkMergeSessions>() {
+                UdwfKind::Standard(r#gen::StandardUdwf {})
+            } else if let Some(func) = node.inner().downcast_ref::<SparkFirstLastValue>() {
+                UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
+                    first: matches!(func.kind(), SparkFirstLastValueKind::First),
+                    ignore_nulls: func.ignore_nulls(),
+                })
+            } else if matches!(
+                node.name(),
+                "cume_dist"
+                    | "dense_rank"
+                    | "first"
+                    | "first_value"
+                    | "lag"
+                    | "last"
+                    | "last_value"
+                    | "lead"
+                    | "nth_value"
+                    | "rank"
+                    | "row_number"
+                    | "percent_rank"
+            ) {
+                UdwfKind::Standard(r#gen::StandardUdwf {})
+            } else {
+                return Ok(());
+            };
         let node = ExtendedWindowUdf {
             udwf_kind: Some(udwf_kind),
         };

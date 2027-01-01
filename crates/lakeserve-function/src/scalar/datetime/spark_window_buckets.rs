@@ -1,11 +1,11 @@
-use std::sync::Arc;
-
-use datafusion::arrow::array::{Array, ListArray, StructArray, TimestampMicrosecondArray};
-use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
+use datafusion::arrow::array::Array;
+use datafusion::arrow::datatypes::DataType;
 use datafusion_common::cast::as_timestamp_microsecond_array;
-use datafusion_common::{Result, exec_err, plan_err};
+use datafusion_common::utils::take_function_args;
+use datafusion_common::{Result, exec_err};
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+
+use super::time_windows::{TimeWindowsBuilder, time_windows_type};
 
 /// Computes Spark `window` candidates at execute time, so the plan stays bounded
 /// regardless of the `windowDuration / slideDuration` ratio. For each input
@@ -52,20 +52,8 @@ impl ScalarUDFImpl for SparkWindowBuckets {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let tz = match arg_types {
-            [DataType::Timestamp(TimeUnit::Microsecond, tz)] => tz.clone(),
-            other => {
-                return plan_err!(
-                    "window_buckets expects a single Timestamp(Microsecond, *) argument, got {other:?}"
-                );
-            }
-        };
-        let field_type = DataType::Timestamp(TimeUnit::Microsecond, tz);
-        let item = DataType::Struct(Fields::from(vec![
-            Field::new("start", field_type.clone(), true),
-            Field::new("end", field_type, true),
-        ]));
-        Ok(DataType::List(Arc::new(Field::new("item", item, true))))
+        let [time] = take_function_args(self.name(), arg_types)?;
+        time_windows_type(self.name(), time)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -82,22 +70,8 @@ impl ScalarUDFImpl for SparkWindowBuckets {
         let array = time.to_array(number_rows)?;
         let times = as_timestamp_microsecond_array(&array)?;
 
-        let DataType::List(item_field) = return_field.data_type() else {
-            return exec_err!("window_buckets return type must be List<Struct>");
-        };
-        let DataType::Struct(struct_fields) = item_field.data_type() else {
-            return exec_err!("window_buckets return type must be List<Struct>");
-        };
-        let tz = match struct_fields.first().map(|f| f.data_type()) {
-            Some(DataType::Timestamp(TimeUnit::Microsecond, tz)) => tz.clone(),
-            _ => return exec_err!("window_buckets bucket field type must be Timestamp(us, *)"),
-        };
-
         let n = (self.window_duration + self.slide_duration - 1) / self.slide_duration;
-        let mut starts: Vec<i64> = Vec::new();
-        let mut ends: Vec<i64> = Vec::new();
-        let mut offsets: Vec<i32> = Vec::with_capacity(times.len() + 1);
-        offsets.push(0);
+        let mut windows = TimeWindowsBuilder::with_capacity(times.len());
 
         for i in 0..times.len() {
             if !times.is_null(i) {
@@ -108,30 +82,15 @@ impl ScalarUDFImpl for SparkWindowBuckets {
                     let ws = last_start - j * self.slide_duration;
                     let we = ws + self.window_duration;
                     if ws <= ts && ts < we {
-                        starts.push(ws);
-                        ends.push(we);
+                        windows.append_window(ws, we);
                     }
                 }
             }
-            offsets.push(starts.len() as i32);
+            windows.finish_row();
         }
 
-        let start_arr = TimestampMicrosecondArray::from(starts).with_timezone_opt(tz.clone());
-        let end_arr = TimestampMicrosecondArray::from(ends).with_timezone_opt(tz);
-
-        let struct_arr = StructArray::new(
-            struct_fields.clone(),
-            vec![Arc::new(start_arr), Arc::new(end_arr)],
-            None,
-        );
-
-        let list = ListArray::new(
-            item_field.clone(),
-            OffsetBuffer::new(offsets.into()),
-            Arc::new(struct_arr),
-            None,
-        );
-
-        Ok(ColumnarValue::Array(Arc::new(list)))
+        Ok(ColumnarValue::Array(
+            windows.build(return_field.data_type())?,
+        ))
     }
 }

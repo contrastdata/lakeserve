@@ -29,6 +29,7 @@ use lakeserve_function::scalar::datetime::spark_make_time::SparkMakeTime;
 use lakeserve_function::scalar::datetime::spark_make_timestamp_ntz::SparkMakeTimestampNtz;
 use lakeserve_function::scalar::datetime::spark_make_ym_interval::SparkMakeYmInterval;
 use lakeserve_function::scalar::datetime::spark_next_day::SparkNextDay;
+use lakeserve_function::scalar::datetime::spark_session_window::SparkSessionWindow;
 use lakeserve_function::scalar::datetime::spark_time::SparkTime;
 use lakeserve_function::scalar::datetime::spark_time_bucket::{BucketSize, SparkTimeBucket};
 use lakeserve_function::scalar::datetime::spark_time_diff::SparkTimeDiff;
@@ -46,6 +47,7 @@ use lakeserve_function::scalar::datetime::timestamp_cast::{
 use lakeserve_function::scalar::datetime::timestamp_now::TimestampNow;
 use lakeserve_function::scalar::explode::{Explode, ExplodeKind};
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_sql_analyzer::literal::interval::IntervalValue;
 use lakeserve_sql_analyzer::parser::parse_interval;
 
@@ -1659,9 +1661,10 @@ fn parse_window_spec(args: &[Expr]) -> PlanResult<WindowSpec> {
     })
 }
 
-/// The `window` struct field type: a microsecond timestamp (non-timestamp inputs
+/// The struct field type of a time window: a microsecond timestamp (non-timestamp inputs
 /// are cast, matching Spark's cast of the time column to `TimestampType`).
 fn window_field_type(
+    function: &str,
     time_type: &DataType,
     session_tz: &std::sync::Arc<str>,
 ) -> PlanResult<DataType> {
@@ -1678,7 +1681,7 @@ fn window_field_type(
         }
         other => {
             return Err(PlanError::invalid(format!(
-                "window requires a timestamp time column, got {other:?}"
+                "{function} requires a timestamp time column, got {other:?}"
             )));
         }
     })
@@ -1696,7 +1699,7 @@ fn window(input: ScalarFunctionInput) -> PlanResult<Expr> {
         .into_iter()
         .next()
         .ok_or_else(|| PlanError::internal("window missing time column"))?;
-    let field_type = window_field_type(&time.get_type(schema)?, &session_tz)?;
+    let field_type = window_field_type("window", &time.get_type(schema)?, &session_tz)?;
     let time_ts = cast(time, field_type);
     let buckets = ScalarUDF::from(SparkWindowBuckets::new(
         spec.window_duration,
@@ -1705,6 +1708,33 @@ fn window(input: ScalarFunctionInput) -> PlanResult<Expr> {
     ))
     .call(vec![time_ts]);
     Ok(ScalarUDF::from(Explode::new(ExplodeKind::Explode)).call(vec![buckets]))
+}
+
+/// The Spark `session_window` function: the window of each row alone, from its time to the end of its
+/// gap. An aggregate that groups by it merges the windows that touch into sessions.
+fn session_window(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let config = &input.function_context.plan_config;
+    let schema = input.function_context.schema;
+    let (time, gap) = input.arguments.two()?;
+    let session_timezone = &config.session_timezone;
+    let time_type = window_field_type("session_window", &time.get_type(schema)?, session_timezone)?;
+    let time = cast(time, time_type);
+    let calendar_interval = DataType::Interval(IntervalUnit::MonthDayNano);
+    let gap = match gap.get_type(schema)? {
+        gap_type if gap_type == calendar_interval => gap,
+        // A string that is not an interval is NULL, with ANSI mode too, and leaves no session.
+        gap_type if gap_type.is_string() || gap_type.is_null() => {
+            SparkCast::cast(gap, &gap_type, &calendar_interval, SparkCastMode::Null)?
+        }
+        gap_type => {
+            return Err(PlanError::AnalysisError(format!(
+                "Gap duration expression used in session window must be a calendar interval, but got {gap_type}."
+            )));
+        }
+    };
+    let end = add_interval_in_session_timezone(time.clone(), gap, false, session_timezone, false);
+    let window = ScalarUDF::from(SparkSessionWindow::new()).call(vec![time, end]);
+    Ok(ScalarUDF::from(Explode::new(ExplodeKind::Explode)).call(vec![window]))
 }
 
 /// The Spark `window_time` function: the event-time of a time window, defined as
@@ -1964,6 +1994,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "weekofyear",
             F::custom(|input| Ok(cast(date_to_char(input, "%V")?, DataType::Int32))),
         ),
+        ("session_window", F::custom(session_window)),
         ("window", F::custom(window)),
         ("window_time", F::custom(window_time)),
         ("year", F::udf(SparkYear::new())),

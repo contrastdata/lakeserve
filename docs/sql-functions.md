@@ -148,7 +148,7 @@ absent from Spark's `SHOW FUNCTIONS` and `DESCRIBE FUNCTION` listings.
 `dayofweek`, `dayofyear`, `extract`, `from_unixtime`, `from_utc_timestamp`, `hour`, `last_day`,
 `localtimestamp`, `make_date`, `make_dt_interval`, `make_interval`, `make_time`, `make_timestamp`,
 `make_timestamp_ltz`, `make_timestamp_ntz`, `make_ym_interval`, `minute`, `month`, `monthname`,
-`months_between`, `next_day`, `now`, `quarter`, `second`, `time_bucket`, `time_diff`,
+`months_between`, `next_day`, `now`, `quarter`, `second`, `session_window`, `time_bucket`, `time_diff`,
 `time_from_micros`, `time_from_millis`, `time_from_seconds`, `time_to_micros`, `time_to_millis`,
 `time_to_seconds`, `time_trunc`, `timestamp_micros`, `timestamp_millis`, `timestamp_seconds`,
 `to_date`, `to_time`, `to_timestamp`, `to_timestamp_ltz`, `to_timestamp_ntz`, `to_unix_timestamp`,
@@ -159,7 +159,6 @@ absent from Spark's `SHOW FUNCTIONS` and `DESCRIBE FUNCTION` listings.
 
 | Function | Status | Notes |
 |---|---|---|
-| `session_window` | Not implemented |  |
 | `add_days`, `add_years` | Stable | Lakeserve extensions: a date plus a number of days or years. |
 | `timestampadd`, `timestampdiff` | Stable | `SHOW FUNCTIONS` does not list them. |
 | `timestamp_add`, `timestamp_diff` | Stable | Spark has them only in PySpark. Same as `timestampadd` and `timestampdiff`. `SHOW FUNCTIONS` does not list them. |

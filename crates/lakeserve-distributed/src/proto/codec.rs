@@ -176,6 +176,7 @@ use lakeserve_function::scalar::datetime::spark_make_time::SparkMakeTime;
 use lakeserve_function::scalar::datetime::spark_make_timestamp_ntz::SparkMakeTimestampNtz;
 use lakeserve_function::scalar::datetime::spark_make_ym_interval::SparkMakeYmInterval;
 use lakeserve_function::scalar::datetime::spark_next_day::SparkNextDay;
+use lakeserve_function::scalar::datetime::spark_session_window::SparkSessionWindow;
 use lakeserve_function::scalar::datetime::spark_time::SparkTime;
 use lakeserve_function::scalar::datetime::spark_time_bucket::SparkTimeBucket;
 use lakeserve_function::scalar::datetime::spark_time_diff::SparkTimeDiff;
@@ -287,7 +288,9 @@ use lakeserve_function::scalar::xml::from_xml::SparkFromXml;
 use lakeserve_function::scalar::xml::to_xml::SparkToXml;
 use lakeserve_function::scalar::xml::xpath::Xpath;
 use lakeserve_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
-use lakeserve_function::window::{SparkFirstLastValue, SparkFirstLastValueKind, SparkNtile};
+use lakeserve_function::window::{
+    SparkFirstLastValue, SparkFirstLastValueKind, SparkMergeSessions, SparkNtile,
+};
 use lakeserve_iceberg::physical_plan::{
     IcebergCommitExec, IcebergEqualityDeleteWriterExec, IcebergMergeMetadataExec,
     IcebergMetadataRelationExec, IcebergMetadataScanExec, IcebergPartitionTransformExpr,

@@ -2108,6 +2108,10 @@ fn test_round_trip_standard_window_udwfs() -> Result<()> {
 
     let decoded = round_trip_udwf(WindowUDF::from(SparkNtile::new()))?;
     assert!(decoded.inner().downcast_ref::<SparkNtile>().is_some());
+    let decoded = round_trip_udwf(WindowUDF::from(SparkMergeSessions::new()))?;
+    assert!(decoded.inner().is::<SparkMergeSessions>());
+    let decoded = round_trip_udf(ScalarUDF::from(SparkSessionWindow::new()))?;
+    assert!(decoded.inner().is::<SparkSessionWindow>());
 
     Ok(())
 }

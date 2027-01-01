@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions_aggregate::{bit_and_or_xor, bool_and_or, count, min_max, sum};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -12,9 +13,9 @@ use datafusion_expr::expr_rewriter::{normalize_col, strip_outer_reference};
 use datafusion_expr::logical_plan::{FetchType, SkipType, Subquery};
 use datafusion_expr::utils::{enumerate_grouping_sets, find_aggregate_exprs};
 use datafusion_expr::{
-    Aggregate, AggregateUDF, Expr, ExprSchemable, Extension, GroupingSet, LogicalPlan,
-    LogicalPlanBuilder, Projection, ScalarUDF, SortExpr, Volatility, bitwise_and, bitwise_or,
-    bitwise_shift_left, bitwise_shift_right, cast, col, lit,
+    Aggregate, AggregateUDF, Expr, ExprFunctionExt, ExprSchemable, Extension, GroupingSet,
+    LogicalPlan, LogicalPlanBuilder, Projection, ScalarUDF, SortExpr, Volatility, bitwise_and,
+    bitwise_or, bitwise_shift_left, bitwise_shift_right, cast, col, lit,
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lakeserve_common::spec;
@@ -22,12 +23,15 @@ use lakeserve_common_datafusion::input_file::is_input_file_metadata_function;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::aggregate::avg::SparkAvg;
 use lakeserve_function::aggregate::try_avg::TryAvgFunction;
+use lakeserve_function::scalar::datetime::spark_session_window::SparkSessionWindow;
+use lakeserve_function::scalar::datetime::spark_window_buckets::SparkWindowBuckets;
 use lakeserve_function::scalar::explode::Explode;
 use lakeserve_function::scalar::misc::monotonically_increasing_id::SparkMonotonicallyIncreasingId;
 use lakeserve_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use lakeserve_function::scalar::misc::spark_aes::{SparkAESEncrypt, SparkTryAESEncrypt};
 use lakeserve_function::scalar::misc::spark_partition_id::SparkPartitionId;
 use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
+use lakeserve_function::window::spark_merge_sessions_udwf;
 use lakeserve_logical_plan::monotonic_id::MonotonicIdNode;
 use lakeserve_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 use lakeserve_logical_plan::spark_partition_id::SparkPartitionIdNode;
@@ -112,6 +116,25 @@ fn find_volatile_in_aggregate_context(expr: &Expr) -> Option<String> {
         Ok(TreeNodeRecursion::Continue)
     });
     found_name
+}
+
+/// The function of the time windows that `expr` explodes: the call of `window` or `session_window`.
+fn time_window(expr: &Expr) -> Option<&ScalarUDF> {
+    let Expr::ScalarFunction(explode) = expr else {
+        return None;
+    };
+    match explode.args.as_slice() {
+        [Expr::ScalarFunction(windows)] if explode.func.inner().is::<Explode>() => {
+            let function = windows.func.inner();
+            (function.is::<SparkWindowBuckets>() || function.is::<SparkSessionWindow>())
+                .then_some(windows.func.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn is_session_window(expr: &Expr) -> bool {
+    time_window(expr).is_some_and(|function| function.inner().is::<SparkSessionWindow>())
 }
 
 impl PlanResolver<'_> {
@@ -282,6 +305,16 @@ impl PlanResolver<'_> {
             }
         };
 
+        let session = generator_replacements
+            .iter()
+            .find(|(generator, _)| is_session_window(generator))
+            .map(|(_, column)| column);
+        let input = match session {
+            Some(Expr::Column(session)) => {
+                Self::merge_session_windows(input, &grouping, session, state)?
+            }
+            _ => input,
+        };
         let (input, replacements) =
             Self::materialize_grouping_input_file_metadata(input, &grouping, state)?;
         let rewrite = |named: NamedExpr| -> PlanResult<NamedExpr> {
@@ -1710,7 +1743,26 @@ impl PlanResolver<'_> {
         if !grouping.iter().any(Self::grouping_has_generator) {
             return Ok((input, grouping, vec![]));
         }
+        for group in &grouping {
+            if let Expr::GroupingSet(set) = &group.expr
+                && Self::grouping_set_columns(set)
+                    .into_iter()
+                    .any(is_session_window)
+            {
+                return Err(Self::session_window_in_grouping_sets());
+            }
+        }
         let generators = grouping.iter().map(|x| x.expr.clone()).collect::<Vec<_>>();
+        let windows = generators
+            .iter()
+            .filter(|generator| time_window(generator).is_some())
+            .collect::<HashSet<_>>();
+        if windows.len() > 1 {
+            return Err(PlanError::AnalysisError(
+                "Multiple time/session window expressions would result in a cartesian product of rows, therefore they are currently not supported."
+                    .to_string(),
+            ));
+        }
         let (input, mut grouping) =
             self.rewrite_projection::<ExplodeRewriter>(input, grouping, state)?;
         let mut replacements = vec![];
@@ -1733,6 +1785,51 @@ impl PlanResolver<'_> {
             }
         }
         Ok((input, grouping, replacements))
+    }
+
+    fn session_window_in_grouping_sets() -> PlanError {
+        PlanError::unsupported("`session_window` in GROUPING SETS, ROLLUP or CUBE")
+    }
+
+    /// Puts the session of each row in the column `session`, which holds the window of the row alone.
+    /// The windows of rows with the same other keys belong to one session if they touch.
+    fn merge_session_windows(
+        input: LogicalPlan,
+        grouping: &[NamedExpr],
+        session: &Column,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        if grouping
+            .iter()
+            .any(|group| matches!(group.expr, Expr::GroupingSet(_)))
+        {
+            return Err(Self::session_window_in_grouping_sets());
+        }
+        let window = Expr::Column(session.clone());
+        let keys = grouping
+            .iter()
+            .map(|group| group.expr.clone().unalias())
+            .filter(|key| *key != window)
+            .collect::<Vec<_>>();
+        let name = state.register_field_name("");
+        let merged = spark_merge_sessions_udwf()
+            .call(vec![window.clone()])
+            .partition_by(keys)
+            .order_by(vec![window.field("start").sort(true, true)])
+            .build()?
+            .alias(&name);
+        let columns = input.schema().columns();
+        let columns = columns.into_iter().map(|column| {
+            if column == *session {
+                Expr::Column(Column::from_name(&name)).alias_qualified(column.relation, column.name)
+            } else {
+                Expr::Column(column)
+            }
+        });
+        Ok(LogicalPlanBuilder::from(input)
+            .window(vec![merged])?
+            .project(columns.collect::<Vec<_>>())?
+            .build()?)
     }
 
     /// Whether a grouping expression contains a generator (e.g. `explode`) and so
