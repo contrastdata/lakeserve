@@ -1,12 +1,9 @@
 use std::sync::Arc;
 
 use datafusion_expr::{Expr, LogicalPlan, Projection};
-use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
-use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use lakeserve_common_datafusion::utils::items::ItemTaker;
 
-use crate::error::{PlanError, PlanResult};
+use crate::error::PlanResult;
 use crate::function::get_outer_built_in_generator_functions;
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
@@ -27,15 +24,9 @@ impl PlanResolver<'_> {
         outer: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let Ok(function_name) = <Vec<String>>::from(function).one() else {
-            return Err(PlanError::unsupported(
-                "qualified lateral view function name",
-            ));
-        };
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        if let Some(sql_function) = manager.sql_function(&function_name)?
-            && matches!(sql_function.returns, spec::SqlFunctionReturns::Table(_))
-        {
+        let name = Vec::<String>::from(function.clone());
+        let found = self.find_sql_function(&name, state).await?;
+        if found.is_some_and(|found| found.gives_rows()) {
             // Its rows are those of a subquery, which the arguments correlate with the input.
             let left = input.unwrap_or_else(|| {
                 spec::QueryPlan::new(spec::QueryNode::Empty {
@@ -44,7 +35,7 @@ impl PlanResolver<'_> {
             });
             let call = spec::QueryPlan::new(spec::QueryNode::Read {
                 read_type: spec::ReadType::Udtf(Box::new(spec::ReadUdtf {
-                    name: spec::ObjectName::bare(function_name),
+                    name: function,
                     arguments,
                     named_arguments,
                     options: vec![],
@@ -75,13 +66,14 @@ impl PlanResolver<'_> {
         };
         let schema = input.schema().clone();
 
-        let function_name = if outer {
-            get_outer_built_in_generator_functions(&function_name).to_string()
-        } else {
-            function_name
+        let function_name = match function.parts() {
+            [name] if outer => spec::ObjectName::bare(
+                get_outer_built_in_generator_functions(name.as_ref()).to_string(),
+            ),
+            _ => function,
         };
         let expression = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-            function_name: spec::ObjectName::bare(function_name),
+            function_name,
             arguments,
             named_arguments,
             is_distinct: false,

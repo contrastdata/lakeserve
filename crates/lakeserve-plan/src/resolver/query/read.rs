@@ -20,7 +20,6 @@ use lakeserve_common_datafusion::rename::logical_plan::{
     rename_logical_plan, rename_logical_plan_reusing_projection,
 };
 use lakeserve_common_datafusion::rename::table_provider::RenameTableProvider;
-use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_source::datasource::{
     DataSource, DataSourceRegistry, FileSample, OptionLayer, SourceInfo,
 };
@@ -42,7 +41,7 @@ use crate::resolver::state::PlanResolverState;
 
 /// The table functions that read files, as DuckDB names them, and the data source each reads;
 /// `read_files` reads the one its `format` argument or its files' extension names.
-const FILE_READ_FUNCTIONS: [(&str, Option<&str>); 7] = [
+pub(in crate::resolver) const FILE_READ_FUNCTIONS: [(&str, Option<&str>); 7] = [
     ("read_files", None),
     ("read_parquet", Some("parquet")),
     ("read_csv", Some("csv")),
@@ -705,11 +704,8 @@ impl PlanResolver<'_> {
         if !options.is_empty() {
             return Err(PlanError::todo("ReadType::UDTF options"));
         }
-        let Ok(function_name) = <Vec<String>>::from(name).one() else {
-            return Err(PlanError::unsupported("qualified table function name"));
-        };
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        if let Some(function) = manager.sql_function(&function_name)? {
+        let function_name = Vec::<String>::from(name);
+        if let Some(function) = self.find_sql_function(&function_name, state).await? {
             let named = (named_arguments.into_iter())
                 .map(|(name, argument)| (name.into(), argument))
                 .collect();
@@ -717,6 +713,15 @@ impl PlanResolver<'_> {
                 .resolve_sql_table_function(&function, arguments, named, state)
                 .await;
         }
+        let function_name = match <[String; 1]>::try_from(function_name) {
+            Ok([name]) => name,
+            Err(name) => {
+                return Err(PlanError::condition(
+                    "UNRESOLVABLE_TABLE_VALUED_FUNCTION",
+                    &[("name", &quoted_name(&name))],
+                ));
+            }
+        };
         let canonical_function_name = function_name.to_ascii_lowercase();
         // A table function that the session registered, such as a Python UDTF, keeps its name.
         if let Some((_, format)) = FILE_READ_FUNCTIONS

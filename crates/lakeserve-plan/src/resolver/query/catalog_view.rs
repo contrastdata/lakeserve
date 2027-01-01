@@ -62,11 +62,7 @@ impl PlanResolver<'_> {
         else {
             return Err(PlanError::invalid("view definition must be a query"));
         };
-        let resolver = PlanResolver {
-            ctx: self.ctx,
-            config: Arc::new(self.config.with_view_settings(&origin.settings)),
-            buffered_target: self.buffered_target,
-        };
+        let resolver = self.with_settings_of_creation(&origin.settings);
         let plan = {
             let mut scope = state.enter_own_scope();
             let state = scope.state();

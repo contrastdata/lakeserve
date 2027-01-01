@@ -14,6 +14,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::list_built_in_function_statuses;
 use crate::resolver::PlanResolver;
 use crate::resolver::command::session_variable::session_variable_name;
+use crate::resolver::sql_function::CreatedFunction;
 use crate::resolver::state::PlanResolverState;
 
 mod analyze;
@@ -181,6 +182,7 @@ impl PlanResolver<'_> {
             CommandNode::GetFunction { function } => {
                 self.resolve_catalog_command(CatalogCommand::GetFunction {
                     function: function.into(),
+                    system_functions: list_built_in_function_statuses(),
                 })
             }
             CommandNode::DatabaseExists { database } => {
@@ -238,6 +240,21 @@ impl PlanResolver<'_> {
                 database: database.into(),
                 options: DropDatabaseOptions { if_exists, cascade },
             }),
+            CommandNode::CreateFunction {
+                name,
+                function,
+                definition,
+                replace,
+                if_not_exists,
+            } => {
+                let created = CreatedFunction {
+                    name,
+                    function,
+                    definition,
+                };
+                self.resolve_create_function(created, replace, if_not_exists, state)
+                    .await
+            }
             CommandNode::CreateTemporaryFunction { function, replace } => {
                 self.resolve_create_temporary_function(function, replace, state)
                     .await
@@ -246,11 +263,7 @@ impl PlanResolver<'_> {
                 function,
                 if_exists,
                 is_temporary,
-            } => self.resolve_catalog_command(CatalogCommand::DropFunction {
-                function: function.into(),
-                if_exists,
-                is_temporary,
-            }),
+            } => self.resolve_drop_function(function, if_exists, is_temporary),
             CommandNode::DropTable {
                 table,
                 if_exists,
@@ -395,8 +408,11 @@ impl PlanResolver<'_> {
             CommandNode::RegisterTableFunction(function) => {
                 self.resolve_catalog_register_table_function(function, state)
             }
-            CommandNode::RefreshFunction { .. } => {
-                Err(PlanError::todo("CommandNode::RefreshFunction"))
+            CommandNode::RefreshFunction { function } => {
+                self.check_stored_function_name("REFRESH FUNCTION", &function, "")?;
+                self.resolve_catalog_command(CatalogCommand::RefreshFunction {
+                    function: function.into(),
+                })
             }
             CommandNode::CreateView { view, definition } => {
                 self.resolve_catalog_create_view(view, definition, state)

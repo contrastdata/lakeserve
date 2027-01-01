@@ -100,9 +100,9 @@ impl From<CatalogError> for PlanError {
             e @ (CatalogError::AlreadyExists(_, _) | CatalogError::SchemaNotEmpty(_)) => {
                 PlanError::AnalysisError(e.to_string())
             }
-            CatalogError::Condition(message) | CatalogError::Conflict(message) => {
-                PlanError::AnalysisError(message)
-            }
+            CatalogError::Condition(message)
+            | CatalogError::UnresolvedRoutine(message)
+            | CatalogError::Conflict(message) => PlanError::AnalysisError(message),
             CatalogError::NotSupported(message) => PlanError::NotSupported(message),
             CatalogError::UnsupportedCapability(message) => PlanError::NotSupported(message),
             e @ CatalogError::CommitStateUnknown(_) => {

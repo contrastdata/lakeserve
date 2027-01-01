@@ -56,6 +56,9 @@ pub enum CatalogError {
     /// The schema of this name holds objects, and is dropped only with them.
     #[error("{}", condition_message("SCHEMA_NOT_EMPTY", &[("schemaName", &quoted_as_written(.0))]))]
     SchemaNotEmpty(String),
+    /// No function that a statement can reach has the name.
+    #[error("{0}")]
+    UnresolvedRoutine(String),
     /// One of Spark's error conditions, with its message: see [`CatalogError::condition`].
     #[error("{0}")]
     Condition(String),

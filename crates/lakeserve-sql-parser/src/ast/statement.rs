@@ -336,8 +336,8 @@ pub enum Statement {
         function: Function,
         if_not_exists: Option<(If, Not, Exists)>,
         name: ObjectName,
-        #[parser(function = |(_, q, e, d), o| compose((q, e, d), o))]
-        definition: FunctionDefinition,
+        #[parser(function = |(_, q, e, d), o| compose(compose((q, e, d), o), o))]
+        definition: Sourced<FunctionDefinition>,
     },
     DropFunction {
         drop: Drop,

@@ -178,9 +178,10 @@ pub(super) struct PlanResolverState {
     config: PlanResolverStateConfig,
     /// What a name of a session variable stands for.
     pub(super) session_variables: SessionVariableUse,
-    /// The persistent view that the statement creates, as error messages name it.
-    pub(super) created_view: Option<String>,
-    /// The SQL functions whose bodies are being resolved, in lower case.
+    /// The persistent object that the statement creates: its kind, and its name as error messages
+    /// have it.
+    pub(super) created: Option<(&'static str, String)>,
+    /// The names in full of the SQL functions whose bodies are being resolved, in lower case.
     pub(super) sql_functions: Vec<String>,
     /// The parameters of the statement, which stand for their values wherever it has their markers.
     parameters: Parameters,
@@ -270,7 +271,7 @@ impl PlanResolverState {
             subquery_references: HashMap::new(),
             config: PlanResolverStateConfig::default(),
             session_variables: SessionVariableUse::default(),
-            created_view: None,
+            created: None,
             sql_functions: vec![],
             parameters: Parameters::default(),
             lambda_param_scopes: Vec::new(),
@@ -664,17 +665,17 @@ impl PlanResolverState {
         }
     }
 
-    /// Refuses that a persistent view, which other sessions can read, reads something that only
+    /// Refuses that a persistent object, which other sessions can use, uses something that only
     /// this one has: the `kind` called `name`.
     pub(super) fn check_persistent(&self, kind: &str, name: &str) -> PlanResult<()> {
-        let Some(view) = &self.created_view else {
+        let Some((created_kind, created)) = &self.created else {
             return Ok(());
         };
         Err(PlanError::condition(
             "INVALID_TEMP_OBJ_REFERENCE",
             &[
-                ("objName", view),
-                ("obj", "VIEW"),
+                ("objName", created),
+                ("obj", created_kind),
                 ("tempObjName", &quoted_name(&[name])),
                 ("tempObj", kind),
             ],

@@ -319,10 +319,11 @@ Without a seed, each batch draws a new random seed.
 
 ## User-defined functions
 
-`CREATE TEMPORARY FUNCTION` makes a function whose body is SQL. It belongs to the session:
+`CREATE FUNCTION` makes a function whose body is SQL. The catalog keeps it, as it does a view, and
+`CREATE TEMPORARY FUNCTION` makes one for the session:
 
 ```sql
-CREATE TEMPORARY FUNCTION net(price DECIMAL(10, 2), rate DOUBLE DEFAULT 0.19)
+CREATE FUNCTION net(price DECIMAL(10, 2), rate DOUBLE DEFAULT 0.19)
   RETURNS DECIMAL(10, 2) RETURN price / (1 + rate);
 CREATE TEMPORARY FUNCTION last_order(customer INT)
   RETURNS DATE RETURN SELECT max(ordered) FROM orders WHERE customer_id = customer;
@@ -330,7 +331,7 @@ CREATE TEMPORARY FUNCTION orders_of(customer INT)
   RETURNS TABLE (id INT, ordered DATE)
   RETURN SELECT id, ordered FROM orders WHERE customer_id = customer;
 
-SELECT net(amount), last_order(customer_id) FROM orders;
+SELECT net(amount), sales.net(amount, 0.07), last_order(customer_id) FROM orders;
 SELECT * FROM orders_of(customer => 7);
 ```
 
@@ -341,11 +342,19 @@ SELECT * FROM orders_of(customer => 7);
   parameter. The body sees no CTEs or other names of the statement that calls it.
 - The body is resolved for each call, and reads what its tables have then. A call of a function
   that was dropped since fails.
+- A name without a database is first that of a built-in function or one of the session, and then that
+  of one in the current database. `database.name` and `catalog.database.name` are those of a catalog.
+- A function of a catalog means the same in every session: the names of tables and functions in its
+  body are of the database that was the current one when it was created, and it keeps the settings of
+  then, such as `spark.sql.ansi.enabled`. It cannot use temporary functions, views or variables.
+  (In Spark, its tables are those of the session that calls it.)
+- A catalog keeps a function as the property `lakeserve.function.<name>` of its database, which other
+  engines do not read. Catalogs without properties of databases refuse `CREATE FUNCTION`.
 - `OR REPLACE` replaces a function. `DESCRIBE FUNCTION [EXTENDED]` shows its parameters, result and
-  body, `SHOW USER FUNCTIONS` lists the session's functions, and `DROP TEMPORARY FUNCTION` drops one.
+  body, `SHOW USER FUNCTIONS` lists those of the session and of a database, and `DROP [TEMPORARY]
+  FUNCTION` drops one.
 - A scalar function cannot contain aggregate functions, window functions or generators, but for
   those in a query. A function with a query does not take an aggregate or a subquery as an argument.
-- No catalog keeps functions: `CREATE FUNCTION` without `TEMPORARY` is refused.
 
 Python, Scala and Java user-defined functions, user-defined aggregate and table functions, and
 pandas functions are a work in progress. Every API rejects them with an

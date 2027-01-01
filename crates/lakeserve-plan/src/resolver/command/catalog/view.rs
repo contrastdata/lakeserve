@@ -48,7 +48,7 @@ impl PlanResolver<'_> {
         } = definition;
         let manager = self.ctx.extension::<CatalogManager>()?;
         let name = manager.resolve_fully_qualified_object_name(view.parts())?;
-        state.created_view = Some(quoted_name(&name));
+        state.created = Some(("VIEW", quoted_name(&name)));
         // Resolve the query plan to register fields in state and extract column types.
         let resolved_input = self.resolve_query_plan(*input, state).await?;
         let query_columns = Self::get_field_names(resolved_input.schema(), state)?;

@@ -11957,6 +11957,12 @@
               }
             },
             {
+              "name": "SourceFunctionDefinition",
+              "node": {
+                "nonTerminal": "FunctionDefinition"
+              }
+            },
+            {
               "name": "SourceQuery",
               "node": {
                 "nonTerminal": "Query"
@@ -12594,7 +12600,7 @@
                         "nonTerminal": "ObjectName"
                       },
                       {
-                        "nonTerminal": "FunctionDefinition"
+                        "nonTerminal": "SourceFunctionDefinition"
                       }
                     ]
                   },

@@ -1175,6 +1175,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `PIVOT` and `UNPIVOT` after an alias, as in `FROM (SELECT ...) t PIVOT (...)`, and after a join,
   which they then take as a whole. They were syntax errors.
 
+- **[`CREATE FUNCTION`](docs/sql-functions.md#user-defined-functions) keeps a function in the catalog.** Functions whose bodies are SQL were those of a session alone. Every session and every view can now call one, as `name` in its database or as `database.name`. Also `DROP FUNCTION`, `REFRESH FUNCTION` and `spark.catalog.getFunction`.
+
 - XML files are read as in Spark: `spark.read.xml(path, rowTag="book")`, `read_xml`, and tables and
   views `USING xml`, with an inferred schema or a given one and Spark's
   [options](docs/sql-data-sources.md#xml). `spark.read.xml` also reads a DataFrame of strings, and

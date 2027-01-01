@@ -40,7 +40,8 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `ALTER VIEW` | Stable | `AS` a query, `RENAME TO`, and for persistent views `SET` and `UNSET TBLPROPERTIES`. A rename creates the view under its new name and then drops the old one. |
 | `DROP VIEW` | Stable | Temporary or persistent views, with `IF EXISTS`. |
 | `CREATE TEMPORARY FUNCTION` | Stable | Functions whose bodies are SQL, scalar or `RETURNS TABLE`, with defaults and `OR REPLACE`. Not `AS` a class. See [user-defined functions](sql-functions.md#user-defined-functions). |
-| `CREATE FUNCTION` | Not implemented | No catalog keeps functions. |
+| `CREATE FUNCTION` | Stable | As the above, kept by the catalog, with `IF NOT EXISTS`. Called by `name`, `database.name` or `catalog.database.name`. Catalogs keep it among the properties of the database, so those without database properties (Iceberg in a directory) refuse it. |
+| `DROP FUNCTION`, `REFRESH FUNCTION` | Stable | With `IF EXISTS`. |
 | `DROP TEMPORARY FUNCTION` | Stable | With `IF EXISTS`. |
 | `REFRESH FUNCTION` | Not implemented | |
 | `REFRESH TABLE` | Stable | Drops what the server holds of the table, also which files it found. Fails if the table does not exist. |
@@ -152,7 +153,7 @@ operators, so no mode reproduces Spark's text. A query that runs on workers gets
 These Spark statements fail with a syntax error:
 
 - `CREATE`, `ALTER` and `DROP CATALOG`. Catalogs come from the server configuration.
-- `CREATE FUNCTION` without `TEMPORARY` (see above).
+- `CREATE FUNCTION ... AS 'class'` (see above).
 - `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
 - `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
 - Change queries (`CHANGES FROM VERSION ...`).
