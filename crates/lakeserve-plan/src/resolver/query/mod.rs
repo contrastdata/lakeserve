@@ -220,16 +220,11 @@ impl PlanResolver<'_> {
             }
             QueryNode::RepartitionByExpression {
                 input,
-                partition_expressions,
+                keys,
                 num_partitions,
             } => {
-                self.resolve_query_repartition_by_expression(
-                    *input,
-                    partition_expressions,
-                    num_partitions,
-                    state,
-                )
-                .await?
+                self.resolve_query_repartition_by_expression(*input, keys, num_partitions, state)
+                    .await?
             }
             QueryNode::MapPartitions {
                 input,

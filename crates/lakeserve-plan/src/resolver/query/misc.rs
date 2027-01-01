@@ -152,7 +152,8 @@ impl PlanResolver<'_> {
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
 
-        if name.eq_ignore_ascii_case("REPARTITION") {
+        let by_range = name.eq_ignore_ascii_case("REPARTITION_BY_RANGE");
+        if by_range || name.eq_ignore_ascii_case("REPARTITION") {
             let mut parameters = parameters.into_iter().peekable();
             let num_partitions = if parameters.peek().is_some_and(is_partition_count_literal) {
                 let parameter = parameters
@@ -179,16 +180,27 @@ impl PlanResolver<'_> {
                             is_metadata_column: false,
                         })
                     }
-                    _ => Err(PlanError::analysis(
-                        "REPARTITION hint parameters must be column names after the optional partition count",
-                    )),
+                    _ => Err(PlanError::analysis(format!(
+                        "{} hint parameters must be column names after the optional partition count",
+                        name.to_uppercase()
+                    ))),
                 })
                 .collect::<PlanResult<Vec<_>>>()?;
             // Without a count, the repartition is into the query's partitions, as `repartition`
             // without one is: they follow the cores of the processes that run the query.
             if !columns.is_empty() {
+                let keys = if by_range {
+                    let ascending = |column| spec::SortOrder {
+                        child: Box::new(column),
+                        direction: spec::SortDirection::Unspecified,
+                        null_ordering: spec::NullOrdering::Unspecified,
+                    };
+                    spec::RepartitionKeys::Range(columns.into_iter().map(ascending).collect())
+                } else {
+                    spec::RepartitionKeys::Hash(columns)
+                };
                 return self
-                    .resolve_repartition_by_expression(input, columns, num_partitions, state)
+                    .resolve_repartition_by_expression(input, keys, num_partitions, state)
                     .await;
             }
             return Ok(LogicalPlan::Extension(Extension {

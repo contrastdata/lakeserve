@@ -1267,10 +1267,12 @@ fn table_argument_with_partitioning(
             };
             spec::QueryPlan::new(spec::QueryNode::RepartitionByExpression {
                 input: Box::new(plan),
-                partition_expressions: items
-                    .into_iter()
-                    .map(from_ast_expression)
-                    .collect::<SqlResult<_>>()?,
+                keys: spec::RepartitionKeys::Hash(
+                    items
+                        .into_iter()
+                        .map(from_ast_expression)
+                        .collect::<SqlResult<_>>()?,
+                ),
                 num_partitions: None,
             })
         }

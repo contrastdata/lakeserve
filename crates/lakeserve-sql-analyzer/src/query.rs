@@ -206,10 +206,12 @@ fn query_plan_with_modifiers(
     let plan = if let Some(items) = distribute_by {
         spec::QueryPlan::new(spec::QueryNode::RepartitionByExpression {
             input: Box::new(plan),
-            partition_expressions: items
-                .into_iter()
-                .map(from_ast_expression)
-                .collect::<SqlResult<_>>()?,
+            keys: spec::RepartitionKeys::Hash(
+                items
+                    .into_iter()
+                    .map(from_ast_expression)
+                    .collect::<SqlResult<_>>()?,
+            ),
             num_partitions: None,
         })
     } else {

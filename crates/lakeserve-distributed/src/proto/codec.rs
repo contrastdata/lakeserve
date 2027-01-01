@@ -142,6 +142,7 @@ use lakeserve_function::aggregate::most_frequent::MostFrequentValues;
 use lakeserve_function::aggregate::percentile::PercentileFunction;
 use lakeserve_function::aggregate::percentile_disc::PercentileDisc;
 use lakeserve_function::aggregate::product::ProductFunction;
+use lakeserve_function::aggregate::range_bounds::RangeBounds;
 use lakeserve_function::aggregate::regr::{Regr, RegrType};
 use lakeserve_function::aggregate::schema_of_variant_agg::SchemaOfVariantAggFunction;
 use lakeserve_function::aggregate::skewness::SkewnessFunc;
@@ -229,6 +230,7 @@ use lakeserve_function::scalar::math::spark_unhex::SparkUnHex;
 use lakeserve_function::scalar::math::spark_uniform::SparkUniform;
 use lakeserve_function::scalar::misc::hll_sketch::{HllSketchEstimateFunction, HllUnionFunction};
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
+use lakeserve_function::scalar::misc::range_partition_id::RangePartitionId;
 use lakeserve_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use lakeserve_function::scalar::misc::spark_aes::{
     SparkAESDecrypt, SparkAESEncrypt, SparkTryAESDecrypt, SparkTryAESEncrypt,

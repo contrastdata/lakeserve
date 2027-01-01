@@ -10,6 +10,8 @@ pub enum ExplicitRepartitionKind {
     Coalesce,
     RoundRobin,
     Hash,
+    /// By an expression that is the number of each row's partition, an INT below their count.
+    PartitionId,
 }
 
 impl ExplicitRepartitionKind {
@@ -18,6 +20,7 @@ impl ExplicitRepartitionKind {
             Self::Coalesce => "coalesce",
             Self::RoundRobin => "round_robin",
             Self::Hash => "hash",
+            Self::PartitionId => "partition_id",
         }
     }
 }

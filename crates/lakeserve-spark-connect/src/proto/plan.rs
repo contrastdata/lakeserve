@@ -884,10 +884,7 @@ impl RelationNode {
                     num_partitions,
                 } = *repartition;
                 let input = input.required("repartition by expression input")?;
-                let partition_expressions = partition_exprs
-                    .into_iter()
-                    .map(|x| x.try_into())
-                    .collect::<SparkResult<Vec<_>>>()?;
+                let keys = repartition_keys(partition_exprs)?;
                 let num_partitions = num_partitions
                     .map(usize::try_from)
                     .transpose()
@@ -895,7 +892,7 @@ impl RelationNode {
                 Ok(RelationNode::Query(
                     spec::QueryNode::RepartitionByExpression {
                         input: Box::new((*input).try_into()?),
-                        partition_expressions,
+                        keys,
                         num_partitions,
                     },
                 ))
@@ -1397,6 +1394,52 @@ impl RelationNode {
 }
 
 /// The name that a string of the client spells, which may be qualified and quoted.
+/// What decides the partitions of a repartition: the client sends ranges as sort orders and a
+/// partition ID in an expression of its own.
+fn repartition_keys(expressions: Vec<sc::Expression>) -> SparkResult<spec::RepartitionKeys> {
+    if let [
+        sc::Expression {
+            expr_type: Some(sc::expression::ExprType::DirectShufflePartitionId(id)),
+            ..
+        },
+    ] = expressions.as_slice()
+    {
+        let id = id.child.clone().required("partition ID")?;
+        return Ok(spec::RepartitionKeys::PartitionId(Box::new(
+            (*id).try_into()?,
+        )));
+    }
+    let is_order = |expression: &sc::Expression| {
+        matches!(
+            expression.expr_type,
+            Some(sc::expression::ExprType::SortOrder(_))
+        )
+    };
+    if !expressions.iter().any(is_order) {
+        let keys = expressions.into_iter().map(|x| x.try_into());
+        return Ok(spec::RepartitionKeys::Hash(
+            keys.collect::<SparkResult<_>>()?,
+        ));
+    }
+    let orders = expressions.into_iter().map(|x| match x.expr_type {
+        Some(sc::expression::ExprType::SortOrder(order)) => (*order).try_into(),
+        expr_type => Ok(spec::SortOrder {
+            child: Box::new(
+                sc::Expression {
+                    common: x.common,
+                    expr_type,
+                }
+                .try_into()?,
+            ),
+            direction: spec::SortDirection::Unspecified,
+            null_ordering: spec::NullOrdering::Unspecified,
+        }),
+    });
+    Ok(spec::RepartitionKeys::Range(
+        orders.collect::<SparkResult<_>>()?,
+    ))
+}
+
 fn object_name(name: &str) -> SparkResult<spec::ObjectName> {
     Ok(from_ast_object_name(parse_object_name(name)?)?)
 }

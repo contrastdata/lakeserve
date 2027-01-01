@@ -22,7 +22,9 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchema, Statistics, internal_datafusion_err, internal_err};
+use datafusion_common::{
+    DFSchema, ScalarValue, SplitPoint, Statistics, internal_datafusion_err, internal_err,
+};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
@@ -688,6 +690,27 @@ fn plan_explicit_partitioning(
                 .map(|e| planner.create_physical_expr(e, schema, session, planning_ctx))
                 .collect::<datafusion_common::Result<Vec<_>>>()?;
             Ok(Partitioning::Hash(expressions, num_partitions))
+        }
+        ExplicitRepartitionKind::PartitionId => {
+            let ([id], Some(num_partitions)) = (expressions, num_partitions) else {
+                return internal_err!(
+                    "explicit repartitioning by partition ID requires one expression and a count"
+                );
+            };
+            if num_partitions == 1 {
+                return Ok(Partitioning::UnknownPartitioning(1));
+            }
+            let id = planner.create_physical_expr(id, schema, session, planning_ctx)?;
+            let Some(ordering) = LexOrdering::new([PhysicalSortExpr::new_default(id)]) else {
+                return internal_err!("the order of partition IDs cannot be empty");
+            };
+            // Each partition starts at its number.
+            let starts = (1..num_partitions)
+                .map(|id| SplitPoint::new(vec![ScalarValue::from(id as i32)]))
+                .collect();
+            Ok(Partitioning::Range(RangePartitioning::try_new(
+                ordering, starts,
+            )?))
         }
     }
 }

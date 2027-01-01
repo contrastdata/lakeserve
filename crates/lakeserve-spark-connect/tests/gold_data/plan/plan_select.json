@@ -5189,17 +5189,19 @@
                                       },
                                       "planId": null
                                     },
-                                    "partitionExpressions": [
-                                      {
-                                        "unresolvedAttribute": {
-                                          "name": [
-                                            "col1"
-                                          ],
-                                          "planId": null,
-                                          "isMetadataColumn": false
+                                    "keys": {
+                                      "hash": [
+                                        {
+                                          "unresolvedAttribute": {
+                                            "name": [
+                                              "col1"
+                                            ],
+                                            "planId": null,
+                                            "isMetadataColumn": false
+                                          }
                                         }
-                                      }
-                                    ],
+                                      ]
+                                    },
                                     "numPartitions": null
                                   },
                                   "planId": null
@@ -5274,17 +5276,19 @@
                                       },
                                       "planId": null
                                     },
-                                    "partitionExpressions": [
-                                      {
-                                        "unresolvedAttribute": {
-                                          "name": [
-                                            "col1"
-                                          ],
-                                          "planId": null,
-                                          "isMetadataColumn": false
+                                    "keys": {
+                                      "hash": [
+                                        {
+                                          "unresolvedAttribute": {
+                                            "name": [
+                                              "col1"
+                                            ],
+                                            "planId": null,
+                                            "isMetadataColumn": false
+                                          }
                                         }
-                                      }
-                                    ],
+                                      ]
+                                    },
                                     "numPartitions": null
                                   },
                                   "planId": null

@@ -397,6 +397,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - The types of CSV files read with `inferSchema`, and of JSON files, come from all files. Only 10 of
   them were read, and a type that did not fit the others failed the read.
+- `df.repartitionByRange` and the hint `REPARTITION_BY_RANGE` put rows in partitions by consecutive
+  ranges of the keys, so that files written from them do not overlap. They went by the hash of the
+  keys, or were ignored. `df.repartitionById` and `df.zipWithIndex()` work.
 - `INSERT INTO t VALUES ...` into an Iceberg table works on a server without a configured catalog. It
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.

@@ -305,7 +305,7 @@ pub enum QueryNode {
     },
     RepartitionByExpression {
         input: Box<QueryPlan>,
-        partition_expressions: Vec<Expr>,
+        keys: RepartitionKeys,
         num_partitions: Option<usize>,
     },
     /// Hive's script transformation (`SELECT TRANSFORM ... USING 'script'`).
@@ -1188,6 +1188,19 @@ pub struct PivotValue {
     /// scalar. A single-element list is the common case; multiple elements form a struct pivot.
     pub values: Vec<Expr>,
     pub alias: Option<Identifier>,
+}
+
+/// What decides the partition of a row that a query repartitions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum RepartitionKeys {
+    /// The hash of the keys.
+    Hash(Vec<Expr>),
+    /// The range that the keys are in, of as many ranges with about as many rows each. The
+    /// partitions are in the order of the keys.
+    Range(Vec<SortOrder>),
+    /// The number of the partition, an INT. It is taken modulo the number of partitions.
+    PartitionId(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

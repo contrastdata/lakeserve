@@ -172,7 +172,7 @@ impl Mentions {
     }
 
     fn plan(&mut self, plan: &spec::QueryPlan) {
-        use spec::QueryNode;
+        use spec::{QueryNode, RepartitionKeys};
         match &plan.node {
             QueryNode::Read {
                 read_type: spec::ReadType::NamedTable(table),
@@ -251,14 +251,21 @@ impl Mentions {
             QueryNode::WithColumns {
                 input,
                 aliases: expressions,
-            }
-            | QueryNode::RepartitionByExpression {
-                input,
-                partition_expressions: expressions,
-                ..
             } => {
                 self.plan(input);
                 self.exprs(expressions);
+            }
+            QueryNode::RepartitionByExpression { input, keys, .. } => {
+                self.plan(input);
+                match keys {
+                    RepartitionKeys::Hash(keys) => self.exprs(keys),
+                    RepartitionKeys::Range(orders) => {
+                        for order in orders {
+                            self.expr(&order.child);
+                        }
+                    }
+                    RepartitionKeys::PartitionId(id) => self.expr(id),
+                }
             }
             QueryNode::LateralView {
                 input, arguments, ..

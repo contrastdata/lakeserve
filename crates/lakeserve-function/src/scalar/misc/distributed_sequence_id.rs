@@ -2,10 +2,10 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result, exec_err};
 use datafusion_expr::{ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
-use datafusion_expr_common::signature::{Signature, Volatility};
+use datafusion_expr_common::signature::{Signature, TypeSignature, Volatility};
 
 /// `distributed_sequence_id(true)`: the number of a row, from 0, in the order of all rows. Pandas
-/// on Spark makes the index of a DataFrame of it.
+/// on Spark makes the index of a DataFrame of it, and `zipWithIndex` calls it without an argument.
 ///
 /// Like `monotonically_increasing_id`, this only marks a place, which the resolver replaces.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -22,7 +22,10 @@ impl Default for DistributedSequenceId {
 impl DistributedSequenceId {
     pub fn new() -> Self {
         Self {
-            signature: Signature::any(1, Volatility::Volatile),
+            signature: Signature::one_of(
+                vec![TypeSignature::Nullary, TypeSignature::Any(1)],
+                Volatility::Volatile,
+            ),
         }
     }
 }

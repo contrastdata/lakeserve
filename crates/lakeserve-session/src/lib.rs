@@ -141,6 +141,7 @@ mod tests {
     mod range_arguments;
     mod recursive_ctes;
     mod register_table;
+    mod repartition_hints;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_manifests;

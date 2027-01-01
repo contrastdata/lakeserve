@@ -416,6 +416,7 @@ impl RemoteExecutionCodec {
             "input_file_name" => Ok(Arc::new(ScalarUDF::from(InputFileNameFunc::new()))),
             "theta_difference" => Ok(Arc::new(ScalarUDF::from(ThetaDifferenceFunction::new()))),
             "theta_intersection" => Ok(Arc::new(ScalarUDF::from(ThetaIntersectionFunction::new()))),
+            "range_partition_id" => Ok(Arc::new(ScalarUDF::from(RangePartitionId::new()))),
             "theta_sketch_estimate" => Ok(Arc::new(ScalarUDF::from(
                 ThetaSketchEstimateFunction::new(),
             ))),
@@ -743,6 +744,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<InputFileNameFunc>()
             || node_inner.is::<ThetaDifferenceFunction>()
             || node_inner.is::<ThetaIntersectionFunction>()
+            || node_inner.is::<RangePartitionId>()
             || node_inner.is::<ThetaSketchEstimateFunction>()
             || node_inner.is::<ThetaUnionFunction>()
             || node_inner.is::<SparkUnbase64>()
@@ -1035,6 +1037,7 @@ impl RemoteExecutionCodec {
                 "hll_union_agg" => Ok(Arc::new(AggregateUDF::from(HllUnionAggFunction::new()))),
                 "kurtosis" => Ok(Arc::new(AggregateUDF::from(KurtosisFunction::new()))),
                 "max" => Ok(datafusion::functions_aggregate::min_max::max_udaf()),
+                "range_bounds" => Ok(Arc::new(AggregateUDF::from(RangeBounds::new()))),
                 "max_by" => Ok(Arc::new(AggregateUDF::from(MaxByFunction::new()))),
                 "min_by" => Ok(Arc::new(AggregateUDF::from(MinByFunction::new()))),
                 "mode" => Ok(Arc::new(AggregateUDF::from(ModeFunction::new()))),
@@ -1174,6 +1177,7 @@ impl RemoteExecutionCodec {
             || node.inner().is::<Regr>()
             || node.inner().is::<SchemaOfVariantAggFunction>()
             || node.inner().is::<SkewnessFunc>()
+            || node.inner().is::<RangeBounds>()
             || node.inner().is::<ThetaIntersectionAggFunction>()
             || node.inner().is::<ThetaSketchAggFunction>()
             || node

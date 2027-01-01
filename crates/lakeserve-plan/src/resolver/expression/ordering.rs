@@ -16,7 +16,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::expression::string_arguments::is_binary;
 use crate::resolver::state::PlanResolverState;
 
-fn type_name(data_type: &DataType) -> String {
+pub(crate) fn type_name(data_type: &DataType) -> String {
     spark_sql_type(&Field::new("value", data_type.clone(), true))
 }
 

@@ -10,6 +10,7 @@ mod functions_utils;
 mod hll_sketch;
 pub mod infallible;
 mod kll;
+pub mod range_keys;
 pub mod scalar;
 mod schema_inference;
 pub mod sketch {
