@@ -156,6 +156,26 @@ Beside the columns that the table has now, it has `_change_type` (`INSERT` or `D
 - Snapshots that only rewrite files, such as those of `rewrite_data_files`, change no row.
 - Tables whose snapshots have delete files (`merge-on-read`) fail with an error, as in Spark.
 
+`create_changelog_view` makes a temporary view of the changes without the rows that were only
+copied:
+
+```sql
+CALL system.create_changelog_view(table => 'events', identifier_columns => array('id'));
+SELECT * FROM events_changes ORDER BY _change_ordinal;
+```
+
+- The view is named after the table, `events_changes`, or as `changelog_view` says. A view of that
+  name is replaced.
+- `options` has the read options above, as in
+  `options => map('start-snapshot-id', '42')`.
+- With `identifier_columns`, or the table's identifier fields and `compute_updates => true`, a row
+  that a snapshot deletes and one that it inserts with the same identifier are an `UPDATE_BEFORE`
+  and an `UPDATE_AFTER`. Reading the view fails if a snapshot has several rows of one identifier.
+- With `net_changes => true` the view has only what is left of all changes together: a row that one
+  snapshot inserts and a later one deletes does not appear.
+- The view reads the table when it is queried, so it also has the changes of later snapshots unless
+  `options` ends it.
+
 ### Storage credentials
 
 Pass storage credentials for one read as read options, with Iceberg's FileIO names:
@@ -952,6 +972,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `publish_changes` | `table`, `wap_id` | `cherrypick_snapshot` of the snapshot staged under `wap_id`. | Experimental |
 | `fast_forward` | `table`, `branch`, `to` | Moves `branch` to the head of `to`, which must descend from it. Returns `branch_updated`, `previous_ref`, `updated_ref`. | Stable |
 | `ancestors_of` | `table`, `snapshot_id` (optional) | Lists the snapshot (default current) and its ancestors. Returns `snapshot_id`, `timestamp` (milliseconds). | Stable |
+| `create_changelog_view` | `table`, `changelog_view`, `options`, `compute_updates`, `identifier_columns`, `net_changes` (all but `table` optional) | Creates a temporary view of the rows that changed. See [Changes](#changes). Returns `changelog_view`. | Experimental |
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
 | `materialize_index` | `table`, `index_name`, `where`, `max_files`, `max_bytes`, `dry_run`, `verify` (first two required) | [Builds missing text indexes](#materializing-an-index) for a bounded batch of Parquet files. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
@@ -964,8 +985,8 @@ These procedures are Not implemented:
 
 - `rewrite_position_delete_files` fails with an error pointing to Spark or the catalog's table
   optimizers.
-- `migrate`, `snapshot`, `register_table`, `create_changelog_view`, `compute_partition_stats`
-  and `rewrite_table_path` are rejected.
+- `migrate`, `snapshot`, `register_table`, `compute_partition_stats` and `rewrite_table_path` are
+  rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
 

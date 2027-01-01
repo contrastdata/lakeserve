@@ -886,6 +886,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `end-snapshot-id`, `start-timestamp` and `end-timestamp` choose the snapshots. See
   [Changes](docs/iceberg.md#changes).
 
+- `CALL system.create_changelog_view(table => 't')` makes a temporary view of an Iceberg table's
+  changes without the rows that a write only copied. With `identifier_columns` it pairs the two
+  sides of an update, and with `net_changes` it has only what is left of all changes.
+
 - Queries over strings that repeat within a batch of rows work once on each string: `LIKE`,
   the functions with a regular expression, `length`, and `count(*)` grouped by one string column.
   The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.

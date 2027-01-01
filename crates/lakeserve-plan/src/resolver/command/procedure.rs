@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Int64Array, ListArray, StringArray};
 use datafusion_common::{DFSchema, ScalarValue};
-use datafusion_expr::{Extension, LogicalPlan};
+use datafusion_expr::{Extension, LogicalPlan, LogicalPlanBuilder, col, lit};
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::lakehouse::{
     BeginTableAccessRequest, ResolveLakehouseTableRequest, TableAccessPurpose,
@@ -17,12 +17,13 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::nesting::room_to_plan;
+use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use lakeserve_source::lakeprocedure::{
     LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureDataType,
-    LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedurePlanningTarget,
-    LakeProcedureProvider, LakeProcedureResolution, LakeProcedureTableTarget, LakeProcedureTarget,
-    LakeProcedureValue,
+    LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedurePlan,
+    LakeProcedurePlanningTarget, LakeProcedureProvider, LakeProcedureResolution,
+    LakeProcedureTableTarget, LakeProcedureTarget, LakeProcedureValue, LakeProcedureView,
 };
 use uuid::Uuid;
 
@@ -384,12 +385,70 @@ impl PlanResolver<'_> {
         let plan = provider
             .plan_procedure(&session, planning_target, &call)
             .await?;
+        let node = match plan {
+            LakeProcedurePlan::Implementation {
+                implementation,
+                root_placement,
+            } => LakeProcedureNode::try_new(call, implementation, root_placement)?,
+            LakeProcedurePlan::TemporaryView(view) => {
+                return self
+                    .resolve_procedure_view(view, &call.invocation.procedure, state)
+                    .await;
+            }
+        };
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(LakeProcedureNode::try_new(
-                call,
-                plan.implementation,
-                plan.root_placement,
-            )?),
+            node: Arc::new(node),
+        }))
+    }
+
+    /// Creates the temporary view that a procedure asks for, and returns its name as `procedure`
+    /// says.
+    async fn resolve_procedure_view(
+        &self,
+        view: LakeProcedureView,
+        procedure: &LakeProcedure,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let LakeProcedureView { name, query } = view;
+        let [output] = procedure.output.as_slice() else {
+            return Err(PlanError::internal(format!(
+                "procedure '{}' must return the name of its view",
+                procedure.name
+            )));
+        };
+        let view = lakeserve_sql_analyzer::expression::from_ast_object_name(
+            lakeserve_sql_analyzer::parser::parse_object_name(&name)?,
+        )?;
+        let [view] = view.parts() else {
+            return Err(PlanError::analysis(format!(
+                "[TEMP_VIEW_NAME_TOO_MANY_NAME_PARTS] CREATE TEMPORARY VIEW or the corresponding \
+                 Dataset APIs only accept single-part view names, but got: {name}."
+            )));
+        };
+        let query = lakeserve_sql_analyzer::statement::from_ast_statement(
+            lakeserve_sql_analyzer::parser::parse_one_statement(&query)?,
+        )?;
+        let spec::Plan::Query(query) = query else {
+            return Err(PlanError::internal(
+                "the view of a procedure is not a query",
+            ));
+        };
+        let definition = spec::TemporaryViewDefinition {
+            input: Box::new(query),
+            columns: None,
+            if_not_exists: false,
+            replace: true,
+            comment: None,
+            properties: vec![],
+        };
+        let creates = self
+            .resolve_catalog_create_temporary_view(view.clone(), false, definition, state)
+            .await?;
+        let returns = LogicalPlanBuilder::values(vec![vec![lit(name)]])?
+            .project([col("column1").alias(&output.name)])?
+            .build()?;
+        Ok(LogicalPlan::Extension(Extension {
+            node: Arc::new(BarrierNode::new(vec![Arc::new(creates)], Arc::new(returns))),
         }))
     }
 

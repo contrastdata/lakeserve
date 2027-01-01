@@ -482,23 +482,37 @@ pub enum LakeProcedureRootPlacement {
     Distributed,
 }
 
-/// Provider-owned implementation plan plus engine scheduling requirements for one invocation.
+/// What one invocation does.
 #[derive(Debug, Clone)]
-pub struct LakeProcedurePlan {
-    pub implementation: LogicalPlan,
-    pub root_placement: LakeProcedureRootPlacement,
+pub enum LakeProcedurePlan {
+    /// It runs a provider-owned implementation plan with these engine scheduling requirements.
+    Implementation {
+        implementation: LogicalPlan,
+        root_placement: LakeProcedureRootPlacement,
+    },
+    /// It creates a temporary view, or replaces it, and returns its name.
+    TemporaryView(LakeProcedureView),
+}
+
+/// A temporary view that a procedure creates.
+#[derive(Debug, Clone)]
+pub struct LakeProcedureView {
+    /// The view's name as SQL has it.
+    pub name: String,
+    /// The view's query in SQL.
+    pub query: String,
 }
 
 impl LakeProcedurePlan {
     pub fn coordinator(implementation: LogicalPlan) -> Self {
-        Self {
+        Self::Implementation {
             implementation,
             root_placement: LakeProcedureRootPlacement::Coordinator,
         }
     }
 
     pub fn distributed(implementation: LogicalPlan) -> Self {
-        Self {
+        Self::Implementation {
             implementation,
             root_placement: LakeProcedureRootPlacement::Distributed,
         }

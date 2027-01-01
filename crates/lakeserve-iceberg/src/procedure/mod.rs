@@ -14,6 +14,7 @@ use lakeserve_source::lakeprocedure::{
 };
 
 mod arguments;
+mod changelog_view;
 pub(crate) mod compute_table_stats;
 mod descriptor;
 pub(crate) mod expire_snapshots;
@@ -75,6 +76,13 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     call.invocation.procedure.name
                 ))
             })?;
+        if matches!(procedure_type, IcebergProcedureType::CreateChangelogView) {
+            let LakeProcedurePlanningTarget::Table { info, .. } = target else {
+                return plan_err!("Iceberg system procedures require a table target");
+            };
+            let view = changelog_view::plan_changelog_view(session, *info, call).await?;
+            return Ok(LakeProcedurePlan::TemporaryView(view));
+        }
         if matches!(procedure_type, IcebergProcedureType::ComputeTableStats) {
             let LakeProcedurePlanningTarget::Table { info, .. } = target else {
                 return plan_err!("Iceberg system procedures require a table target");
@@ -299,6 +307,7 @@ mod tests {
             "expire_snapshots",
             "remove_orphan_files",
             "add_files",
+            "create_changelog_view",
         ] {
             assert!(matches!(
                 source.resolve_procedure(&namespace, supported),
@@ -390,6 +399,7 @@ mod tests {
                 "add_files",
                 "ancestors_of",
                 "publish_changes",
+                "create_changelog_view",
                 "fast_forward",
                 "compute_table_stats",
             ]

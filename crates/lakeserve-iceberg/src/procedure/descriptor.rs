@@ -184,6 +184,24 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::CreateChangelogView => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("changelog_view", string),
+                    LakeProcedureParameter::optional("options", LakeProcedureDataType::StringMap),
+                    LakeProcedureParameter::optional(
+                        "compute_updates",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "identifier_columns",
+                        LakeProcedureDataType::Utf8List,
+                    ),
+                    LakeProcedureParameter::optional("net_changes", LakeProcedureDataType::Boolean),
+                ],
+                vec![LakeProcedureField::new("changelog_view", string, false)],
+                LakeProcedureAccess::MetadataRead,
+            ),
             Self::ComputeTableStats => (
                 vec![
                     LakeProcedureParameter::required("table", string),
