@@ -604,6 +604,11 @@ impl ExecutionPlan for IcebergWriterExec {
         let options = self.options.clone();
         let write_context = self.write_context.clone();
         let parquet_properties = self.parquet_properties.clone();
+        let delete_parquet_properties = match writes_position_deletes {
+            true => (self.options)
+                .delete_parquet_properties(&self.options.properties(&self.write_context))?,
+            false => WriterProperties::default(),
+        };
         let equality_index = self.equality_index.clone();
         let lookup_dictionary = self.lookup_dictionary.clone();
         let narrow_column_pages = self.narrow_column_pages;
@@ -871,7 +876,7 @@ impl ExecutionPlan for IcebergWriterExec {
                                     table_store,
                                     &data_store_ctx,
                                     &data_location,
-                                    &parquet_properties,
+                                    &delete_parquet_properties,
                                     delete_target_file_size_bytes,
                                     &mut delete_writer_memory,
                                     &delete_memory,
@@ -946,7 +951,7 @@ impl ExecutionPlan for IcebergWriterExec {
                             &table_store,
                             &data_store_ctx,
                             &data_location,
-                            &parquet_properties,
+                            &delete_parquet_properties,
                             delete_target_file_size_bytes,
                             &mut delete_writer_memory,
                             &delete_memory,

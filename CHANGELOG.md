@@ -898,6 +898,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `write.wap.enabled=true`, which refused every write: `spark.wap.branch` sends reads and writes to a
   branch, `spark.wap.id` stages a write's snapshot, and `publish_changes` and `cherrypick_snapshot`
   publish one.
+- Iceberg writes follow `write.delete.parquet.*` for the codec, level and sizes of position delete
+  files, `write.parquet.stats-enabled.column.<name>` and `write.parquet.bloom-filter-ndv.column.<name>`.
+  They were ignored: delete files always had the settings of data files.
+
 - `table.branch_<name>` reads and writes an [Iceberg branch](docs/iceberg.md#branches): `INSERT`,
   `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` commit to it and leave `main` alone,
   as does a DataFrame write with the option `branch`. `table.tag_<name>`, `table.snapshot_id_<id>` and

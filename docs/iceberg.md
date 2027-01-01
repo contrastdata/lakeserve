@@ -230,6 +230,7 @@ commits a write, and an invalid value is an error.
 | `write.update.distribution-mode` | `hash` | The same for `UPDATE`. | Stable |
 | `write.merge.distribution-mode` | see below | The same for `MERGE`. Unset: `hash` if partitioned. Copy-on-write on an unpartitioned table uses the insert rule. | Stable |
 | `write.spark.fanout.enabled` | [automatic](#buffered-writes) | `true` keeps files open across partitions. `false` requests clustering. The `fanout-enabled` write option takes precedence. | Stable |
+| `write.delete.parquet.compression-codec`, `write.delete.parquet.compression-level`, `write.delete.parquet.row-group-size-bytes`, `write.delete.parquet.page-size-bytes`, `write.delete.parquet.page-row-limit`, `write.delete.parquet.dict-size-bytes` | the same setting of data files | The Parquet settings of version 2 position delete files. | Stable |
 | `write.parquet.compression-codec` | `zstd` | `zstd`, `snappy`, `gzip`, `lz4` or `uncompressed` (`none`). `CREATE TABLE` sets `zstd` on new tables. | Stable |
 | `write.parquet.compression-level` | `3` for zstd | Level of `zstd` or `gzip`. An explicit level overrides [adaptive level selection](#buffered-writes). | Stable |
 | `write.parquet.row-group-size-bytes` | `128 MiB` (134217728) | Most bytes in a row group of a data file. | Stable |
@@ -238,7 +239,9 @@ commits a write, and an invalid value is an error.
 | `write.parquet.dict-size-bytes` | `2 MiB` (2097152), `32 KiB` for some strings when building text indexes | Size limit of a column chunk's dictionary page. Beyond it, the column falls back to plain values. | Stable |
 | `write.parquet.bloom-filter-enabled.column.<name>` | unset | `true` writes a Bloom filter for the column (dotted path for a nested field). `false` excludes it from the default filters. See [Bloom filters](#bloom-filters). | Stable |
 | `write.parquet.bloom-filter-fpp.column.<name>` | `0.01` | False positive probability of the column's filter, above 0 and below 1. | Stable |
+| `write.parquet.bloom-filter-ndv.column.<name>` | unset | Distinct values of the column in a row group, by which its filter is sized, up to `write.parquet.bloom-filter-max-bytes`. Unset: by the values written. | Stable |
 | `write.parquet.bloom-filter-max-bytes` | `1 MiB` (1048576) | Most bytes of one column's filter in one row group. | Stable |
+| `write.parquet.stats-enabled.column.<name>` | `true` | `false` leaves the statistics of a column (dotted path for a nested field) out of data files, and its bounds and NULL counts out of manifests. Filters on the column then skip no files or row groups. Renamed with its column. | Stable |
 | `write.parquet.shred-variants` | `false` | Writes `variant` columns shredded, with a schema inferred from the first rows. The `shred-variants` write option overrides it. | Experimental |
 | `write.parquet.variant-inference-buffer-size` | `100` | Rows buffered to infer the shredding schema. The `variant-inference-buffer-size` write option overrides it. | Experimental |
 | `write.metadata.metrics.default` | `truncate(16)` | Column metrics kept in manifests: `none`, `counts`, `full` or `truncate(N)`. An invalid value is logged and the default used. | Stable |
@@ -284,10 +287,8 @@ Lakeserve stores and ignores these. Other engines apply them as Iceberg defines.
 |---|---|---|---|
 | `write.format.default` | `parquet` | Data file format. Lakeserve always writes Parquet. The value only labels the table in `DESCRIBE`. | Not implemented |
 | `write.delete.format.default` | `parquet` | Delete file format. | Not implemented |
-| `write.parquet.bloom-filter-ndv.column.<name>` | unset | Expected distinct values of a column's Bloom filter. Lakeserve sizes filters from `write.parquet.bloom-filter-max-bytes`. | Not implemented |
-| `write.parquet.stats-enabled.column.<name>` | unset | Whether a column's Parquet statistics are written. Lakeserve writes them for every column. Renamed with its column. | Not implemented |
-| `write.parquet.row-group-check-min-record-count`, `write.parquet.row-group-check-max-record-count` | Iceberg's | Row group size checks. | Not implemented |
-| `write.delete.parquet.*` | Iceberg's | Parquet settings of delete files (row group, page and dictionary size, codec, level, row group checks). | Not implemented |
+| `write.parquet.row-group-check-min-record-count`, `write.parquet.row-group-check-max-record-count`, and both under `write.delete.parquet` | Iceberg's | Row group size checks. | Not implemented |
+| `write.parquet.page-version`, `write.delete.parquet.page-version` | `v1` | Version of data pages. Lakeserve writes version 1. | Not implemented |
 | `write.avro.*`, `write.delete.avro.*` | Iceberg's | Avro data and delete files. | Not implemented |
 | `write.orc.*`, `write.delete.orc.*` | Iceberg's | ORC data and delete files. | Not implemented |
 | `write.manifest.compression-codec`, `write.manifest.compression-level`, `write.manifest-lists.enabled` | Iceberg's | Manifest file compression. | Not implemented |

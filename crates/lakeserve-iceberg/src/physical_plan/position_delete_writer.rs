@@ -466,7 +466,7 @@ pub(crate) async fn write_deleted_rows(
             context.session_config().get_extension::<QueryMemory>(),
         );
         let reservation = MemoryConsumer::new(NAME).register(context.memory_pool());
-        let parquet = IcebergWriterExecOptions::default().parquet_properties(properties, &[])?;
+        let parquet = IcebergWriterExecOptions::default().delete_parquet_properties(properties)?;
         accumulator
             .flush(
                 &store,

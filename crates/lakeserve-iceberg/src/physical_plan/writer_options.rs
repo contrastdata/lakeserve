@@ -18,7 +18,9 @@ use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
 use lakeserve_common_datafusion::variant::DEFAULT_VARIANT_INFERENCE_NODE_BUDGET;
 use lakeserve_source::datasource::OptionLayer;
 use parquet::basic::{Compression, Encoding, GzipLevel, ZstdLevel};
-use parquet::file::properties::{BloomFilterPosition, WriterProperties, WriterPropertiesBuilder};
+use parquet::file::properties::{
+    BloomFilterPosition, EnabledStatistics, WriterProperties, WriterPropertiesBuilder,
+};
 use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 
@@ -419,7 +421,43 @@ impl IcebergWriterExecOptions {
             true => builder,
             false => builder.set_encoding(Encoding::PLAIN),
         };
+        let builder = column_statistics(builder, properties);
         Ok(bloom_filters(builder, properties, default_bloom_filter_columns)?.build())
+    }
+
+    /// The Parquet writer properties of the table's position delete files: those of its data
+    /// files, except for what `write.delete.parquet.*` sets, without what the properties say of
+    /// single columns.
+    pub(crate) fn delete_parquet_properties(
+        &self,
+        properties: &HashMap<String, String>,
+    ) -> Result<WriterProperties> {
+        const OF_DATA: &str = "write.parquet.";
+        const OF_DELETES: &str = "write.delete.parquet.";
+        let own = |name: &str| properties.get(&format!("{OF_DELETES}{name}"));
+        // A level is one of its codec.
+        let other_codec = own("compression-codec").is_some() && own("compression-level").is_none();
+        let of_data = properties.iter().filter(|(key, _)| {
+            key.strip_prefix(OF_DATA).is_some_and(|name| {
+                !name.contains(".column.") && !(other_codec && name == "compression-level")
+            })
+        });
+        let of_deletes = properties.iter().filter_map(|(key, value)| {
+            let name = key.strip_prefix(OF_DELETES)?;
+            Some((format!("{OF_DATA}{name}"), value.clone()))
+        });
+        let properties = (of_data.map(|(key, value)| (key.clone(), value.clone())))
+            .chain(of_deletes)
+            .collect();
+        // The options of a write hold what the table sets for its data files too.
+        let mut options = self.clone();
+        if own("compression-codec").is_some() {
+            options.compression_codec = None;
+            options.compression_level = None;
+        } else if own("compression-level").is_some() {
+            options.compression_level = None;
+        }
+        options.parquet_properties(&properties, &[])
     }
 
     pub fn variant_shredding_option_presence(
@@ -561,9 +599,32 @@ fn parse_usize_property(key: &str, value: &str) -> Result<usize> {
     })
 }
 
+/// `builder` without statistics of the columns that the table's properties turn them off for
+/// (`write.parquet.stats-enabled.column.<name>`, a dotted path for a field of a struct). A table's
+/// manifests have no counts of NULLs and no bounds of such a column either.
+fn column_statistics(
+    builder: WriterPropertiesBuilder,
+    properties: &HashMap<String, String>,
+) -> WriterPropertiesBuilder {
+    const PREFIX: &str = "write.parquet.stats-enabled.column.";
+    (properties.iter())
+        .filter_map(|(key, value)| Some((key.strip_prefix(PREFIX)?, value)))
+        // As in Iceberg, whatever is not true is false.
+        .filter(|(_, value)| !value.trim().eq_ignore_ascii_case("true"))
+        .fold(builder, |builder, (column, _)| {
+            builder.set_column_statistics_enabled(column_path(column), EnabledStatistics::None)
+        })
+}
+
+/// The path of the column that a property names, dotted for a field of a struct.
+fn column_path(column: &str) -> ColumnPath {
+    ColumnPath::new(column.split('.').map(str::to_string).collect())
+}
+
 const BLOOM_FILTER_ENABLED_PREFIX: &str = "write.parquet.bloom-filter-enabled.column.";
 const BLOOM_FILTER_DEFAULT: &str = "write.parquet.bloom-filter-enabled.default";
 const BLOOM_FILTER_FPP_PREFIX: &str = "write.parquet.bloom-filter-fpp.column.";
+const BLOOM_FILTER_NDV_PREFIX: &str = "write.parquet.bloom-filter-ndv.column.";
 const BLOOM_FILTER_MAX_BYTES: &str = "write.parquet.bloom-filter-max-bytes";
 const DEFAULT_BLOOM_FILTER_FPP: f64 = 0.01;
 const DEFAULT_BLOOM_FILTER_MAX_BYTES: usize = 1 << 20;
@@ -665,7 +726,7 @@ pub(crate) fn default_bloom_filter_columns(
 /// and those of `default_columns`, with their false positive probabilities. A filter takes at
 /// most `write.parquet.bloom-filter-max-bytes`, the size Iceberg Java's writer gives every filter:
 /// arrow-rs starts a filter at the size for a distinct count, here the count that the bound holds
-/// at the probability, and folds it down to the values its row group wrote.
+/// at the probability or that of `write.parquet.bloom-filter-ndv.column.<name>` if it is less, and folds it down to the values its row group wrote.
 fn bloom_filters(
     mut builder: WriterPropertiesBuilder,
     properties: &HashMap<String, String>,
@@ -696,11 +757,24 @@ fn bloom_filters(
         if !(fpp > 0.0 && fpp < 1.0) {
             return datafusion_common::plan_err!("Iceberg {fpp_key} must be above 0 and below 1");
         }
-        let path = ColumnPath::new(column.split('.').map(str::to_string).collect());
+        let most = bloom_filter_ndv(max_bytes, fpp);
+        let ndv_key = format!("{BLOOM_FILTER_NDV_PREFIX}{column}");
+        let ndv = match properties.get(&ndv_key) {
+            Some(value) => match value.trim().parse::<u64>() {
+                Ok(ndv) if ndv > 0 => ndv.min(most),
+                _ => {
+                    return datafusion_common::plan_err!(
+                        "Iceberg {ndv_key} must be a positive number: {value}"
+                    );
+                }
+            },
+            None => most,
+        };
+        let path = column_path(column);
         builder = builder
             .set_column_bloom_filter_enabled(path.clone(), true)
             .set_column_bloom_filter_fpp(path.clone(), fpp)
-            .set_column_bloom_filter_max_ndv(path, bloom_filter_ndv(max_bytes, fpp));
+            .set_column_bloom_filter_max_ndv(path, ndv);
     }
     Ok(builder)
 }
@@ -935,6 +1009,112 @@ mod tests {
             Compression::ZSTD(ZstdLevel::try_new(9)?)
         );
         assert_eq!(configured.dictionary_page_size_limit(), 256 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn a_table_turns_statistics_off_and_sizes_bloom_filters_by_column() -> Result<()> {
+        let of = |properties: &[(&str, &str)]| {
+            let properties = (properties.iter())
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            IcebergWriterExecOptions::default()
+                .parquet_properties(&properties, &["id".to_string(), "k".to_string()])
+        };
+        let properties = of(&[
+            ("write.parquet.stats-enabled.column.s", "false"),
+            ("write.parquet.stats-enabled.column.info.a", "maybe"),
+            ("write.parquet.stats-enabled.column.k", "true"),
+            ("write.parquet.bloom-filter-ndv.column.id", "100"),
+            ("write.parquet.bloom-filter-ndv.column.k", "100000000000"),
+        ])?;
+        for (column, statistics) in [
+            ("s", EnabledStatistics::None),
+            ("info.a", EnabledStatistics::None),
+            ("k", EnabledStatistics::Page),
+            ("id", EnabledStatistics::Page),
+        ] {
+            assert_eq!(
+                properties.statistics_enabled(&column_path(column)),
+                statistics,
+                "{column}"
+            );
+        }
+        let most = bloom_filter_ndv(DEFAULT_BLOOM_FILTER_MAX_BYTES, DEFAULT_BLOOM_FILTER_FPP);
+        for (column, ndv) in [("id", 100), ("k", most)] {
+            let filter = properties.bloom_filter_properties(&column_path(column));
+            assert_eq!(filter.map(|filter| filter.ndv()), Some(ndv), "{column}");
+        }
+        for wrong in ["0", "-1", "many"] {
+            assert!(of(&[("write.parquet.bloom-filter-ndv.column.id", wrong)]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delete_files_follow_their_own_settings_before_those_of_data_files() -> Result<()> {
+        let column = ColumnPath::from("pos");
+        let of = |properties: &[(&str, &str)], options: &IcebergWriterExecOptions| {
+            let properties = (properties.iter())
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            options.delete_parquet_properties(&properties)
+        };
+        let mut options = IcebergWriterExecOptions::default();
+        let data = [
+            ("write.parquet.compression-codec", "zstd"),
+            ("write.parquet.compression-level", "19"),
+            ("write.parquet.page-row-limit", "300"),
+            ("write.parquet.bloom-filter-enabled.column.pos", "true"),
+            ("write.parquet.stats-enabled.column.pos", "false"),
+            ("lakeserve.indexes.words", "pos"),
+        ];
+        let inherited = of(&data, &options)?;
+        let zstd = Compression::ZSTD(ZstdLevel::try_new(19)?);
+        assert_eq!(inherited.compression(&column), zstd);
+        assert_eq!(inherited.data_page_row_count_limit(), 300);
+        assert_eq!(inherited.data_page_size_limit(), 1024 * 1024);
+        assert!(inherited.bloom_filter_properties(&column).is_none());
+        assert_eq!(
+            inherited.statistics_enabled(&column),
+            EnabledStatistics::Page
+        );
+
+        let mut own = data.to_vec();
+        own.extend([
+            ("write.delete.parquet.compression-codec", "gzip"),
+            ("write.delete.parquet.row-group-size-bytes", "100000"),
+            ("write.delete.parquet.page-size-bytes", "1000"),
+            ("write.delete.parquet.page-row-limit", "100"),
+            ("write.delete.parquet.dict-size-bytes", "10"),
+        ]);
+        let deletes = of(&own, &options)?;
+        assert_eq!(
+            deletes.compression(&column),
+            Compression::GZIP(GzipLevel::default())
+        );
+        assert_eq!(deletes.max_row_group_bytes(), Some(100_000));
+        assert_eq!(deletes.data_page_size_limit(), 1000);
+        assert_eq!(deletes.data_page_row_count_limit(), 100);
+        assert_eq!(deletes.dictionary_page_size_limit(), 10);
+        own.push(("write.delete.parquet.compression-level", "4"));
+        assert_eq!(
+            of(&own, &options)?.compression(&column),
+            Compression::GZIP(GzipLevel::try_new(4)?)
+        );
+        own.push(("write.delete.parquet.page-row-limit", "0"));
+        assert!(of(&own, &options).is_err());
+
+        // The options of a write hold the codec of the table's data files.
+        options.compression_codec = Some("snappy".to_string());
+        options.compression_level = Some("1".to_string());
+        let written = of(&data, &options)?;
+        assert_eq!(written.compression(&column), Compression::SNAPPY);
+        own.pop();
+        assert_eq!(
+            of(&own, &options)?.compression(&column),
+            Compression::GZIP(GzipLevel::try_new(4)?)
+        );
         Ok(())
     }
 
