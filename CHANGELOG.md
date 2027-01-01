@@ -974,6 +974,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `GROUP BY a, b GROUPING SETS (...)` whose sets leave out some of the listed expressions or name them
   in another order. It was refused.
 
+- Spark Connect runs as-of joins, as `merge_asof` of pandas on Spark and `DataFrame._joinAsOf` ask for
+  them, and `DataFrame.nearestByJoin`. An as-of join by a column of each side and equal keys sorts
+  both sides and reads them once.
+
 - `HAVING` without `GROUP BY` and aggregates (`SELECT 1 FROM t HAVING true`), and `HAVING` conditions
   that are numbers or strings, which are read as `BOOLEAN`.
 

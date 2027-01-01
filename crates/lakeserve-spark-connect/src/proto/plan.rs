@@ -35,6 +35,11 @@ struct RelationMetadata {
 
 /// Extract a [`spec::TableColumnDefinition`] from a field, preserving metadata
 /// like generation expressions and comments.
+/// The name of a join type, as Spark compares it.
+fn join_type_name(join_type: &str) -> String {
+    join_type.to_lowercase().replace('_', "")
+}
+
 fn table_column_definition_from_field(field: &Arc<spec::Field>) -> spec::TableColumnDefinition {
     use lakeserve_common_datafusion::catalog::SPARK_GENERATION_EXPRESSION_METADATA_KEY;
     use lakeserve_common_datafusion::column_features::ColumnFeatureKey;
@@ -995,7 +1000,64 @@ impl RelationNode {
             RelType::CommonInlineUserDefinedTableFunction(_) => {
                 Err(unsupported::user_code(UserCodeKind::PythonTableFunction).into())
             }
-            RelType::AsOfJoin(_) => Err(SparkError::todo("as of join")),
+            RelType::AsOfJoin(join) => {
+                let sc::AsOfJoin {
+                    left,
+                    right,
+                    left_as_of,
+                    right_as_of,
+                    join_expr,
+                    using_columns,
+                    join_type,
+                    tolerance,
+                    allow_exact_matches,
+                    direction,
+                } = *join;
+                let left = left.required("as-of join left")?;
+                let right = right.required("as-of join right")?;
+                let left_as_of = left_as_of.required("as-of join left column")?;
+                let right_as_of = right_as_of.required("as-of join right column")?;
+                let criteria = match join_expr {
+                    Some(condition) => Some(spec::JoinCriteria::On(condition.try_into()?)),
+                    None if using_columns.is_empty() => None,
+                    None => {
+                        let names = using_columns.into_iter().map(|name| name.into());
+                        Some(spec::JoinCriteria::Using(names.collect()))
+                    }
+                };
+                let is_outer = match join_type_name(&join_type).as_str() {
+                    "inner" | "" => false,
+                    "left" | "leftouter" => true,
+                    _ => {
+                        return Err(SparkError::invalid(format!(
+                            "requirement failed: Unsupported as-of join type {join_type}"
+                        )));
+                    }
+                };
+                let direction = match direction.to_lowercase().as_str() {
+                    "backward" => spec::AsOfDirection::Backward,
+                    "forward" => spec::AsOfDirection::Forward,
+                    "nearest" => spec::AsOfDirection::Nearest,
+                    _ => {
+                        return Err(SparkError::AnalysisError(format!(
+                            "[AS_OF_JOIN.UNSUPPORTED_DIRECTION] Invalid as-of join. Unsupported as-of join direction '{direction}'. Supported as-of join direction include: 'forward', 'backward', 'nearest'."
+                        )));
+                    }
+                };
+                Ok(RelationNode::Query(spec::QueryNode::AsOfJoin(Box::new(
+                    spec::AsOfJoin {
+                        left: Box::new((*left).try_into()?),
+                        right: Box::new((*right).try_into()?),
+                        left_as_of: left_as_of.try_into()?,
+                        right_as_of: right_as_of.try_into()?,
+                        criteria,
+                        is_outer,
+                        tolerance: tolerance.map(|x| x.try_into()).transpose()?,
+                        allow_exact_matches,
+                        direction,
+                    },
+                ))))
+            }
             RelType::CommonInlineUserDefinedDataSource(_) => {
                 Err(unsupported::user_code(UserCodeKind::PythonDataSource).into())
             }
@@ -1276,7 +1338,59 @@ impl RelationNode {
             }
             RelType::Catalog(catalog) => Ok(RelationNode::Command(catalog.try_into()?)),
             RelType::RelationChanges(_) => Err(SparkError::unsupported("relation changes")),
-            RelType::NearestByJoin(_) => Err(SparkError::unsupported("nearest-by join")),
+            RelType::NearestByJoin(join) => {
+                let sc::NearestByJoin {
+                    left,
+                    right,
+                    ranking_expression,
+                    num_results,
+                    join_type,
+                    mode,
+                    direction,
+                } = *join;
+                let left = left.required("nearest-by join left")?;
+                let right = right.required("nearest-by join right")?;
+                let ranking = ranking_expression.required("nearest-by join ranking expression")?;
+                let refused = |class: &str, what: String| {
+                    Err(SparkError::AnalysisError(format!(
+                        "[NEAREST_BY_JOIN.{class}] Invalid nearest-by join. Unsupported nearest-by join {what}."
+                    )))
+                };
+                // An approximate answer may be the exact one.
+                if !["approx", "exact"].contains(&mode.to_lowercase().as_str()) {
+                    let what = format!("mode '{mode}'. Supported modes include: 'approx', 'exact'");
+                    return refused("UNSUPPORTED_MODE", what);
+                }
+                let smallest_first = match direction.to_lowercase().as_str() {
+                    "distance" => true,
+                    "similarity" => false,
+                    _ => {
+                        let what = format!(
+                            "direction '{direction}'. Supported nearest-by join directions include: 'distance', 'similarity'"
+                        );
+                        return refused("UNSUPPORTED_DIRECTION", what);
+                    }
+                };
+                let is_outer = match join_type_name(&join_type).as_str() {
+                    "inner" | "" => false,
+                    "left" | "leftouter" => true,
+                    _ => {
+                        let what =
+                            format!("type {join_type}. Supported types: 'INNER', 'LEFT OUTER'");
+                        return refused("UNSUPPORTED_JOIN_TYPE", what);
+                    }
+                };
+                Ok(RelationNode::Query(spec::QueryNode::NearestByJoin(
+                    spec::NearestByJoin {
+                        left: Box::new((*left).try_into()?),
+                        right: Box::new((*right).try_into()?),
+                        ranking: ranking.try_into()?,
+                        num_results,
+                        is_outer,
+                        smallest_first,
+                    },
+                )))
+            }
             RelType::MlRelation(_) => Err(SparkError::unsupported("ML relation")),
             RelType::Extension(_) => Err(SparkError::unsupported("extension relation")),
             RelType::Unknown(_) => Err(SparkError::unsupported("unknown relation")),

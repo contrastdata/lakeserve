@@ -122,6 +122,8 @@ pub(super) fn query(plan: &QueryPlan) -> bool {
         | QueryNode::Transpose(_) => false,
         // Nothing speaks against them but that nobody has looked.
         QueryNode::Range(_)
+        | QueryNode::AsOfJoin(_)
+        | QueryNode::NearestByJoin(_)
         | QueryNode::Repartition { .. }
         | QueryNode::RepartitionByExpression { .. }
         | QueryNode::Hint { .. }

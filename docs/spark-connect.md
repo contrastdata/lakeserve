@@ -135,8 +135,8 @@ only in the DataFrame API and have no tests.
 | Filter (`filter`, `where`) | Stable | |
 | Join (inner, outer, semi, anti, cross; `on` or `using`) | Stable | |
 | Lateral join (`lateralJoin`) | Stable | |
-| As-of join (`join_asof`) | Not implemented | Always rejected. |
-| Nearest-by join | Not implemented | Always rejected. |
+| As-of join (`DataFrame._joinAsOf`, which `merge_asof` of pandas on Spark uses) | Stable | Inner and left outer, in each direction, with a tolerance and other conditions. |
+| Nearest-by join (`df.nearestByJoin`) | Stable | `approx` is as exact as `exact`. Every pair of rows is compared, so that the time grows with the product of both sides. |
 | Set operation (`union`, `unionByName`, `intersect`, `exceptAll` and their variants) | Stable | |
 | Sort (`orderBy`, `sort`, `sortWithinPartitions`) | Stable | |
 | Limit (`limit`) | Stable | |

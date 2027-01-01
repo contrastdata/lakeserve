@@ -224,6 +224,8 @@ pub enum QueryNode {
         condition: Expr,
     },
     Join(Join),
+    AsOfJoin(Box<AsOfJoin>),
+    NearestByJoin(NearestByJoin),
     SetOperation(SetOperation),
     /// The inputs of a long chain of `UNION ALL`, joined from the left as `(a UNION ALL b) UNION
     /// ALL c`: in a list, as whatever recurses over a statement takes stack for each level.
@@ -985,6 +987,45 @@ pub struct Join {
     pub join_type: JoinType,
     pub join_criteria: Option<JoinCriteria>,
     pub join_data_type: Option<JoinDataType>,
+}
+
+/// A join of each row with the one row of the other side that is nearest by a column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsOfJoin {
+    pub left: Box<QueryPlan>,
+    pub right: Box<QueryPlan>,
+    pub left_as_of: Expr,
+    pub right_as_of: Expr,
+    pub criteria: Option<JoinCriteria>,
+    /// Whether a row without a match has a row too.
+    pub is_outer: bool,
+    /// The greatest distance of a match.
+    pub tolerance: Option<Expr>,
+    pub allow_exact_matches: bool,
+    pub direction: AsOfDirection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AsOfDirection {
+    Backward,
+    Forward,
+    Nearest,
+}
+
+/// A join of each row with the first rows of the other side by a ranking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NearestByJoin {
+    pub left: Box<QueryPlan>,
+    pub right: Box<QueryPlan>,
+    pub ranking: Expr,
+    pub num_results: i32,
+    /// Whether a row without a match has a row too.
+    pub is_outer: bool,
+    /// Whether the least value is the best.
+    pub smallest_first: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

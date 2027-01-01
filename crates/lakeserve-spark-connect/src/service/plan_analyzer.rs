@@ -361,6 +361,12 @@ fn is_streaming_query_node(node: &spec::QueryNode) -> bool {
         spec::QueryNode::Join(j) => {
             is_streaming_query_plan(&j.left) || is_streaming_query_plan(&j.right)
         }
+        spec::QueryNode::AsOfJoin(j) => {
+            is_streaming_query_plan(&j.left) || is_streaming_query_plan(&j.right)
+        }
+        spec::QueryNode::NearestByJoin(j) => {
+            is_streaming_query_plan(&j.left) || is_streaming_query_plan(&j.right)
+        }
         spec::QueryNode::SetOperation(s) => {
             is_streaming_query_plan(&s.left) || is_streaming_query_plan(&s.right)
         }

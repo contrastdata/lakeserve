@@ -126,7 +126,7 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn resolve_query_join_using_columns(
+    pub(super) fn resolve_query_join_using_columns(
         &self,
         left: &LogicalPlan,
         right: &LogicalPlan,
