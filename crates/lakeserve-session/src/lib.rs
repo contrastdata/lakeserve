@@ -102,6 +102,7 @@ mod tests {
     mod joined_ranges;
     mod json_file_options;
     mod kept_plans;
+    mod lambda_filters;
     mod lateral_joins;
     mod lateral_views;
 
