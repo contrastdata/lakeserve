@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
 use lakeserve_function::scalar::json::JsonFileReader;
@@ -28,6 +29,11 @@ impl FormatFactory for JsonFormatFactory {
 
     fn name() -> &'static str {
         "json"
+    }
+
+    /// The files have texts, which are read as the type of the column.
+    fn can_read_as(_from: &DataType, _to: &DataType) -> bool {
+        true
     }
 
     fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read> {

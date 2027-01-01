@@ -1699,12 +1699,8 @@ impl IcebergLakeSource {
 
             let before = crate::ddl::index_properties(&table_meta);
             match operation {
-                LakeSourceAlterTableOperation::SetTableProperties { changes, if_exists } => {
-                    crate::properties::apply_table_property_changes(
-                        &mut table_meta,
-                        changes,
-                        *if_exists,
-                    )?;
+                LakeSourceAlterTableOperation::SetTableProperties { changes } => {
+                    crate::properties::apply_table_property_changes(&mut table_meta, changes)?;
                 }
                 _ => crate::ddl::apply_operation(&mut table_meta, operation)?,
             }

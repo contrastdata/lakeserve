@@ -21,6 +21,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common_datafusion::catalog::CatalogPartitionField;
 use lakeserve_source::datasource::{
     DataSource, FileSample, OptionLayer, SinkInfo, SinkMode, SourceInfo, find_path_in_options,
@@ -49,6 +50,11 @@ pub trait FormatFactory: Debug + Send + Sync + 'static {
 
     /// The name of the format.
     fn name() -> &'static str;
+
+    /// Whether the values of type `from` in files of the format can be read as values of type `to`.
+    fn can_read_as(_from: &DataType, _to: &DataType) -> bool {
+        false
+    }
 
     /// Creates the read format.
     fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read>;
@@ -198,6 +204,10 @@ pub struct ListingDataSource<T: FormatFactory> {
 impl<T: FormatFactory> DataSource for ListingDataSource<T> {
     fn name(&self) -> &str {
         T::name()
+    }
+
+    fn can_read_as(&self, from: &DataType, to: &DataType) -> bool {
+        T::can_read_as(from, to)
     }
 
     fn sample_files(
@@ -436,7 +446,10 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 if (!catalog_managed && listing_target_exists(ctx, &url).await?)
                     || (catalog_managed && listing_target_nonempty(ctx, &url).await?)
                 {
-                    return plan_err!("listing table path already exists: {path}");
+                    return plan_err!(
+                        "{}",
+                        condition_message("PATH_ALREADY_EXISTS", &[("outputPath", &path)])
+                    );
                 }
                 ExistingFiles::Keep
             }
@@ -504,7 +517,7 @@ async fn check_path_exists(
             return Ok(());
         }
     }
-    plan_err!("[PATH_NOT_FOUND] Path does not exist: {path}.")
+    plan_err!("{}", condition_message("PATH_NOT_FOUND", &[("path", path)]))
 }
 
 /// Fails if there are no files, not even empty ones, that say which columns a read has.

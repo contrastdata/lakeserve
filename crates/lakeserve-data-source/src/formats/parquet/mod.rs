@@ -1,7 +1,9 @@
+use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
 use lakeserve_source::datasource::OptionLayer;
 
+use crate::formats::parquet::read::parquet_primitive_type_compatible;
 use crate::listing::source::{FormatFactory, ListingDataSource};
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{ParquetReadOptions, ParquetWriteOptions};
@@ -27,6 +29,10 @@ impl FormatFactory for ParquetFormatFactory {
 
     fn name() -> &'static str {
         "parquet"
+    }
+
+    fn can_read_as(from: &DataType, to: &DataType) -> bool {
+        parquet_primitive_type_compatible(from, to)
     }
 
     fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read> {

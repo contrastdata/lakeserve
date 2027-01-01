@@ -248,14 +248,14 @@ impl PlanResolver<'_> {
                 else {
                     return Err(PlanError::invalid(format!(
                         "Lakehouse procedure target is not a table: {}",
-                        table_name_for_display(&table_status)
+                        table_status.name_parts().join(".")
                     )));
                 };
                 if !format.eq_ignore_ascii_case(&lake_source_name) {
                     return Err(PlanError::invalid(format!(
                         "Procedure '{}' is provided by lake source '{lake_source_name}' and cannot target table '{}' with format '{format}'",
                         invocation.procedure.name,
-                        table_name_for_display(&table_status)
+                        table_status.name_parts().join(".")
                     )));
                 }
                 let mut canonical_table = vec![resolved_table.catalog().to_string()];
@@ -703,17 +703,6 @@ fn scalar_to_list(array: &ListArray) -> PlanResult<LakeProcedureValue> {
     Err(PlanError::invalid(
         "Procedure array elements must be bigint or string",
     ))
-}
-
-fn table_name_for_display(status: &lakeserve_common_datafusion::catalog::TableStatus) -> String {
-    status
-        .catalog
-        .iter()
-        .chain(status.database.iter())
-        .chain(std::iter::once(&status.name))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 #[cfg(test)]

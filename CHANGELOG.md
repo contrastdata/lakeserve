@@ -35,6 +35,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   pages. What was left could stay resident, and count against queries, until more was freed beside
   it.
 
+- `CREATE TABLE` refuses an unknown format, a file table without columns and files, and partition
+  or bucket columns that the table does not have, and `ALTER TABLE` a column type that the files of
+  the table cannot be read as. They left tables that could not be read. A table and a view can no
+  longer share a name, and `provider`, `location`, `owner`, `external` and `is_managed_location`
+  cannot be set as table properties. The errors are Spark's.
+
+- `ALTER TABLE ... UNSET TBLPROPERTIES` ignores a property that the table does not have, as Spark
+  does.
+
 - Errors reach Spark clients with the exception class, the SQLSTATE and the message parameters that
   Spark gives them, for every [error condition](https://spark.apache.org/docs/4.1.1/sql-error-conditions.html)
   that a message names: `CAST('a' AS INT)` raises `NumberFormatException` and a syntax error

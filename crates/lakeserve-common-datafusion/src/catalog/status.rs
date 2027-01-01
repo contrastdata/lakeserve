@@ -1,7 +1,6 @@
-use std::sync::Arc;
-
-use datafusion::arrow::datatypes::{DataType, Field, Fields};
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_common::{Result, plan_err};
+use lakeserve_common::error_condition::quoted_name;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
@@ -35,6 +34,19 @@ pub struct TableStatus {
     pub database: Vec<String>,
     pub name: String,
     pub kind: TableKind,
+}
+
+impl TableStatus {
+    /// The name with its catalog and database, of which a temporary view has none.
+    pub fn name_parts(&self) -> Vec<&str> {
+        let before = self.catalog.iter().chain(&self.database);
+        before.chain([&self.name]).map(String::as_str).collect()
+    }
+
+    /// The name as Spark's errors have it: with each part quoted.
+    pub fn quoted_name(&self) -> String {
+        quoted_name(&self.name_parts())
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -361,25 +373,6 @@ impl TableColumnStatus {
     }
 }
 
-pub fn alter_column_type(
-    columns: &mut [TableColumnStatus],
-    path: &[String],
-    data_type: DataType,
-) -> Result<()> {
-    let Some((name, nested_path)) = path.split_first() else {
-        return plan_err!("ALTER COLUMN TYPE requires a column name");
-    };
-    let Some(column) = columns.iter_mut().find(|column| column.name == *name) else {
-        return plan_err!("column '{}' does not exist", path.join("."));
-    };
-    if nested_path.is_empty() {
-        column.data_type = data_type;
-    } else {
-        column.data_type = alter_nested_data_type(&column.data_type, nested_path, data_type)?;
-    }
-    Ok(())
-}
-
 pub fn alter_column_default(
     columns: &mut [TableColumnStatus],
     path: &[String],
@@ -393,102 +386,6 @@ pub fn alter_column_default(
     };
     column.default = default;
     Ok(())
-}
-
-fn alter_nested_data_type(
-    current: &DataType,
-    path: &[String],
-    data_type: DataType,
-) -> Result<DataType> {
-    let Some((name, nested_path)) = path.split_first() else {
-        return Ok(data_type);
-    };
-    match current {
-        DataType::Struct(fields) => {
-            let mut found = false;
-            let fields = fields
-                .iter()
-                .map(|field| {
-                    if field.name() == name {
-                        found = true;
-                        let new_type = alter_nested_data_type(
-                            field.data_type(),
-                            nested_path,
-                            data_type.clone(),
-                        )?;
-                        Ok(Arc::new(
-                            Field::new(field.name().clone(), new_type, field.is_nullable())
-                                .with_metadata(field.metadata().clone()),
-                        ))
-                    } else {
-                        Ok(Arc::clone(field))
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if !found {
-                return plan_err!("column path segment '{}' does not exist", name);
-            }
-            Ok(DataType::Struct(Fields::from(fields)))
-        }
-        DataType::List(field) if name == "element" => Ok(DataType::List(Arc::new(
-            Field::new(
-                field.name().clone(),
-                alter_nested_data_type(field.data_type(), nested_path, data_type)?,
-                field.is_nullable(),
-            )
-            .with_metadata(field.metadata().clone()),
-        ))),
-        DataType::LargeList(field) if name == "element" => Ok(DataType::LargeList(Arc::new(
-            Field::new(
-                field.name().clone(),
-                alter_nested_data_type(field.data_type(), nested_path, data_type)?,
-                field.is_nullable(),
-            )
-            .with_metadata(field.metadata().clone()),
-        ))),
-        DataType::Map(field, sorted) => {
-            let DataType::Struct(entries) = field.data_type() else {
-                return plan_err!("map field must contain key/value entries");
-            };
-            let mut fields = Vec::with_capacity(entries.len());
-            let mut found = false;
-            for entry in entries {
-                if entry.name() == name {
-                    found = true;
-                    let new_type =
-                        alter_nested_data_type(entry.data_type(), nested_path, data_type.clone())?;
-                    fields.push(Arc::new(
-                        Field::new(entry.name().clone(), new_type, entry.is_nullable())
-                            .with_metadata(entry.metadata().clone()),
-                    ));
-                } else {
-                    fields.push(Arc::clone(entry));
-                }
-            }
-            if !found {
-                return plan_err!(
-                    "expected 'key' or 'value' for map column path, found '{}'",
-                    name
-                );
-            }
-            Ok(DataType::Map(
-                Arc::new(
-                    Field::new(
-                        field.name().clone(),
-                        DataType::Struct(Fields::from(fields)),
-                        false,
-                    )
-                    .with_metadata(field.metadata().clone()),
-                ),
-                *sorted,
-            ))
-        }
-        other => plan_err!(
-            "cannot resolve ALTER COLUMN TYPE path segment '{}' through {}",
-            name,
-            other
-        ),
-    }
 }
 
 pub fn alter_columns(

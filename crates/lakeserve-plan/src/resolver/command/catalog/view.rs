@@ -4,6 +4,7 @@ use std::sync::Arc;
 use datafusion_common::TableReference;
 use datafusion_expr::{LogicalPlan, SubqueryAlias};
 use lakeserve_catalog::command::CatalogCommand;
+use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::manager::tracker::CatalogViewPlanId;
 use lakeserve_catalog::manager::view::ViewChange;
@@ -294,7 +295,11 @@ impl PlanResolver<'_> {
         let change = match operation {
             Query { definition, input } => {
                 let (is_global, comment, properties) = match status.kind {
-                    TableKind::Table { .. } => return Err(not_a_view(&status.name)),
+                    TableKind::Table { .. } => {
+                        return Err(
+                            CatalogError::expect_view("ALTER VIEW ... AS", &status, false).into(),
+                        );
+                    }
                     TableKind::View {
                         comment,
                         properties,
@@ -375,10 +380,4 @@ impl PlanResolver<'_> {
         };
         self.resolve_catalog_command(command)
     }
-}
-
-fn not_a_view(name: &str) -> PlanError {
-    PlanError::AnalysisError(format!(
-        "[EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE] The table `{name}` does not support ALTER VIEW ... AS."
-    ))
 }

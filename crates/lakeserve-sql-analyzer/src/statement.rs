@@ -3525,24 +3525,20 @@ fn from_ast_alter_table_operation(
                 properties: vec![(COLLATION_PROPERTY.to_string(), name.value)],
             })
         }
-        AlterTableOperation::UnsetTableProperties {
-            if_exists,
-            properties,
-            ..
-        } => {
+        // Spark ignores a property that the table does not have also without `IF EXISTS`.
+        AlterTableOperation::UnsetTableProperties { properties, .. } => {
             let keys = from_ast_property_key_list(properties)?;
-            Ok(spec::AlterTableOperation::UnsetTableProperties {
-                keys,
-                if_exists: if_exists.is_some(),
-            })
+            Ok(spec::AlterTableOperation::UnsetTableProperties { keys })
         }
         AlterTableOperation::AlterColumn {
             name,
             operation: AlterColumnOperation::Type(_, data_type),
             ..
-        } => Ok(spec::AlterTableOperation::AlterColumnType {
-            name: from_ast_object_name(name)?,
-            data_type: from_ast_data_type(data_type)?,
+        } => Ok(spec::AlterTableOperation::AlterColumns {
+            changes: vec![spec::ColumnChange::Type {
+                path: from_ast_object_name(name)?.into(),
+                data_type: from_ast_data_type(data_type)?,
+            }],
         }),
         AlterTableOperation::AlterColumn {
             name,
@@ -3681,12 +3677,6 @@ fn from_ast_alter_table_operation(
                 return Err(SqlError::invalid(
                     "DEFAULT is not supported in Hive-style ALTER COLUMN, please run ALTER COLUMN ... SET DEFAULT instead.",
                 ));
-            }
-            if options.comment.is_none() && options.position.is_none() {
-                return Ok(spec::AlterTableOperation::AlterColumnType {
-                    name: path.into(),
-                    data_type,
-                });
             }
             let mut changes = vec![spec::ColumnChange::Type {
                 path: path.clone(),

@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
-use datafusion_common::{Result, plan_datafusion_err, plan_err};
+use datafusion_common::{DataFusionError, Result, plan_datafusion_err, plan_err};
+use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec::{ColumnChange, ColumnPosition};
+
+use crate::unresolved_column::unresolved_column_message;
 
 /// Apply changes to a copy, preserving field metadata and collection element identities.
 pub fn alter_schema(
@@ -55,6 +58,20 @@ pub fn replacement_schema(columns: &[ColumnChange<DataType>]) -> Result<Schema> 
     Ok(Schema::new(fields))
 }
 
+fn already_exists<T>(name: &str) -> Result<T> {
+    let name = quoted_name(&[name]);
+    plan_err!(
+        "{}",
+        condition_message("COLUMN_ALREADY_EXISTS", &[("columnName", &name)])
+    )
+}
+
+/// The error of the column of `path`, of which `fields` lack the last part that was looked for.
+fn unresolved(path: &[String], fields: &[FieldRef]) -> DataFusionError {
+    let names = fields.iter().map(|field| vec![field.name().clone()]);
+    plan_datafusion_err!("{}", unresolved_column_message(path, names.collect()))
+}
+
 pub(crate) fn validate_field_names(fields: &[FieldRef], case_sensitive: bool) -> Result<()> {
     let mut names = std::collections::HashSet::new();
     for field in fields {
@@ -63,9 +80,10 @@ pub(crate) fn validate_field_names(fields: &[FieldRef], case_sensitive: bool) ->
         } else {
             field.name().to_lowercase()
         };
-        if !names.insert(name) {
-            return plan_err!("Column '{}' already exists", field.name());
+        if names.contains(&name) {
+            return already_exists(&name);
         }
+        names.insert(name);
         validate_type(field.data_type(), case_sensitive)?;
     }
     Ok(())
@@ -101,7 +119,7 @@ fn move_field(
         ColumnPosition::First => 0,
         ColumnPosition::After(name) => {
             let after = index(fields, name, case_sensitive)
-                .ok_or_else(|| plan_datafusion_err!("Column '{name}' does not exist"))?;
+                .ok_or_else(|| unresolved(std::slice::from_ref(name), fields))?;
             if after == i {
                 return plan_err!("Cannot position a column after itself");
             }
@@ -144,8 +162,8 @@ fn alter_fields(
             ..
         } = change
     {
-        if found.is_some() {
-            return plan_err!("Column '{name}' already exists");
+        if let Some(existing) = found {
+            return already_exists(fields[existing].name());
         }
         if !nullable {
             return plan_err!("Cannot add a required column to an existing table");
@@ -165,8 +183,7 @@ fn alter_fields(
         }
         return Ok(());
     }
-    let i =
-        found.ok_or_else(|| plan_datafusion_err!("Column '{}' does not exist", path.join(".")))?;
+    let i = found.ok_or_else(|| unresolved(change.path(), fields))?;
     if !rest.is_empty() {
         let ty = alter_nested(fields[i].data_type(), rest, change, case_sensitive)?;
         fields[i] = Arc::new(fields[i].as_ref().clone().with_data_type(ty));
@@ -177,8 +194,9 @@ fn alter_fields(
             fields.remove(i);
         }
         ColumnChange::Rename { name, .. } => {
-            if index(fields, name, case_sensitive).is_some_and(|other| other != i) {
-                return plan_err!("Column '{name}' already exists");
+            let existing = index(fields, name, case_sensitive).filter(|existing| *existing != i);
+            if let Some(existing) = existing {
+                return already_exists(fields[existing].name());
             }
             fields[i] = Arc::new(fields[i].as_ref().clone().with_name(name));
         }

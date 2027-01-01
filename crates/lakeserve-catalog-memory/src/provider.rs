@@ -13,7 +13,7 @@ use lakeserve_catalog::provider::{
 use lakeserve_catalog::utils::quote_namespace_if_needed;
 use lakeserve_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, TableColumnStatus, TableKind, TableStatus,
-    alter_column_default, alter_column_type,
+    alter_column_default,
 };
 use lakeserve_common_datafusion::column_features::ColumnFeatures;
 
@@ -226,15 +226,8 @@ impl MemoryCatalogProvider {
                         }
                         Ok(())
                     }
-                    AlterTableOptions::UnsetTableProperties { keys, if_exists } => {
+                    AlterTableOptions::UnsetTableProperties { keys } => {
                         for key in &keys {
-                            let found = properties.iter().any(|(k, _)| k == key)
-                                || (key == "comment" && comment.is_some());
-                            if !found && !if_exists {
-                                return Err(CatalogError::InvalidArgument(format!(
-                                    "property '{key}' not found on table '{table}'"
-                                )));
-                            }
                             if key == "comment" {
                                 *comment = None;
                             }
@@ -242,14 +235,6 @@ impl MemoryCatalogProvider {
                         }
                         Ok(())
                     }
-                    AlterTableOptions::AlterColumnType {
-                        name, data_type, ..
-                    } => alter_column_type(columns, &name, data_type).map_err(|e| {
-                        CatalogError::InvalidArgument(format!(
-                            "failed to alter column type for '{}': {e}",
-                            name.join(".")
-                        ))
-                    }),
                     AlterTableOptions::AlterColumnDefault { name, default } => {
                         alter_column_default(columns, &name, default).map_err(|e| {
                             CatalogError::InvalidArgument(format!(
@@ -452,6 +437,15 @@ impl CatalogProvider for MemoryCatalogProvider {
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
         })?;
+        if let Some(view) = db.views.get(table) {
+            return match mode {
+                CreateTableMode::CreateIfNotExists => Ok(view.clone()),
+                _ => Err(CatalogError::AlreadyExists(
+                    CatalogObject::View,
+                    table.to_string(),
+                )),
+            };
+        }
         if let Some(status) = db.tables.get(table) {
             match mode {
                 CreateTableMode::CreateIfNotExists => return Ok(status.clone()),
@@ -679,6 +673,19 @@ impl CatalogProvider for MemoryCatalogProvider {
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
         })?;
+        if let Some(table) = db.tables.get(view) {
+            return if if_not_exists {
+                Ok(table.clone())
+            } else if replace {
+                let operation = "CREATE OR REPLACE VIEW";
+                Err(CatalogError::expect_view(operation, table, false))
+            } else {
+                Err(CatalogError::AlreadyExists(
+                    CatalogObject::Table,
+                    view.to_string(),
+                ))
+            };
+        }
         if let Some(status) = db.views.get(view) {
             if if_not_exists {
                 return Ok(status.clone());

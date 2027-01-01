@@ -8,6 +8,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{DataFrame, SessionContext, col};
 use lakeserve_catalog::manager::pins::TablePins;
 use lakeserve_catalog::provider::CatalogProvider;
+use lakeserve_common::error_condition::ErrorDescription;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_plan::config::PlanConfig;
 use lakeserve_plan::resolver::PlanResolver;
@@ -176,4 +177,19 @@ pub(super) fn on_server_stack<F: Future<Output = Result<()>> + 'static>(
         .join()
         .map_err(|_| "query test thread panicked")?;
     Ok(result?)
+}
+
+/// Fails unless each statement is refused with the condition after it, whose message has the text
+/// after that.
+pub(super) async fn refused(tables: &Tables, statements: &[(&str, &str, &str)]) -> Result<()> {
+    for (statement, condition, text) in statements {
+        let message = match tables.sql(statement).await {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        let found = ErrorDescription::of(&message).map(|error| error.condition);
+        assert_eq!(found, Some(*condition), "{statement}: {message}");
+        assert!(message.contains(text), "{statement}: {message}");
+    }
+    Ok(())
 }

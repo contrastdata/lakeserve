@@ -39,10 +39,10 @@ impl CatalogManager {
         let mut state = self.state()?;
         let name = Self::canonical_function_name(&function.name);
         if !replace && state.sql_functions.contains_key(&name) {
-            return Err(CatalogError::InvalidArgument(format!(
-                "[ROUTINE_ALREADY_EXISTS] Cannot create the routine `{}` because a routine of that name already exists. Choose a different name, drop or replace the existing routine, or add the IF NOT EXISTS clause to tolerate a pre-existing routine.",
-                function.name
-            )));
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::Function,
+                function.name,
+            ));
         }
         (state.sql_functions).insert(name, (Arc::new(function), status));
         Ok(())

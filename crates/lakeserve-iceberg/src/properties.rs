@@ -42,7 +42,6 @@ pub(crate) fn metadata_properties_from_table_properties(
 pub(crate) fn apply_table_property_changes(
     table_meta: &mut TableMetadata,
     changes: &[(String, Option<String>)],
-    if_exists: bool,
 ) -> Result<()> {
     let mut properties = table_meta.properties.clone();
     let mut format_version = table_meta.format_version;
@@ -57,11 +56,6 @@ pub(crate) fn apply_table_property_changes(
                 }
             }
             None => {
-                if !if_exists && !properties.contains_key(key) {
-                    return plan_err!(
-                        "cannot remove property '{key}' because it is not set on the table"
-                    );
-                }
                 if !is_reserved_iceberg_table_property(key) {
                     properties.remove(key);
                 }
@@ -136,7 +130,7 @@ pub(crate) fn alter_index(metadata: &mut TableMetadata, operation: &IndexOperati
                 return plan_err!("Ambiguous column '{column}'");
             }
             let change = (format!("{INDEX_PREFIX}{name}"), Some(field.name.clone()));
-            apply_table_property_changes(metadata, &[change], false)
+            apply_table_property_changes(metadata, &[change])
         }
         IndexOperation::Drop { if_exists, .. } => {
             if let Some(key) = key {
