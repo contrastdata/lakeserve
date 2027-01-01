@@ -14,8 +14,7 @@ use crate::functions_nested_utils::*;
 use crate::functions_utils::make_scalar_function;
 use crate::scalar::json::json_reader::{Syntax, read_json};
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, nullable, parse_schema,
-    schema_literal,
+    ReadMode, SchemaReader, TextFormats, TextOptions, nullable, parse_schema, schema_literal,
 };
 
 /// Spark's `from_json`: parses a column of JSON strings with a schema into a Struct, Array,
@@ -158,12 +157,6 @@ fn from_json_inner(args: &[ArrayRef], session_timezone: &str) -> Result<ArrayRef
 /// The type of the values that `from_json` returns for a schema.
 fn value_type(schema: &str, session_timezone: &str) -> Result<DataType> {
     let data_type = parse_schema(schema, session_timezone, SchemaReader::Json)?;
-    if has_variant(&data_type) {
-        return plan_err!(
-            "`{}` function doesn't support VARIANT fields yet",
-            SparkFromJson::FROM_JSON_NAME
-        );
-    }
     Ok(nullable(&data_type))
 }
 

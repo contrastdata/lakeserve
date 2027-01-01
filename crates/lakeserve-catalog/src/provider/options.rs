@@ -5,6 +5,7 @@ use lakeserve_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
     PublishDeadline, TemporaryViewSource, ViewOrigin, ViewPlan,
 };
+use lakeserve_common_datafusion::type_metadata::{ColumnType, TypeMetadata};
 use serde::{Deserialize, Serialize};
 
 /// Options for creating a database in a catalog.
@@ -153,6 +154,8 @@ pub fn plain_lakehouse_create_table_metadata_requirement(
 pub struct CreateTableColumnOptions {
     pub name: String,
     pub data_type: DataType,
+    #[serde(default)]
+    pub type_metadata: TypeMetadata,
     pub nullable: bool,
     pub comment: Option<String>,
     pub default: Option<String>,
@@ -181,6 +184,8 @@ pub struct CreateViewOptions {
 pub struct CreateViewColumnOptions {
     pub name: String,
     pub data_type: DataType,
+    #[serde(default)]
+    pub type_metadata: TypeMetadata,
     pub nullable: bool,
     pub comment: Option<String>,
 }
@@ -238,7 +243,7 @@ pub enum AlterTableOptions {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<lakeserve_common::spec::ColumnChange<DataType>>,
+        changes: Vec<lakeserve_common::spec::ColumnChange<ColumnType>>,
         #[serde(default)]
         case_sensitive: bool,
     },

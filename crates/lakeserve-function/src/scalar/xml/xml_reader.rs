@@ -13,7 +13,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
 use quick_xml::{Reader, XmlVersion};
 
-use crate::scalar::text_columns::{Column, Struct, push_other};
+use crate::scalar::text_columns::{Column, Struct};
 use crate::scalar::text_format::{
     ReadMode, TextFormats, TextOptions, is_java_blank, java_number, parse_decimal,
 };
@@ -654,8 +654,12 @@ impl Column {
             Self::Date(column) => column.push(formats.date(text)),
             Self::Timestamp(column) => column.push(formats.timestamp(text)),
             Self::TimestampNtz(column) => column.push(formats.timestamp_ntz(text)),
-            Self::Other(data_type, values) => push_other(data_type, values, text),
-            Self::Binary(_) | Self::List { .. } | Self::Map { .. } | Self::Struct(_) => false,
+            Self::Interval(..) | Self::Other(..) => self.push_plain(text),
+            Self::Binary(_)
+            | Self::List { .. }
+            | Self::Map { .. }
+            | Self::Struct(_)
+            | Self::Variant(..) => false,
         };
         match pushed {
             true => Ok(()),

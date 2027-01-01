@@ -6,7 +6,6 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArra
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, SchemaRef};
 use datafusion_common::{Result, exec_err, plan_err};
-use lakeserve_common_datafusion::type_name::spark_field_type_to_string;
 
 use crate::scalar::csv::{CsvFileReader, CsvFunction, CsvRows, CsvWriter, SparkToCsvOptions};
 use crate::scalar::json::{JsonFileReader, JsonRows, ToJsonOptions, json_writer};
@@ -232,15 +231,7 @@ impl TextFileWriter {
                     fields.len()
                 ),
             },
-            WrittenFormat::Csv { .. } => match fields.iter().find(|f| f.data_type().is_nested()) {
-                Some(field) => plan_err!(
-                    "[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The CSV datasource doesn't support the column `{}` of the type \"{}\".",
-                    field.name(),
-                    spark_field_type_to_string(field)?.to_uppercase()
-                ),
-                None => Ok(()),
-            },
-            WrittenFormat::Json(_) => Ok(()),
+            WrittenFormat::Csv { .. } | WrittenFormat::Json(_) => Ok(()),
         }
     }
 

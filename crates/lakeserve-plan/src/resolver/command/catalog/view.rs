@@ -23,6 +23,7 @@ use lakeserve_common_datafusion::column_metadata::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
+use lakeserve_common_datafusion::type_metadata::TypeMetadata;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -66,6 +67,7 @@ impl PlanResolver<'_> {
             .map(|(name, field)| CreateViewColumnOptions {
                 name,
                 data_type: field.data_type().clone(),
+                type_metadata: TypeMetadata::of(&field),
                 nullable: field.is_nullable(),
                 comment: comments.next().flatten().or_else(|| column_comment(&field)),
             })

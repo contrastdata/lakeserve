@@ -21,6 +21,7 @@ use crate::scalar::csv::csv_reader::{CsvFormat, read_csv};
 use crate::scalar::csv::options::{CsvFunction, options_of, reject_null_entries, validate_options};
 use crate::scalar::text_format::{
     ReadMode, SchemaReader, TextFormats, schema_literal, spec_to_arrow_data_type,
+    spec_to_arrow_field,
 };
 
 const DEFAULT_SESSION_TIMEZONE: &str = "UTC";
@@ -180,9 +181,15 @@ fn parse_fields(schema: &str, session_timezone: &str) -> Result<Fields> {
                 "Duplicate field name '{name}'"
             )));
         }
-        let dt = spec_to_arrow_data_type(&f.data_type, session_timezone, SchemaReader::Csv)?;
         // Any value can be missing, so Spark ignores that a schema declares it without NULLs.
-        out.push(Arc::new(Field::new(name, dt, true)));
+        let field = spec_to_arrow_field(
+            &name,
+            &f.data_type,
+            true,
+            session_timezone,
+            SchemaReader::Csv,
+        )?;
+        out.push(Arc::new(field));
     }
     Ok(Fields::from(out))
 }

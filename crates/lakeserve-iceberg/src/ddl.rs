@@ -12,6 +12,7 @@ use lakeserve_common_datafusion::catalog::{
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::type_coercion::up_cast::can_up_cast;
+use lakeserve_common_datafusion::type_metadata::ColumnType;
 use lakeserve_common_datafusion::unresolved_column::unresolved_column_message;
 use lakeserve_source::lakesource::LakeSourceAlterTableOperation;
 
@@ -835,15 +836,15 @@ fn alter_column_type(
 /// Applies the changes in order, as one new schema.
 fn alter_columns(
     metadata: &mut TableMetadata,
-    changes: &[ColumnChange<DataType>],
+    changes: &[ColumnChange<ColumnType>],
     case_sensitive: bool,
 ) -> Result<()> {
     use crate::datasource::type_converter::iceberg_schema_to_arrow;
     let schemas = metadata.schemas.len();
-    let is_type = |change: &ColumnChange<DataType>| matches!(change, ColumnChange::Type { .. });
+    let is_type = |change: &ColumnChange<ColumnType>| matches!(change, ColumnChange::Type { .. });
     for changes in changes.chunk_by(|left, right| !is_type(left) && !is_type(right)) {
         if let [ColumnChange::Type { path, data_type }] = changes {
-            alter_column_type(metadata, path, data_type, case_sensitive)?;
+            alter_column_type(metadata, path, &data_type.data_type, case_sensitive)?;
             continue;
         }
         let current = metadata
@@ -1174,7 +1175,10 @@ mod tests {
             &LakeSourceAlterTableOperation::AlterColumns {
                 changes: vec![ColumnChange::Type {
                     path: vec![column.to_string()],
-                    data_type,
+                    data_type: ColumnType {
+                        data_type,
+                        metadata: Default::default(),
+                    },
                 }],
                 case_sensitive: false,
             },

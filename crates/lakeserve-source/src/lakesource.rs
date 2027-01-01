@@ -13,6 +13,7 @@ use datafusion_common::{Result, not_impl_err};
 use lakeserve_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, TableSchemaVersion,
 };
+use lakeserve_common_datafusion::type_metadata::ColumnType;
 use lakeserve_common_datafusion::utils::object_path::url_to_object_path;
 use uuid::Uuid;
 
@@ -320,7 +321,7 @@ pub enum LakeSourceAlterTableOperation {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<lakeserve_common::spec::ColumnChange<DataType>>,
+        changes: Vec<lakeserve_common::spec::ColumnChange<ColumnType>>,
         case_sensitive: bool,
     },
     /// Alters table properties (SET/UNSET TBLPROPERTIES).

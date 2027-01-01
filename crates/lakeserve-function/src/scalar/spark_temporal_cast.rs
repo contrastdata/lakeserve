@@ -176,7 +176,7 @@ pub(super) fn counts(array: &ArrayRef) -> Result<Int64Array> {
         .clone())
 }
 
-pub(super) fn from_counts(counts: Int64Array, to: &DataType) -> Result<ArrayRef> {
+pub(crate) fn from_counts(counts: Int64Array, to: &DataType) -> Result<ArrayRef> {
     Ok(match to {
         DataType::Timestamp(TimeUnit::Microsecond, zone) => {
             let values: TimestampMicrosecondArray = counts.reinterpret_cast();

@@ -9,7 +9,7 @@ use memchr::{memchr, memchr2};
 use regex::Regex;
 
 use crate::scalar::csv::options::separator;
-use crate::scalar::text_columns::{Column, Struct, push_other};
+use crate::scalar::text_columns::{Column, Struct};
 use crate::scalar::text_format::{
     ReadMode, TextFormats, TextOptions, is_java_blank, java_double, java_number, parse_decimal,
 };
@@ -540,10 +540,13 @@ impl Column {
             Self::Date(column) => column.push(formats.date(text)),
             Self::Timestamp(column) => column.push(formats.timestamp(text)),
             Self::TimestampNtz(column) => column.push(formats.timestamp_ntz(text)),
-            Self::Other(data_type, values) if !data_type.is_nested() => {
-                push_other(data_type, values, text)
-            }
-            Self::List { .. } | Self::Map { .. } | Self::Struct(_) | Self::Other(..) => {
+            Self::Interval(..) => self.push_plain(text),
+            Self::Other(data_type, _) if !data_type.is_nested() => self.push_plain(text),
+            Self::List { .. }
+            | Self::Map { .. }
+            | Self::Struct(_)
+            | Self::Variant(..)
+            | Self::Other(..) => {
                 return exec_err!("CSV has no values of a nested type: {text}");
             }
         })

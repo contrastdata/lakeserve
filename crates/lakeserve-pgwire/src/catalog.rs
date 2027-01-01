@@ -6455,6 +6455,7 @@ mod tests {
         let column = |name: &str, default: Option<&str>, comment: Option<&str>| TableColumnStatus {
             name: name.to_string(),
             data_type: DataType::Int32,
+            type_metadata: Default::default(),
             nullable: true,
             comment: comment.map(str::to_string),
             default: default.map(str::to_string),

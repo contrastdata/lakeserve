@@ -48,6 +48,7 @@ fn create_options(properties: Vec<(String, String)>) -> CreateTableOptions {
         columns: vec![CreateTableColumnOptions {
             name: "id".to_string(),
             data_type: DataType::Int64,
+            type_metadata: Default::default(),
             nullable: false,
             comment: None,
             default: None,

@@ -16,6 +16,7 @@ use lakeserve_common_datafusion::catalog::{
     alter_column_default,
 };
 use lakeserve_common_datafusion::column_features::ColumnFeatures;
+use lakeserve_common_datafusion::type_metadata::TypeMetadata;
 
 use crate::managed_table;
 
@@ -99,6 +100,7 @@ impl MemoryCatalogProvider {
                     TableColumnStatus {
                         name: field.name().clone(),
                         data_type: field.data_type().clone(),
+                        type_metadata: TypeMetadata::of(field),
                         nullable: field.is_nullable(),
                         comment: field
                             .metadata()
@@ -469,6 +471,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let CreateTableColumnOptions {
                     name,
                     data_type,
+                    type_metadata,
                     nullable,
                     comment,
                     default,
@@ -484,6 +487,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                 TableColumnStatus {
                     name,
                     data_type,
+                    type_metadata,
                     nullable,
                     comment,
                     default,
@@ -704,12 +708,14 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let CreateViewColumnOptions {
                     name,
                     data_type,
+                    type_metadata,
                     nullable,
                     comment,
                 } = x;
                 TableColumnStatus {
                     name,
                     data_type,
+                    type_metadata,
                     nullable,
                     comment,
                     default: None,

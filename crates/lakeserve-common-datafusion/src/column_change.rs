@@ -1,16 +1,17 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, Schema};
 use datafusion_common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec::{ColumnChange, ColumnPosition};
 
+use crate::type_metadata::ColumnType;
 use crate::unresolved_column::unresolved_column_message;
 
 /// Apply changes to a copy, preserving field metadata and collection element identities.
 pub fn alter_schema(
     schema: &Schema,
-    changes: &[ColumnChange<DataType>],
+    changes: &[ColumnChange<ColumnType>],
     case_sensitive: bool,
 ) -> Result<Schema> {
     let mut fields = schema.fields().to_vec();
@@ -25,7 +26,7 @@ pub fn alter_schema(
 }
 
 /// Build the target schema for REPLACE COLUMNS without applying ADD COLUMN restrictions.
-pub fn replacement_schema(columns: &[ColumnChange<DataType>]) -> Result<Schema> {
+pub fn replacement_schema(columns: &[ColumnChange<ColumnType>]) -> Result<Schema> {
     let mut fields = Vec::new();
     for column in columns {
         let ColumnChange::Add {
@@ -45,7 +46,7 @@ pub fn replacement_schema(columns: &[ColumnChange<DataType>]) -> Result<Schema> 
         if default.is_some() || position.is_some() {
             return plan_err!("REPLACE COLUMNS does not support DEFAULT or positional clauses");
         }
-        let mut field = Field::new(name, data_type.clone(), *nullable);
+        let mut field = data_type.field(name, *nullable);
         if let Some(comment) = comment {
             field.metadata_mut().insert("comment", comment.clone());
         }
@@ -134,7 +135,7 @@ fn move_field(
 fn alter_fields(
     fields: &mut Vec<FieldRef>,
     path: &[String],
-    change: &ColumnChange<DataType>,
+    change: &ColumnChange<ColumnType>,
     case_sensitive: bool,
 ) -> Result<()> {
     let Some((name, rest)) = path.split_first() else {
@@ -173,7 +174,7 @@ fn alter_fields(
                 "Adding a column with a DEFAULT is not supported; add the column then set its default"
             );
         }
-        let mut field = Field::new(name, data_type.clone(), *nullable);
+        let mut field = data_type.field(name, *nullable);
         if let Some(comment) = comment {
             field.metadata_mut().insert("comment", comment.clone());
         }
@@ -201,7 +202,7 @@ fn alter_fields(
             fields[i] = Arc::new(fields[i].as_ref().clone().with_name(name));
         }
         ColumnChange::Type { data_type, .. } => {
-            fields[i] = Arc::new(fields[i].as_ref().clone().with_data_type(data_type.clone()));
+            data_type.set_of(Arc::make_mut(&mut fields[i]));
         }
         ColumnChange::Comment { comment, .. } => {
             let field = Arc::make_mut(&mut fields[i]);
@@ -231,7 +232,7 @@ fn alter_fields(
 fn alter_nested(
     ty: &DataType,
     path: &[String],
-    change: &ColumnChange<DataType>,
+    change: &ColumnChange<ColumnType>,
     case_sensitive: bool,
 ) -> Result<DataType> {
     match ty {
@@ -277,7 +278,7 @@ fn alter_nested(
 fn alter_collection_field(
     field: &FieldRef,
     path: &[String],
-    change: &ColumnChange<DataType>,
+    change: &ColumnChange<ColumnType>,
     case_sensitive: bool,
 ) -> Result<FieldRef> {
     if path.len() > 1 {

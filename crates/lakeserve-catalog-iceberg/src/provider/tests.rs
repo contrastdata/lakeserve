@@ -179,6 +179,7 @@ fn simple_create_table_options() -> CreateTableOptions {
         columns: vec![CreateTableColumnOptions {
             name: "id".to_string(),
             data_type: DataType::Int64,
+            type_metadata: Default::default(),
             nullable: false,
             comment: None,
             default: None,
@@ -214,6 +215,7 @@ fn a_variant_column_is_created_as_iceberg_variant() -> CatalogResult<()> {
         CreateTableColumnOptions {
             name: name.to_string(),
             data_type,
+            type_metadata: Default::default(),
             nullable: true,
             comment: None,
             default: None,
@@ -3432,6 +3434,7 @@ async fn create_or_replace_table_commits_a_replace_transaction() {
     options.columns.push(CreateTableColumnOptions {
         name: "old".to_string(),
         data_type: DataType::Utf8,
+        type_metadata: Default::default(),
         nullable: true,
         comment: None,
         default: None,

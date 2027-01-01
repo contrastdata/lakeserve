@@ -3,12 +3,13 @@
 //! Lakehouse tables have metadata that says which schema each of their files has. Other tables
 //! are only files, which stay as they were written: a change must leave them readable.
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{Field, Schema};
 use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec::ColumnChange;
 use lakeserve_common_datafusion::catalog::{TableColumnStatus, TableKind, TableStatus};
 use lakeserve_common_datafusion::column_change::alter_schema;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::type_metadata::ColumnType;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_source::datasource::{DataSourceRegistry, is_lakehouse_format};
 
@@ -34,7 +35,7 @@ impl AlterTableOptions {
         }
     }
 
-    fn column_changes(&self) -> &[ColumnChange<DataType>] {
+    fn column_changes(&self) -> &[ColumnChange<ColumnType>] {
         match self {
             Self::AlterColumns { changes, .. } => changes,
             _ => &[],
@@ -80,20 +81,27 @@ pub(crate) fn check_change<C: SessionExtensionAccessor>(
         return Ok(());
     }
     let changes = options.column_changes();
-    let any = |of: fn(&ColumnChange<DataType>) -> bool| changes.iter().any(of);
+    let any = |of: fn(&ColumnChange<ColumnType>) -> bool| changes.iter().any(of);
     if any(|change| matches!(change, ColumnChange::Rename { .. })) {
         return Err(unsupported(table, "RENAME COLUMN"));
     }
-    // The columns of a CSV file are known by their position.
+    // The columns of a CSV file are known by their position. A line can lack the last ones.
     let moves_columns = any(|change| {
         use ColumnChange::{Add, Drop, Position};
-        matches!(change, Add { .. } | Drop { .. } | Position { .. })
+        matches!(
+            change,
+            Add {
+                position: Some(_),
+                ..
+            } | Drop { .. }
+                | Position { .. }
+        )
     });
     if format.eq_ignore_ascii_case("csv")
         && (moves_columns || matches!(options, AlterTableOptions::ReplaceColumns { .. }))
     {
         return Err(CatalogError::NotSupported(
-            "CSV column additions, drops, reordering and replacement require rewriting existing files"
+            "Columns of a CSV table can only be added after the others: its files have them by position"
                 .to_string(),
         ));
     }
@@ -109,7 +117,7 @@ fn check_types<C: SessionExtensionAccessor>(
     table: &TableStatus,
     format: &str,
     columns: &[TableColumnStatus],
-    changes: &[ColumnChange<DataType>],
+    changes: &[ColumnChange<ColumnType>],
     case_sensitive: bool,
 ) -> CatalogResult<()> {
     let fields = columns.iter().map(TableColumnStatus::field);

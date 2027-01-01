@@ -1,6 +1,6 @@
 //! The units of intervals, such as `INTERVAL DAY`, which the difference of two dates and what is computed from intervals keep. The expected rows are Spark 4.1.1's.
 
-use lakeserve_plan::config::PlanConfig;
+use lakeserve_plan::config::{PlanConfig, StoreAssignmentPolicy};
 
 use super::tables::{Result, Tables, on_server_stack, rows_of};
 
@@ -170,4 +170,145 @@ fn some_operands_are_refused() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// The columns of tables and views keep the units of their intervals, also in other values and in the
+/// tables that are made from them.
+#[tokio::test]
+async fn columns_keep_the_units_of_intervals() -> Result<()> {
+    let tables = Tables::new()?;
+    for statement in [
+        "CREATE TABLE t (a INTERVAL YEAR, b INTERVAL MONTH, c INTERVAL HOUR TO MINUTE, \
+         d INTERVAL DAY, e INTERVAL DAY TO SECOND) USING parquet",
+        "INSERT INTO t VALUES (INTERVAL '3' YEAR, INTERVAL '4' MONTH, \
+         INTERVAL '5:06' HOUR TO MINUTE, INTERVAL '1' DAY, INTERVAL '1 02:03:04.5' DAY TO SECOND)",
+        "CREATE TABLE made USING parquet AS SELECT a, array(d) AS d, struct(a AS x) AS s FROM t",
+        "CREATE TABLE alike LIKE t",
+        "CREATE VIEW v AS SELECT a, c FROM t",
+        "CREATE TEMPORARY VIEW w AS SELECT max(a) AS m, a + a AS n FROM t GROUP BY a",
+        "ALTER TABLE t ADD COLUMNS (f INTERVAL SECOND)",
+        "ALTER TABLE t ALTER COLUMN a COMMENT 'years'",
+    ] {
+        tables.sql(statement).await?;
+    }
+    let units = [
+        "a|interval year|",
+        "b|interval month|",
+        "c|interval hour to minute|",
+        "d|interval day|",
+        "e|interval day to second|",
+    ];
+    let altered = ["a|interval year|years"]
+        .into_iter()
+        .chain(units[1..].iter().copied())
+        .chain(["f|interval second|"]);
+    for (name, expected) in [
+        ("t", altered.collect::<Vec<_>>()),
+        ("alike", units.to_vec()),
+        (
+            "made",
+            vec![
+                "a|interval year|",
+                "d|array<interval day>|",
+                "s|struct<x:interval year>|",
+            ],
+        ),
+        ("v", vec!["a|interval year|", "c|interval hour to minute|"]),
+        ("w", vec!["m|interval year|", "n|interval year|"]),
+    ] {
+        let rows = rows_of(&tables.sql(&format!("DESCRIBE {name}")).await?)?;
+        assert_eq!(rows, expected, "{name}");
+    }
+    let statement = rows_of(&tables.sql("SHOW CREATE TABLE alike").await?)?.join("\n");
+    assert!(
+        statement.contains("c INTERVAL HOUR TO MINUTE"),
+        "{statement}"
+    );
+    for (query, expected) in [
+        (
+            "SELECT string(a), string(b), string(c), string(d), string(e) FROM t",
+            "INTERVAL '3' YEAR|INTERVAL '4' MONTH|INTERVAL '05:06' HOUR TO MINUTE|INTERVAL '1' DAY|\
+             INTERVAL '1 02:03:04.5' DAY TO SECOND",
+        ),
+        (
+            "SELECT typeof(a + b), typeof(c + d), typeof(sum(a)) FROM t GROUP BY ALL",
+            "interval year to month|interval day to minute|interval year",
+        ),
+        (
+            "SELECT string(a), string(c) FROM v",
+            "INTERVAL '3' YEAR|INTERVAL '05:06' HOUR TO MINUTE",
+        ),
+    ] {
+        assert_eq!(rows_of(&tables.sql(query).await?)?, [expected], "{query}");
+    }
+    Ok(())
+}
+
+/// An INSERT stores an interval in a column of the same units, or of any with the policies that cast
+/// it.
+#[tokio::test]
+async fn intervals_are_stored_in_columns_of_their_units() -> Result<()> {
+    let tables = Tables::new()?;
+    tables
+        .sql(
+            "CREATE TABLE t (a INTERVAL YEAR, b ARRAY<INTERVAL DAY>, c INTERVAL DAY TO SECOND) \
+             USING parquet",
+        )
+        .await?;
+    for (values, types) in [
+        (
+            "INTERVAL '1-2' YEAR TO MONTH, NULL, NULL",
+            "`a` \"INTERVAL YEAR TO MONTH\" to \"INTERVAL YEAR\"",
+        ),
+        (
+            "NULL, array(INTERVAL '25' HOUR), NULL",
+            "`b`.`element` \"INTERVAL HOUR\" to \"INTERVAL DAY\"",
+        ),
+        (
+            "NULL, NULL, INTERVAL '1' DAY",
+            "`c` \"INTERVAL DAY\" to \"INTERVAL DAY TO SECOND\"",
+        ),
+    ] {
+        let insert = format!("INSERT INTO t SELECT {values}");
+        match tables.sql(&insert).await {
+            Ok(_) => return Err(format!("{insert} is not refused").into()),
+            Err(error) => {
+                let expected = format!("Cannot safely cast {types}");
+                assert!(error.to_string().contains(&expected), "{error}");
+            }
+        }
+    }
+    let config = |store_assignment_policy| PlanConfig {
+        store_assignment_policy,
+        ..Default::default()
+    };
+    for (policy, years) in [
+        (StoreAssignmentPolicy::Ansi, "INTERVAL '2' YEAR"),
+        (
+            StoreAssignmentPolicy::Strict,
+            "INTERVAL '3-4' YEAR TO MONTH",
+        ),
+        (
+            StoreAssignmentPolicy::Legacy,
+            "INTERVAL '4-5' YEAR TO MONTH",
+        ),
+    ] {
+        let insert = format!("INSERT INTO t SELECT {years}, NULL, NULL");
+        tables.sql_with_config(&insert, config(policy)).await?;
+    }
+    let mut rows = rows_of(
+        &tables
+            .sql("SELECT string(a), a = make_ym_interval(year(DATE'2000-01-01' + a) - 2000) FROM t")
+            .await?,
+    )?;
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            "INTERVAL '2' YEAR|true",
+            "INTERVAL '3' YEAR|true",
+            "INTERVAL '4' YEAR|true"
+        ]
+    );
+    Ok(())
 }

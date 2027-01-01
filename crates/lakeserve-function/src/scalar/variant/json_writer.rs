@@ -48,7 +48,7 @@ pub(super) fn variant_fields() -> Fields {
 /// Writes JSON texts as a column of variants, in the bytes that the builders of `parquet-variant`
 /// give, without their maps and strings for each object and name.
 #[derive(Default)]
-pub(super) struct VariantWriter {
+pub(crate) struct VariantWriter {
     values: Column,
     metadata: Column,
     valid: Vec<bool>,
@@ -61,6 +61,17 @@ pub(super) struct VariantWriter {
 }
 
 impl VariantWriter {
+    pub fn len(&self) -> usize {
+        self.valid.len()
+    }
+
+    /// Drops the values after the first `len`.
+    pub fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+        self.metadata.truncate(len);
+        self.valid.truncate(len);
+    }
+
     pub fn append_null(&mut self) {
         self.values.end_row();
         self.metadata.end_row();
@@ -298,6 +309,11 @@ impl Column {
 
     fn undo_row(&mut self) {
         self.bytes.truncate(self.ends.last().copied().unwrap_or(0));
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.ends.truncate(len);
+        self.undo_row();
     }
 
     fn finish(mut self) -> Result<BinaryArray> {

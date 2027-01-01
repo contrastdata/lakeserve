@@ -419,6 +419,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `write.manifest.compression-codec` makes other engines write them, can be read. Every query of one
   failed with `Codec 'zstandard' is not supported/enabled`.
 
+- Columns of tables and views keep the units of an interval: `INTERVAL DAY` was described and
+  shown as `INTERVAL DAY TO SECOND`. As in Spark, an `INSERT` into a column of other units is
+  refused in ANSI mode, and cast with the other store assignment policies.
+
 - Parquet, CSV and JSON tables partitioned by a DOUBLE, DECIMAL or TIMESTAMP column have Spark's
   names for the directories, such as `x=1.0`.
 
@@ -610,6 +614,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `from_xml`, `from_csv`, file readers and Spark Connect read a type, a list of columns or JSON, with
   GEOMETRY, VARIANT, comments and metadata. `StructType.toDDL` writes what Spark writes, and
   `DataFrame.to(schema)` checks types, nullability and names as Spark does.
+- `CREATE TABLE` refuses columns that the files of its format cannot have, such as an INT in a text
+  file or an array in CSV, and partition columns that no directory can be named after. Such tables
+  were created, and every `INSERT` into them failed.
+
 - `SHOW TABLES` and `SHOW TABLE EXTENDED` name their first column `namespace`, as Spark does, instead
   of `database`.
 
@@ -1291,6 +1299,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `CALL system.register_table` creates an [Iceberg table](docs/iceberg.md#register_table) in a catalog
   from its metadata file, for instance to bring back a dropped one. It was refused.
+
+- `from_json` and tables of JSON files read and write VARIANT columns. `from_json`, `from_csv` and
+  tables of JSON, CSV and XML files take intervals.
 
 - Time travel on metadata tables, as in `SELECT * FROM t.files VERSION AS OF 'audit'`. SQL rejected
   it, and the DataFrame reader ignored options such as `snapshot-id` for them.

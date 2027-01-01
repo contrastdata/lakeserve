@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result, plan_err};
+use lakeserve_common_datafusion::type_name::is_calendar_interval;
 use lakeserve_function::scalar::csv::CsvFileReader;
 use lakeserve_function::scalar::text_files::TextFileReader;
 use lakeserve_source::datasource::OptionLayer;
@@ -37,6 +38,16 @@ impl FormatFactory for CsvFormatFactory {
 
     fn name() -> &'static str {
         "csv"
+    }
+
+    fn title() -> &'static str {
+        "CSV"
+    }
+
+    fn stores(field: &Field) -> bool {
+        !field.data_type().is_nested()
+            && !field.data_type().is_null()
+            && !is_calendar_interval(field)
     }
 
     /// The files have texts, which are read as the type of the column.

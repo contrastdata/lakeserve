@@ -8,6 +8,7 @@ use crate::catalog::{
     ViewOrigin, ViewPlan,
 };
 use crate::column_features::ColumnFeaturesBuilder;
+use crate::type_metadata::{ColumnType, TypeMetadata};
 use crate::type_name::schema_tree;
 
 /// Metadata key used by Spark Connect's column protocol for generation
@@ -336,6 +337,7 @@ impl TableStatus {
 pub struct TableColumnStatus {
     pub name: String,
     pub data_type: DataType,
+    pub type_metadata: TypeMetadata,
     pub nullable: bool,
     pub comment: Option<String>,
     pub default: Option<String>,
@@ -348,7 +350,10 @@ pub struct TableColumnStatus {
 
 impl TableColumnStatus {
     pub fn field(&self) -> Field {
-        let mut metadata = std::collections::HashMap::new();
+        let mut metadata = self
+            .type_metadata
+            .iter()
+            .collect::<std::collections::HashMap<_, _>>();
         if let Some(expr) = &self.generated_always_as {
             let builder = ColumnFeaturesBuilder::new().with_generation_expression(expr.clone());
             metadata.extend(builder.build());
@@ -390,7 +395,7 @@ pub fn alter_column_default(
 
 pub fn alter_columns(
     columns: &mut Vec<TableColumnStatus>,
-    changes: &[lakeserve_common::spec::ColumnChange<DataType>],
+    changes: &[lakeserve_common::spec::ColumnChange<ColumnType>],
     case_sensitive: bool,
 ) -> Result<()> {
     let schema = datafusion::arrow::datatypes::Schema::new(
@@ -417,6 +422,7 @@ pub fn replace_columns(
             TableColumnStatus {
                 name: field.name().clone(),
                 data_type: field.data_type().clone(),
+                type_metadata: TypeMetadata::of(field),
                 nullable: field.is_nullable(),
                 comment: field.metadata().get("comment").cloned(),
                 default: features.current_default(),

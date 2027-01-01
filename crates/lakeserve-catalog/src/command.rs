@@ -9,6 +9,7 @@ use lakeserve_common_datafusion::catalog::{
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::plan::PlanService;
+use lakeserve_common_datafusion::type_metadata::TypeMetadata;
 use lakeserve_source::datasource::{DataSourceRegistry, is_lakehouse_format};
 use lakeserve_source::lakesource::{
     IndexOperation, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
@@ -812,7 +813,7 @@ impl CatalogCommand {
             }
             CatalogCommand::DescribeTable { table, extended } => {
                 let status = manager.get_table_or_view(&table).await?;
-                let rows = DescribeTableRow::of_table(&status, extended, service.plan_formatter())?;
+                let rows = DescribeTableRow::of_table(&status, extended)?;
                 ArrowSerializer::default().build_record_batch(&rows)?
             }
             CatalogCommand::FunctionExists {
@@ -1332,6 +1333,7 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
                     crate::provider::CreateTableColumnOptions {
                         name: field.name().clone(),
                         data_type: field.data_type().clone(),
+                        type_metadata: TypeMetadata::of(field),
                         nullable: field.is_nullable(),
                         comment: field
                             .metadata()
@@ -1968,6 +1970,7 @@ mod tests {
                 columns: vec![TableColumnStatus {
                     name: "id".to_string(),
                     data_type: datafusion::arrow::datatypes::DataType::Int32,
+                    type_metadata: Default::default(),
                     nullable: false,
                     comment: None,
                     default: None,
