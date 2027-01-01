@@ -29,10 +29,11 @@ where
 {
     let before = input.cursor();
     let token = input.next();
+    let span = input.span_since(&before);
     match &token {
         Some(Token::Word { keyword, raw }) if matcher(keyword) => {
             let ident = Ident {
-                span: input.span_since(&before).into(),
+                span: span.clone().into(),
                 raw: raw.to_string(),
                 value: raw.to_string(),
             };
@@ -46,7 +47,7 @@ where
             } = style.parse(raw, options)
             {
                 let output = Ident {
-                    span: input.span_since(&before).into(),
+                    span: span.clone().into(),
                     raw: raw.to_string(),
                     value: value.clone(),
                 };
@@ -59,8 +60,44 @@ where
     Err(E::Error::expected_found(
         vec![TokenLabel::Identifier],
         token.map(Into::into),
-        input.span_since(&before),
+        span,
     ))
+}
+
+/// Like [`parse_identifier`], for an alias that may come without `AS`. An `INSERT INTO` or an
+/// `INSERT OVERWRITE` is the next insert after a FROM rather than an alias.
+fn parse_alias<'a, F, I, E>(
+    input: &mut InputRef<'a, '_, I, E>,
+    matcher: F,
+    options: &'a ParserOptions,
+) -> Result<Ident, E::Error>
+where
+    F: Fn(&Option<Keyword>) -> bool,
+    I: Input<'a, Token = Token<'a>> + ValueInput<'a>,
+    I::Span: Into<TokenSpan> + Clone,
+    E: ParserExtra<'a, I> + 'a,
+    E::Error: LabelError<'a, I, TokenLabel>,
+{
+    let start = input.save();
+    let before = input.cursor();
+    let token = input.next();
+    let span = input.span_since(&before);
+    if is_keyword(&token, &[Keyword::Insert]) {
+        skip_whitespace(input);
+        if is_keyword(&input.peek(), &[Keyword::Into, Keyword::Overwrite]) {
+            return Err(E::Error::expected_found(
+                vec![TokenLabel::Identifier],
+                token.map(Into::into),
+                span,
+            ));
+        }
+    }
+    input.rewind(start);
+    parse_identifier(input, matcher, options)
+}
+
+fn is_keyword(token: &Option<Token<'_>>, keywords: &[Keyword]) -> bool {
+    matches!(token, Some(Token::Word { keyword: Some(keyword), .. }) if keywords.contains(keyword))
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +150,7 @@ where
         !keyword.is_some_and(|k| k.is_reserved_in_ansi_mode() || k.is_reserved_for_column_alias())
     }
 
-    custom(move |input| parse_identifier(input, matcher, options))
+    custom(move |input| parse_alias(input, matcher, options))
 }
 
 /// A restricted identifier parser for the implicit alias of a watermark's event time, which
@@ -133,7 +170,7 @@ where
         })
     }
 
-    custom(move |input| parse_identifier(input, matcher, options))
+    custom(move |input| parse_alias(input, matcher, options))
 }
 
 /// A restricted identifier parser for table names.
@@ -150,7 +187,7 @@ where
         !keyword.is_some_and(|k| k.is_reserved_in_ansi_mode() || k.is_reserved_for_table_alias())
     }
 
-    custom(move |input| parse_identifier(input, matcher, options))
+    custom(move |input| parse_alias(input, matcher, options))
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
