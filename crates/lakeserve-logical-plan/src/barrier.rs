@@ -10,9 +10,13 @@ use lakeserve_common_datafusion::utils::items::ItemTaker;
 /// For example, this is useful for executing catalog operations before physical execution
 /// of the main plan. Such catalog operations are not supposed to be executed when
 /// resolving the logical plan since the plan resolver should not have side effects.
+///
+/// The completion plans are executed after the main plan, and only if it succeeds: a catalog
+/// registers a new table once its rows are written.
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Hash)]
 pub struct BarrierNode {
     preconditions: Vec<Arc<LogicalPlan>>,
+    completions: Vec<Arc<LogicalPlan>>,
     plan: Arc<LogicalPlan>,
 }
 
@@ -20,12 +24,22 @@ impl BarrierNode {
     pub fn new(preconditions: Vec<Arc<LogicalPlan>>, plan: Arc<LogicalPlan>) -> Self {
         Self {
             preconditions,
+            completions: vec![],
             plan,
         }
     }
 
+    pub fn with_completions(mut self, completions: Vec<Arc<LogicalPlan>>) -> Self {
+        self.completions = completions;
+        self
+    }
+
     pub fn preconditions(&self) -> &[Arc<LogicalPlan>] {
         &self.preconditions
+    }
+
+    pub fn completions(&self) -> &[Arc<LogicalPlan>] {
+        &self.completions
     }
 
     pub fn plan(&self) -> &LogicalPlan {
@@ -41,6 +55,7 @@ impl UserDefinedLogicalNodeCore for BarrierNode {
     fn inputs(&self) -> Vec<&LogicalPlan> {
         self.preconditions
             .iter()
+            .chain(&self.completions)
             .map(|x| x.as_ref())
             .chain(std::iter::once(self.plan.as_ref()))
             .collect()
@@ -65,12 +80,18 @@ impl UserDefinedLogicalNodeCore for BarrierNode {
         mut inputs: Vec<LogicalPlan>,
     ) -> datafusion_common::Result<Self> {
         exprs.zero()?;
-        let Some(plan) = inputs.pop() else {
+        if inputs.len() != self.inputs().len() {
+            return plan_err!("{} requires {} inputs", self.name(), self.inputs().len());
+        }
+        let completions = inputs.split_off(self.preconditions.len());
+        let mut completions = completions.into_iter().map(Arc::new).collect::<Vec<_>>();
+        let Some(plan) = completions.pop() else {
             return plan_err!("{} requires at least one input", self.name());
         };
         Ok(Self {
             preconditions: inputs.into_iter().map(Arc::new).collect(),
-            plan: Arc::new(plan),
+            completions,
+            plan,
         })
     }
 

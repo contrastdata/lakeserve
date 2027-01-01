@@ -6,7 +6,7 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::common::{DataFusionError, Result, plan_err};
 use datafusion::execution::TaskContext;
 use lakeserve_catalog::manager::CatalogManager;
-use lakeserve_catalog::provider::{CreateTableColumnOptions, CreateTableOptions};
+use lakeserve_catalog::provider::{CreateTableColumnOptions, CreateTableOptions, CreateTablePhase};
 use lakeserve_common::spec::CreateTableMode;
 use lakeserve_common_datafusion::catalog::PublishDeadline;
 use lakeserve_common_datafusion::catalog::managed::METADATA_LOCATION_UNDERSCORE_KEY;
@@ -109,7 +109,7 @@ fn options(metadata: &TableMetadata, file: &str) -> Result<CreateTableOptions> {
             file.to_string(),
         )],
         is_external: true,
-        is_write_precondition: false,
+        phase: CreateTablePhase::Statement,
         publish_deadline: Some(PublishDeadline::start()),
     })
 }

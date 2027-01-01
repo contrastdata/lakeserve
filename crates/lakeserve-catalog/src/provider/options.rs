@@ -92,9 +92,34 @@ pub struct CreateTableOptions {
     pub properties: Vec<(String, String)>,
     pub is_external: bool,
     #[serde(default)]
-    pub is_write_precondition: bool,
+    pub phase: CreateTablePhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_deadline: Option<PublishDeadline>,
+}
+
+/// Which part of a statement a request to create a table is.
+///
+/// A statement that also writes the table's rows, such as `CREATE TABLE ... AS SELECT`, must
+/// change nothing if the write fails.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub enum CreateTablePhase {
+    /// The whole statement: the table has no rows yet.
+    #[default]
+    Statement,
+    /// Before a write whose commit creates the table in the catalog.
+    BeforeCommit,
+    /// Before a write whose commit does not reach the catalog: the catalog checks that it can
+    /// create the table and changes nothing.
+    BeforeWrite,
+    /// After such a write: the catalog creates the table, whose files are in place.
+    AfterWrite,
+}
+
+impl CreateTablePhase {
+    /// Whether the statement has yet to write the table's rows.
+    pub fn precedes_write(self) -> bool {
+        matches!(self, Self::BeforeCommit | Self::BeforeWrite)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -112,10 +137,10 @@ pub enum LakeSourceCreateMetadataMode {
 pub fn plain_lakehouse_create_table_metadata_requirement(
     options: &CreateTableOptions,
 ) -> CreateTableMetadataRequirement {
-    if options.is_write_precondition {
-        return CreateTableMetadataRequirement::None;
-    }
-    if options.format.eq_ignore_ascii_case("iceberg") {
+    // A write makes the first metadata itself.
+    if options.phase == CreateTablePhase::Statement
+        && options.format.eq_ignore_ascii_case("iceberg")
+    {
         CreateTableMetadataRequirement::LakeSource {
             mode: LakeSourceCreateMetadataMode::PathManaged,
         }

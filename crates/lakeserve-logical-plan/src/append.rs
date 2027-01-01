@@ -91,13 +91,15 @@ fn rows_come_with_the_statement(plan: &LogicalPlan) -> bool {
     only_rows
 }
 
-/// The write of type `T` that `plan` is, alone or behind a barrier with no preconditions.
+/// The write of type `T` that `plan` is, alone or in a barrier that runs nothing else.
 pub fn as_write<T: 'static>(plan: &LogicalPlan) -> Option<&T> {
     let LogicalPlan::Extension(Extension { node }) = plan else {
         return None;
     };
     match node.as_any().downcast_ref::<BarrierNode>() {
-        Some(barrier) if barrier.preconditions().is_empty() => as_write(barrier.plan()),
+        Some(barrier) if barrier.preconditions().is_empty() && barrier.completions().is_empty() => {
+            as_write(barrier.plan())
+        }
         Some(_) => None,
         None => node.as_any().downcast_ref(),
     }

@@ -21,7 +21,8 @@ use crate::manager::pins::{NOT_HELD_FOR, TablePins};
 use crate::manager::{CatalogManager, CatalogManagerOptions};
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+    CreateTablePhase, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
+    Namespace,
 };
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -354,7 +355,7 @@ fn replacement() -> CreateTableOptions {
         mode: Default::default(),
         properties: vec![],
         is_external: true,
-        is_write_precondition: false,
+        phase: CreateTablePhase::Statement,
         publish_deadline: None,
     }
 }

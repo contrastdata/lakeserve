@@ -644,7 +644,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         );
-        if !options.is_write_precondition
+        if !options.phase.precedes_write()
             && location.is_some()
             && options.publish_deadline.is_some()
         {
@@ -656,7 +656,7 @@ impl CatalogProvider for GlueCatalogProvider {
         {
             return Ok(existing);
         }
-        if options.is_write_precondition {
+        if options.phase.precedes_write() {
             // The write's commit creates the table together with its first snapshot.
             return Ok(self.planned_table_status(database, table, options));
         }
@@ -703,7 +703,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 self.name, options.format
             )));
         }
-        if options.is_write_precondition {
+        if options.phase.precedes_write() {
             return Ok(CreateTableMetadataRequirement::None);
         }
         Ok(CreateTableMetadataRequirement::LakeSource {

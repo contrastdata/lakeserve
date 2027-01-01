@@ -6,8 +6,9 @@ use lakeserve_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use lakeserve_catalog::provider::{
     AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
-    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
-    DropViewOptions, Namespace, plain_lakehouse_create_table_metadata_requirement,
+    CreateTablePhase, CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, Namespace,
+    plain_lakehouse_create_table_metadata_requirement,
 };
 use lakeserve_catalog::utils::quote_namespace_if_needed;
 use lakeserve_common_datafusion::catalog::{
@@ -444,7 +445,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             mode,
             properties,
             is_external,
-            is_write_precondition: _,
+            phase,
             publish_deadline,
         } = options;
         validate_create_table_options(&format, &partition_by)?;
@@ -517,6 +518,10 @@ impl CatalogProvider for MemoryCatalogProvider {
                 is_external,
             },
         };
+        // The catalog creates the table once the statement has written its rows.
+        if phase == CreateTablePhase::BeforeWrite {
+            return Ok(status);
+        }
         let stored = status.clone();
         if let Some(deadline) = publish_deadline {
             deadline

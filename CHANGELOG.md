@@ -390,6 +390,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `NOT NULL` from a query that never gives NULL, such as `SELECT 1 AS a`, and a later insert of NULL
   failed with `NOT_NULL_ASSERT_VIOLATION`. Tables that exist keep their columns; for an Iceberg
   table use `ALTER TABLE t ALTER COLUMN a DROP NOT NULL`.
+- `CREATE TABLE ... AS SELECT` and `CREATE OR REPLACE TABLE ... AS SELECT` that fail while they
+  write leave the catalog and the replaced table as they were. They left an empty table, or the
+  old table with new columns.
+
+- `CREATE OR REPLACE TABLE ... AS SELECT` can change the columns and the partitioning of an Iceberg
+  table in a directory, and keeps its history.
+
 - Without `spark.sql.warehouse.dir`, tables are in the absolute path of `spark-warehouse`. An Iceberg
   table could not be created there, as its location has to be absolute.
 

@@ -546,17 +546,23 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.output(),
                 node.producers().to_vec(),
             ))
-        } else if let Some(_node) = node.as_any().downcast_ref::<BarrierNode>() {
-            let (plan, preconditions) = physical_inputs.split_last().ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(format!(
+        } else if let Some(node) = node.as_any().downcast_ref::<BarrierNode>() {
+            let (preconditions, rest) = physical_inputs
+                .split_at_checked(node.preconditions().len())
+                .unwrap_or_default();
+            let Some((plan, completions)) = rest.split_last() else {
+                return internal_err!(
                     "{} requires at least one physical input",
                     BarrierExec::static_name()
-                ))
-            })?;
-            if preconditions.is_empty() {
+                );
+            };
+            if preconditions.is_empty() && completions.is_empty() {
                 plan.clone()
             } else {
-                Arc::new(BarrierExec::new(preconditions.to_vec(), plan.clone()))
+                Arc::new(
+                    BarrierExec::new(preconditions.to_vec(), plan.clone())
+                        .with_completions(completions.to_vec()),
+                )
             }
         } else {
             // Give subsequent extension planners a chance to claim this node.

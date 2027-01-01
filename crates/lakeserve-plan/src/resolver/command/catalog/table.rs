@@ -3,7 +3,7 @@ use lakeserve_catalog::command::CatalogCommand;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
-    TableCreationDefaults,
+    CreateTablePhase, TableCreationDefaults,
 };
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{
@@ -190,7 +190,7 @@ impl PlanResolver<'_> {
                 mode,
                 properties,
                 is_external,
-                is_write_precondition: false,
+                phase: CreateTablePhase::Statement,
                 publish_deadline: None,
             },
         };

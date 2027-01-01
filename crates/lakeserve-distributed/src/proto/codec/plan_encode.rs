@@ -833,13 +833,15 @@ impl RemoteExecutionCodec {
                 input_plan,
             })
         } else if let Some(barrier_exec) = node.downcast_ref::<BarrierExec>() {
-            let preconditions = barrier_exec
-                .preconditions()
-                .iter()
-                .map(|child| {
-                    try_encode_physical_plan_with_converter(self, proto_converter, child.clone())
-                })
-                .collect::<Result<_>>()?;
+            let encoded = |plans: &[Arc<dyn ExecutionPlan>]| {
+                (plans.iter())
+                    .map(|plan| {
+                        try_encode_physical_plan_with_converter(self, proto_converter, plan.clone())
+                    })
+                    .collect::<Result<_>>()
+            };
+            let preconditions = encoded(barrier_exec.preconditions())?;
+            let completions = encoded(barrier_exec.completions())?;
             let plan = try_encode_physical_plan_with_converter(
                 self,
                 proto_converter,
@@ -848,6 +850,7 @@ impl RemoteExecutionCodec {
             NodeKind::Barrier(r#gen::BarrierExecNode {
                 preconditions,
                 plan,
+                completions,
             })
         } else {
             return plan_err!("unsupported physical plan node: {node:?}");

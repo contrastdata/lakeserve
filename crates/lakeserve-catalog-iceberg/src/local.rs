@@ -915,7 +915,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         table: &str,
         mut options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        if options.publish_deadline.is_some() && !options.is_write_precondition {
+        if options.publish_deadline.is_some() && !options.phase.precedes_write() {
             publication::preparing();
         }
         self.create_table_metadata_requirement(&options)?;
@@ -947,7 +947,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         {
             return Ok(existing);
         }
-        if options.is_write_precondition {
+        if options.phase.precedes_write() {
             return Ok(planned_table_status(&self.name, database, table, options));
         }
         let base = match options.mode.is_replace() {

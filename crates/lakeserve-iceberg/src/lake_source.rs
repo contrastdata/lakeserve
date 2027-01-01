@@ -1253,7 +1253,10 @@ pub(crate) async fn plan_iceberg_write(
     {
         require_text_indexes(ctx.config())?;
     }
-    let staged_table = if defer_commit || pointer_catalog_table.is_none() {
+    // A table whose metadata directory makes it current is created with its first snapshot too;
+    // only the replacement of one starts from metadata that it keeps.
+    let stages = pointer_catalog_table.is_some() || replace && table_exists;
+    let staged_table = if defer_commit || !stages {
         None
     } else {
         let definition = || {
@@ -1275,8 +1278,14 @@ pub(crate) async fn plan_iceberg_write(
                 Some(StagedTable::create(definition()?)?)
             }
             (Some(base), PhysicalSinkMode::Overwrite) if replace => Some(
-                StagedTable::replace(base.metadata(), definition()?)?
-                    .with_base_metadata_location(catalog_pointer.clone()),
+                StagedTable::replace(base.metadata(), definition()?)?.with_base_metadata_location(
+                    match (&catalog_pointer, &exists_res) {
+                        (None, Ok(path)) if pointer_catalog_table.is_none() => {
+                            Some(table_metadata_location(&table_url, path)?)
+                        }
+                        (pointer, _) => pointer.clone(),
+                    },
+                ),
             ),
             _ => None,
         }

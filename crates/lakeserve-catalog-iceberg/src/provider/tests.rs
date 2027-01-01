@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use arrow::datatypes::DataType;
 use lakeserve_catalog::credentials::{EmptyCatalogCredentials, FileCatalogCredentials};
 use lakeserve_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
+use lakeserve_catalog::provider::CreateTablePhase;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{
     CatalogProviderId, CatalogTableColumnIdentity, CatalogTableIdentity, CommitAuthority,
@@ -194,7 +195,7 @@ fn simple_create_table_options() -> CreateTableOptions {
         mode: spec::CreateTableMode::Create,
         properties: vec![],
         is_external: false,
-        is_write_precondition: true,
+        phase: CreateTablePhase::BeforeCommit,
         publish_deadline: None,
     }
 }
@@ -2370,7 +2371,7 @@ async fn staged_register_if_not_exists_tracks_the_register_response() {
             "s3://bucket/table/metadata/staged.metadata.json".into(),
         ));
         options.mode = spec::CreateTableMode::CreateIfNotExists;
-        options.is_write_precondition = false;
+        options.phase = CreateTablePhase::Statement;
         options.publish_deadline = Some(PublishDeadline::start());
         let mut submitted = false;
         let result = lakeserve_catalog::publication::track(
@@ -2404,7 +2405,7 @@ async fn review_register_reports_an_ambiguous_response_as_unknown() {
         METADATA_LOCATION_KEY.into(),
         "s3://bucket/table/metadata/staged.metadata.json".into(),
     ));
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
     options.publish_deadline = Some(PublishDeadline::start());
     let error = ctx
         .catalog
@@ -2426,7 +2427,7 @@ async fn staged_register_can_be_cancelled_during_catalog_bootstrap() {
         METADATA_LOCATION_KEY.into(),
         "s3://bucket/table/metadata/staged.metadata.json".into(),
     ));
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
     options.publish_deadline = Some(PublishDeadline::start());
     let mut submitted = false;
     let mut create = Box::pin(lakeserve_catalog::publication::track(
@@ -2787,7 +2788,7 @@ async fn create_table_allows_rest_access_session_hints() {
     .await;
 
     let mut options = simple_create_table_options();
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
     let status = ctx
         .catalog
         .create_table(&namespace, "table1", options)
@@ -3188,7 +3189,7 @@ async fn create_table_defaults_its_location_to_the_namespace_location() {
         .await;
     let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
     let mut options = simple_create_table_options();
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
 
     ctx.catalog
         .create_table(&namespace, "table1", options)
@@ -3225,7 +3226,7 @@ async fn a_namespace_without_a_location_uses_the_warehouse_location() {
         .await;
     let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
     let mut options = simple_create_table_options();
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
 
     catalog
         .create_table(&namespace, "table1", options)
@@ -3256,7 +3257,7 @@ async fn a_created_table_is_not_staged() {
         .await;
     let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
     let mut options = simple_create_table_options();
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
 
     ctx.catalog
         .create_table(&namespace, "table1", options)
@@ -3318,7 +3319,7 @@ async fn review_create_and_replace_report_ambiguous_rest_outcomes() {
             let mut options = simple_create_table_options();
             options.mode = mode;
             options.location = Some("s3://bucket/table/".into());
-            options.is_write_precondition = false;
+            options.phase = CreateTablePhase::Statement;
             let endpoint = if mode.is_replace() {
                 Mock::given(method("GET"))
                     .and(path("/v1/namespaces/db1/tables/table1"))
@@ -3426,7 +3427,7 @@ async fn create_or_replace_table_commits_a_replace_transaction() {
         .await;
     let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
     let mut options = simple_create_table_options();
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
     options.mode = spec::CreateTableMode::CreateOrReplace;
     options.columns.push(CreateTableColumnOptions {
         name: "old".to_string(),
@@ -3461,7 +3462,7 @@ async fn metadata_only_create_table_allows_server_side_scan_planning() {
     .await;
 
     let mut options = simple_create_table_options();
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
     let status = ctx
         .catalog
         .create_table(&namespace, "table1", options)
@@ -4921,7 +4922,7 @@ async fn glue_schema_guard_checks_create_replace_and_nested_requested_schemas() 
         ),
     ] {
         let mut options = simple_create_table_options();
-        options.is_write_precondition = false;
+        options.phase = CreateTablePhase::Statement;
         options.columns[0].data_type = data_type;
         let request = create_table_request("new", options.clone()).unwrap();
         let error = context
@@ -4997,7 +4998,7 @@ async fn glue_schema_guard_rejects_rename_and_registration_before_publication() 
     let path = directory.path().join("registered.metadata.json");
     std::fs::write(&path, serde_json::to_vec(&recorded).unwrap()).unwrap();
     let mut options = simple_create_table_options();
-    options.is_write_precondition = false;
+    options.phase = CreateTablePhase::Statement;
     options.properties.push((
         METADATA_LOCATION_KEY.to_string(),
         format!("file://{}", path.display()),

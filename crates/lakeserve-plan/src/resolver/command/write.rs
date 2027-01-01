@@ -17,12 +17,12 @@ use lakeserve_catalog::lakehouse::{LakehouseCreateRequest, TableAccessPurpose};
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::{
     CatalogPartitionField, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
-    PartitionTransform,
+    CreateTablePhase, PartitionTransform,
 };
 use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use lakeserve_common_datafusion::catalog::{
-    BucketBy, CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableSort,
+    BucketBy, CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableSort, CommitAuthority,
     LakehouseExecutionContext, LakehouseOperation, TableColumnStatus, TableKind,
 };
 use lakeserve_common_datafusion::column_features::{
@@ -297,6 +297,7 @@ impl PlanResolver<'_> {
             lakehouse_table: None,
         };
         let mut preconditions = vec![];
+        let mut completions = vec![];
         match target {
             WriteTarget::DataSource => {
                 if !table_properties.is_empty() {
@@ -572,7 +573,7 @@ impl PlanResolver<'_> {
                         mode: create_mode,
                         properties,
                         is_external: table_is_external || write_options_had_location,
-                        is_write_precondition: true,
+                        phase: CreateTablePhase::BeforeCommit,
                         publish_deadline: None,
                     };
                     let create_plan = self
@@ -600,6 +601,19 @@ impl PlanResolver<'_> {
                             .execution
                             .for_operation(LakehouseOperation::Write),
                     );
+                    // A commit that only reaches the files leaves the catalog to register them,
+                    // once they are written.
+                    if create_plan.table.execution.commit == CommitAuthority::Filesystem {
+                        create_options.phase = CreateTablePhase::BeforeWrite;
+                        let command = CatalogCommand::CreateTable {
+                            table: table.clone().into(),
+                            options: CreateTableOptions {
+                                phase: CreateTablePhase::AfterWrite,
+                                ..create_options.clone()
+                            },
+                        };
+                        completions.push(Arc::new(self.resolve_catalog_command(command)?));
+                    }
                     let command = CatalogCommand::CreateTable {
                         table: table.clone().into(),
                         options: create_options,
@@ -650,7 +664,9 @@ impl PlanResolver<'_> {
             .create_writer(&self.ctx.state(), sink_info)
             .await?;
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(BarrierNode::new(preconditions, Arc::new(plan))),
+            node: Arc::new(
+                BarrierNode::new(preconditions, Arc::new(plan)).with_completions(completions),
+            ),
         }))
     }
 
