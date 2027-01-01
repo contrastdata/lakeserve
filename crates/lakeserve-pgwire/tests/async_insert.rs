@@ -1267,7 +1267,7 @@ fn stopping_commits_what_is_buffered() {
     let path = dir.path().to_path_buf();
     let started = Instant::now();
     run(&config, || {
-        with_server(Arc::clone(&config), |at| async move {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
             let client = connect(at.pg).await;
             client
                 .batch_execute("CREATE TABLE t (id BIGINT)")
@@ -1278,7 +1278,10 @@ fn stopping_commits_what_is_buffered() {
             tokio::spawn(async move {
                 let _ = affected(&waiting, "INSERT INTO t VALUES (1), (2)").await;
             });
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // The server stops only after it took the rows of the second statement.
+            while inserts.stats().statements < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert_eq!(snapshots(&path, "t").len(), 1);
         })
     });
