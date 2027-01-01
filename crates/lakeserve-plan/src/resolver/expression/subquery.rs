@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use datafusion_common::DFSchemaRef;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion_expr::logical_plan::{Filter, Projection};
-use datafusion_expr::{Expr, LogicalPlan, expr_fn};
+use datafusion_expr::logical_plan::{Filter, Projection, Sort, SubqueryAlias};
+use datafusion_expr::utils::split_conjunction;
+use datafusion_expr::{BinaryExpr, Expr, JoinType, LogicalPlan, Operator, expr_fn};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
@@ -139,6 +140,7 @@ impl PlanResolver<'_> {
     ) -> PlanResult<Expr> {
         use datafusion::functions_aggregate::expr_fn::{count, first_value};
         use datafusion_common::Column;
+        use datafusion_expr::logical_plan::check_subquery_expr;
         use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, lit};
         use lakeserve_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
         use lakeserve_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
@@ -147,7 +149,13 @@ impl PlanResolver<'_> {
             return Ok(expr_fn::scalar_subquery(Arc::new(query)));
         }
         if query.exists(|plan| Ok(matches!(plan, LogicalPlan::Aggregate(_))))? {
-            return Ok(expr_fn::scalar_subquery(Arc::new(query)));
+            // An aggregate has one row at most, unless it groups by a column that the outer row
+            // does not determine.
+            let outer = LogicalPlanBuilder::empty(true).project([lit(1)])?.build()?;
+            let scalar = expr_fn::scalar_subquery(Arc::new(query.clone()));
+            if check_subquery_expr(&outer, &query, &scalar).is_ok() && has_one_group(&query)? {
+                return Ok(scalar);
+            }
         }
         let mut limited = false;
         if let LogicalPlan::Limit(limit) = &query {
@@ -430,4 +438,94 @@ impl PlanResolver<'_> {
             }
         }
     }
+}
+
+/// Whether the outer row determines all that the aggregate at the root of `query` groups by, if
+/// there is one.
+fn has_one_group(query: &LogicalPlan) -> PlanResult<bool> {
+    let mut root = query;
+    loop {
+        root = match root {
+            LogicalPlan::Projection(Projection { input, .. })
+            | LogicalPlan::Filter(Filter { input, .. })
+            | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
+            | LogicalPlan::Sort(Sort { input, .. }) => input,
+            LogicalPlan::Aggregate(aggregate) => {
+                for group in &aggregate.group_expr {
+                    if !is_determined(group, &aggregate.input)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            _ => return Ok(true),
+        };
+    }
+}
+
+/// Whether `expr` has one value in all rows of `plan` that an outer row selects, because it reads
+/// no column of the rows or a condition compares it with such an expression.
+fn is_determined(expr: &Expr, plan: &LogicalPlan) -> PlanResult<bool> {
+    let expr = expr.clone().unalias();
+    if matches!(expr, Expr::GroupingSet(_)) || expr.is_volatile() {
+        return Ok(false);
+    }
+    let is_outer = |expr: &Expr| expr.column_refs().is_empty() && !expr.is_volatile();
+    if is_outer(&expr) {
+        return Ok(true);
+    }
+    let input = match plan {
+        LogicalPlan::Filter(filter) => {
+            let is_compared = split_conjunction(&filter.predicate)
+                .into_iter()
+                .any(|condition| match condition {
+                    Expr::BinaryExpr(BinaryExpr {
+                        left,
+                        op: Operator::Eq | Operator::IsNotDistinctFrom,
+                        right,
+                    }) => {
+                        (left.as_ref() == &expr && is_outer(right))
+                            || (right.as_ref() == &expr && is_outer(left))
+                    }
+                    _ => false,
+                });
+            if is_compared {
+                return Ok(true);
+            }
+            &filter.input
+        }
+        LogicalPlan::Sort(sort) => &sort.input,
+        LogicalPlan::SubqueryAlias(alias) => &alias.input,
+        LogicalPlan::Projection(projection) => &projection.input,
+        LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
+            let columns = expr.column_refs();
+            let is_of = |input: &LogicalPlan| {
+                columns
+                    .iter()
+                    .all(|column| input.schema().has_column(column))
+            };
+            return Ok(is_of(&join.left) && is_determined(&expr, &join.left)?
+                || is_of(&join.right) && is_determined(&expr, &join.right)?);
+        }
+        _ => return Ok(false),
+    };
+    // The expression over the columns of the input.
+    let expr = match plan {
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Projection(_) => {
+            expr.transform(|expr| {
+                let Expr::Column(column) = &expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                let index = plan.schema().index_of_column(column)?;
+                let expr = match plan {
+                    LogicalPlan::Projection(projection) => projection.expr[index].clone().unalias(),
+                    _ => Expr::Column(input.schema().qualified_field(index).into()),
+                };
+                Ok(Transformed::new(expr, true, TreeNodeRecursion::Jump))
+            })?
+            .data
+        }
+        _ => expr,
+    };
+    is_determined(&expr, input)
 }

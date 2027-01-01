@@ -36,7 +36,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -110,7 +111,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -202,7 +204,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -265,7 +268,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -324,7 +328,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -385,7 +390,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -709,7 +715,7 @@
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl\nREPLACE WHERE a > 5\n(SELECT * FROM source) AS s",
       "output": {
-        "failure": "invalid argument: found AS at 75:77 expected 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found AS at 75:77 expected 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
@@ -748,7 +754,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -967,7 +974,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1032,7 +1040,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1125,7 +1134,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },

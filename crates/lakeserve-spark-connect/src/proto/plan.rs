@@ -271,6 +271,7 @@ impl RelationNode {
                 Ok(RelationNode::Query(spec::QueryNode::Project {
                     input,
                     expressions,
+                    pipe: None,
                 }))
             }
             RelType::Filter(filter) => {
@@ -435,6 +436,7 @@ impl RelationNode {
                             aggregate,
                             having: None,
                             with_grouping_expressions: true,
+                            is_pipe: false,
                         })
                     }
                     GroupType::Rollup => {
@@ -447,6 +449,7 @@ impl RelationNode {
                             aggregate,
                             having: None,
                             with_grouping_expressions: true,
+                            is_pipe: false,
                         })
                     }
                     GroupType::Cube => {
@@ -459,6 +462,7 @@ impl RelationNode {
                             aggregate,
                             having: None,
                             with_grouping_expressions: true,
+                            is_pipe: false,
                         })
                     }
                     GroupType::Pivot => {
@@ -503,6 +507,7 @@ impl RelationNode {
                             aggregate,
                             having: None,
                             with_grouping_expressions: true,
+                            is_pipe: false,
                         })
                     }
                 };

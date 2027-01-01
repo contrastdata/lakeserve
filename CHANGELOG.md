@@ -271,14 +271,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   grouping are planned with all its groups. They were planned as if it had only the few that could
   be among the first ten.
 
-- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
-  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
-  these casts returned an unrelated value.
-
 - A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
   outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
   ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
   them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
+
+- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
+  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
+  these casts returned an unrelated value.
 
 - Large sorts under a small memory limit fail less often for memory that nothing counted. When the
   server took back what a sort had buffered, the sort went on to write thousands of small files and
@@ -384,6 +384,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
   `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
 
+- Arguments by name for the functions for which Spark has names, as in
+  `mask(lowerChar => 'q', str => 'AbC-1')`. The names were ignored, so that arguments in another order
+  than the function's took each other's place.
+
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
@@ -437,6 +441,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the query, or was NULL with `try_cast`.
 
 - BINARY values in an array, map or struct are cast to a STRING as their text, not as hex bytes.
+
+- `WHERE` sees the columns of a `LATERAL VIEW`, as in `SELECT x FROM t LATERAL VIEW explode(a) v AS x
+  WHERE x > 1`. It failed because the filter ran before the view.
+
+- `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
+  not implemented.
 
 - `from_json`, `from_csv`, `from_xml`, `to_json`, `to_csv` and `to_xml` with a column in their
   options used the options of the first row for every row of a batch. They are refused when the
@@ -749,6 +759,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
+
+- [Pipe syntax](docs/sql-reference.md#queries): `FROM t |> WHERE v > 10 |> AGGREGATE sum(v) AS s
+  GROUP BY k |> ORDER BY s DESC`, with the operators of Spark 4.1: `SELECT`, `EXTEND`, `SET`,
+  `DROP`, `AS`, `WHERE`, `AGGREGATE`, joins, set operations, `PIVOT`, `UNPIVOT`, `TABLESAMPLE`,
+  `ORDER BY`, `LIMIT` and the like.
+
+- Correlated subqueries of more forms: `(SELECT a WHERE a > 1)` that reads only the outer row,
+  `EXISTS` and `IN` with an aggregate, `HAVING`, `LIMIT` or a set operation, subqueries with a CTE, a
+  window or nested aggregates, and those in `HAVING`. They failed with "Physical plan does not
+  support logical expression".
 
 - `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The

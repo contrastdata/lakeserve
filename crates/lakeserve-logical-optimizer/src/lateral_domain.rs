@@ -60,38 +60,20 @@ impl OptimizerRule for DecorrelateLateralDomain {
         if !matches!(join.join_type, JoinType::Inner | JoinType::Left) {
             return Ok(Transformed::no(plan));
         }
-        let mut outer: Vec<Column> = vec![];
-        visit_outer_references(&join.right, &mut |column| {
-            if join.left.schema().has_column(column) && !outer.contains(column) {
-                outer.push(column.clone());
-            }
-        })?;
-        if outer.is_empty() || (matches!(self, Self::Misread) && !is_misread(&join.right)?) {
+        if matches!(self, Self::Misread) && !is_misread(&join.right)? {
             return Ok(Transformed::no(plan));
         }
-        // The outer rows are read twice, and have to be the same both times.
-        if join
-            .left
-            .exists(|node| Ok(node.expressions().iter().any(Expr::is_volatile)))?
-        {
-            return not_impl_err!(
-                "a correlated lateral subquery beside a relation with a function such as rand()"
-            );
-        }
-        let domain = LogicalPlanBuilder::from(Arc::clone(&join.left))
-            .project(outer.iter().cloned().map(Expr::Column))?
-            .distinct()?
-            .build()?;
         let names = config.alias_generator();
-        let domain = Domain {
-            values: domain,
+        let evaluated = evaluate_for_outer_rows(&join.left, &join.right, names)?;
+        let Some(EvaluatedForRows {
+            plan: right,
             outer,
-            names,
-        };
-        let Some((right, keys)) = domain.join(&join.right)? else {
+            keys,
+        }) = evaluated
+        else {
             return Ok(Transformed::no(plan));
         };
-        let on = same_values(&domain.outer, &keys)
+        let on = same_values(&outer, &keys)
             .chain(join.on.iter().map(|(l, r)| l.clone().eq(r.clone())))
             .chain(join.filter.clone());
         let output = join.schema.columns().into_iter().map(Expr::Column);
@@ -103,6 +85,54 @@ impl OptimizerRule for DecorrelateLateralDomain {
     }
 }
 
+/// A subquery evaluated for each distinct value of the outer columns that it refers to.
+pub(crate) struct EvaluatedForRows {
+    pub(crate) plan: LogicalPlan,
+    /// The outer columns.
+    pub(crate) outer: Vec<Column>,
+    /// The columns of `plan`, beside the subquery's own, that have the values of `outer`.
+    pub(crate) keys: Vec<Column>,
+}
+
+/// `subquery` evaluated for each distinct value of the columns of `rows` that it refers to. None if it
+/// refers to no column of `rows`, or has an operator that cannot be divided between the values.
+pub(crate) fn evaluate_for_outer_rows(
+    rows: &LogicalPlan,
+    subquery: &LogicalPlan,
+    names: &Arc<AliasGenerator>,
+) -> Result<Option<EvaluatedForRows>> {
+    let mut outer: Vec<Column> = vec![];
+    visit_outer_references(subquery, &mut |column| {
+        if rows.schema().has_column(column) && !outer.contains(column) {
+            outer.push(column.clone());
+        }
+    })?;
+    if outer.is_empty() {
+        return Ok(None);
+    }
+    // The outer rows are read twice, and have to be the same both times.
+    if rows.exists(|node| Ok(node.expressions().iter().any(Expr::is_volatile)))? {
+        return not_impl_err!(
+            "a correlated subquery beside a relation with a function such as rand()"
+        );
+    }
+    let values = LogicalPlanBuilder::from(rows.clone())
+        .project(outer.iter().cloned().map(Expr::Column))?
+        .distinct()?
+        .build()?;
+    let domain = Domain {
+        values,
+        outer,
+        names,
+    };
+    let joined = domain.join(subquery)?;
+    Ok(joined.map(|(plan, keys)| EvaluatedForRows {
+        plan,
+        outer: domain.outer,
+        keys,
+    }))
+}
+
 /// Whether `DecorrelateLateralJoin` rewrites `subquery` to one with other rows. It moves the
 /// correlated conditions up to the join, and so
 /// - groups by the columns that they compare, which makes duplicates of the rows of a `DISTINCT`
@@ -110,11 +140,6 @@ impl OptimizerRule for DecorrelateLateralDomain {
 /// - has no row for an aggregate over no rows, which it adds only after the join: a `HAVING`, a
 ///   join or another aggregate above it misses the row.
 fn is_misread(subquery: &LogicalPlan) -> Result<bool> {
-    let is_correlated = |plan: &LogicalPlan| -> Result<bool> {
-        let mut found = false;
-        visit_outer_references(plan, &mut |_| found = true)?;
-        Ok(found)
-    };
     let mut above = subquery;
     // These have a row for each row of their input.
     while let LogicalPlan::Subquery(_)
@@ -135,8 +160,15 @@ fn is_misread(subquery: &LogicalPlan) -> Result<bool> {
     })
 }
 
+/// Whether `plan` refers to the columns of a query around it.
+pub(crate) fn is_correlated(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    visit_outer_references(plan, &mut |_| found = true)?;
+    Ok(found)
+}
+
 /// Whether a condition within `plan` lets a column have more than one value for an outer row.
-fn has_inequality(plan: &LogicalPlan) -> Result<bool> {
+pub(crate) fn has_inequality(plan: &LogicalPlan) -> Result<bool> {
     plan.exists(|plan| {
         let LogicalPlan::Filter(filter) = plan else {
             return Ok(false);
@@ -596,7 +628,7 @@ fn project(
 }
 
 /// The conditions that `left` and `right` have the same value.
-fn same_values(left: &[Column], right: &[Column]) -> impl Iterator<Item = Expr> {
+pub(crate) fn same_values(left: &[Column], right: &[Column]) -> impl Iterator<Item = Expr> {
     (left.iter().zip(right)).map(|(left, right)| {
         binary_expr(
             Expr::Column(left.clone()),
