@@ -102,9 +102,27 @@ impl PlanResolver<'_> {
             }
         }
 
+        let catalog_manager = self.ctx.extension::<CatalogManager>()?;
+        if let Some(function) = catalog_manager.sql_function(&function_name)? {
+            let unsupported = [
+                (is_distinct, "DISTINCT"),
+                (filter.is_some(), "FILTER CLAUSE"),
+                (ignore_nulls.is_some(), "IGNORE NULLS"),
+                (order_by.is_some(), "WITHIN GROUP (ORDER BY ...)"),
+            ];
+            if let Some((_, clause)) = unsupported.iter().find(|(given, _)| *given) {
+                return Err(PlanError::analysis(format!(
+                    "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{}` does not support {clause}.",
+                    function.name
+                )));
+            }
+            return self
+                .resolve_sql_function_call(&function, positional, named, schema, state)
+                .await;
+        }
+
         let canonical_function_name = function_name.to_ascii_lowercase();
         let arguments = arrange_named_arguments(&canonical_function_name, positional, named)?;
-        let catalog_manager = self.ctx.extension::<CatalogManager>()?;
         // For functions that accept a date-part keyword as the first argument
         // (e.g., DATEDIFF(DAY, start, end)), convert the unresolved attribute
         // to a string literal before resolution.

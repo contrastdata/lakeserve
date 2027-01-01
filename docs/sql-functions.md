@@ -323,6 +323,34 @@ Without a seed, each batch draws a new random seed.
 
 ## User-defined functions
 
+`CREATE TEMPORARY FUNCTION` makes a function whose body is SQL. It belongs to the session:
+
+```sql
+CREATE TEMPORARY FUNCTION net(price DECIMAL(10, 2), rate DOUBLE DEFAULT 0.19)
+  RETURNS DECIMAL(10, 2) RETURN price / (1 + rate);
+CREATE TEMPORARY FUNCTION last_order(customer INT)
+  RETURNS DATE RETURN SELECT max(ordered) FROM orders WHERE customer_id = customer;
+CREATE TEMPORARY FUNCTION orders_of(customer INT)
+  RETURNS TABLE (id INT, ordered DATE)
+  RETURN SELECT id, ordered FROM orders WHERE customer_id = customer;
+
+SELECT net(amount), last_order(customer_id) FROM orders;
+SELECT * FROM orders_of(customer => 7);
+```
+
+- A call is replaced by the body of the function, so that it costs what the same SQL written out
+  costs: filters on tables that it reads still skip files.
+- Arguments go by position or by name, and are cast to the types of the parameters.
+- A name in the body is a column first and then a parameter. `last_order.customer` is always the
+  parameter. The body sees no CTEs or other names of the statement that calls it.
+- The body is resolved for each call, and reads what its tables have then. A call of a function
+  that was dropped since fails.
+- `OR REPLACE` replaces a function. `DESCRIBE FUNCTION [EXTENDED]` shows its parameters, result and
+  body, `SHOW USER FUNCTIONS` lists the session's functions, and `DROP TEMPORARY FUNCTION` drops one.
+- A scalar function cannot contain aggregate functions, window functions or generators, but for
+  those in a query. A function with a query does not take an aggregate or a subquery as an argument.
+- No catalog keeps functions: `CREATE FUNCTION` without `TEMPORARY` is refused.
+
 Python, Scala and Java user-defined functions, user-defined aggregate and table functions, and
 pandas functions are a work in progress. Every API rejects them with an
 `UnsupportedOperationException`, such as "Python user-defined functions are a work in progress

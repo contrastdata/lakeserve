@@ -11,24 +11,27 @@ use crate::token::Token;
 use crate::tree::{SyntaxDescriptor, SyntaxNode, TreeParser, TreeSyntax, TreeText};
 use crate::utils::skip_whitespace;
 
-/// A query with its text as the user wrote it, which a view keeps.
+/// An `item` with its text as the user wrote it, which a view or a function keeps.
 #[derive(Debug, Clone)]
-pub struct SourceQuery {
-    pub query: Query,
+pub struct Sourced<T> {
+    pub item: T,
     pub source: String,
 }
 
-impl<'a, I, E, P> TreeParser<'a, I, E, P> for SourceQuery
+pub type SourceQuery = Sourced<Query>;
+
+impl<'a, I, E, P, T> TreeParser<'a, I, E, P> for Sourced<T>
 where
     I: Input<'a, Token = Token<'a>> + ValueInput<'a>,
     E: ParserExtra<'a, I> + 'a,
-    P: Parser<'a, I, Query, E> + Clone + 'a,
+    P: Parser<'a, I, T, E> + Clone + 'a,
+    T: 'a,
 {
-    fn parser(query: P, _options: &'a ParserOptions) -> impl Parser<'a, I, Self, E> + Clone {
+    fn parser(item: P, _options: &'a ParserOptions) -> impl Parser<'a, I, Self, E> + Clone {
         custom(move |input: &mut InputRef<'a, '_, I, E>| {
             skip_whitespace(input);
             let start = input.save();
-            let query = input.parse(&query)?;
+            let item = input.parse(&item)?;
             let end = input.save();
             input.rewind(start);
             let mut source = String::new();
@@ -43,22 +46,22 @@ where
             }
             source.truncate(length);
             input.rewind(end);
-            Ok(Self { query, source })
+            Ok(Self { item, source })
         })
     }
 }
 
-impl TreeSyntax for SourceQuery {
+impl<T: TreeSyntax + 'static> TreeSyntax for Sourced<T> {
     fn syntax() -> SyntaxDescriptor {
         SyntaxDescriptor {
-            name: "SourceQuery".to_string(),
-            node: SyntaxNode::NonTerminal(TypeId::of::<Query>()),
-            children: vec![(TypeId::of::<Query>(), Box::new(Query::syntax))],
+            name: format!("Source{}", T::syntax().name),
+            node: SyntaxNode::NonTerminal(TypeId::of::<T>()),
+            children: vec![(TypeId::of::<T>(), Box::new(T::syntax))],
         }
     }
 }
 
-impl TreeText for SourceQuery {
+impl<T> TreeText for Sourced<T> {
     fn text(&self) -> String {
         format!("{} ", self.source)
     }

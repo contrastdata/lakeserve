@@ -39,8 +39,9 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `CREATE VIEW` | Experimental | In `memory` catalogs and `iceberg_rest` catalogs whose server lists the view endpoints. Not in `iceberg_local` or `glue`. In `iceberg_rest`, `CREATE OR REPLACE VIEW` over an existing view is rejected. |
 | `ALTER VIEW` | Stable | `AS` a query, `RENAME TO`, and for persistent views `SET` and `UNSET TBLPROPERTIES`. A rename creates the view under its new name and then drops the old one. |
 | `DROP VIEW` | Stable | Temporary or persistent views, with `IF EXISTS`. |
-| `CREATE FUNCTION`, `CREATE TEMPORARY FUNCTION` | Work in progress | Not yet parsed. See [user-defined functions](sql-functions.md#user-defined-functions). |
-| `DROP FUNCTION`, `DROP TEMPORARY FUNCTION` | Work in progress | Runs, but there are no user-defined functions to drop. |
+| `CREATE TEMPORARY FUNCTION` | Stable | Functions whose bodies are SQL, scalar or `RETURNS TABLE`, with defaults and `OR REPLACE`. Not `AS` a class. See [user-defined functions](sql-functions.md#user-defined-functions). |
+| `CREATE FUNCTION` | Not implemented | No catalog keeps functions. |
+| `DROP TEMPORARY FUNCTION` | Stable | With `IF EXISTS`. |
 | `REFRESH FUNCTION` | Not implemented | |
 | `REFRESH TABLE` | Stable | Drops what the server holds of the table, also which files it found. Fails if the table does not exist. |
 | `SHOW PARTITIONS` | Stable | Tables of files, with an optional `PARTITION (p = 1, ...)`. A table has the partitions that have directories with files. |
@@ -151,7 +152,7 @@ operators, so no mode reproduces Spark's text. A query that runs on workers gets
 These Spark statements fail with a syntax error:
 
 - `CREATE`, `ALTER` and `DROP CATALOG`. Catalogs come from the server configuration.
-- `CREATE FUNCTION` (see above).
+- `CREATE FUNCTION` without `TEMPORARY` (see above).
 - `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
 - `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
 - Change queries (`CHANGES FROM VERSION ...`).

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use datafusion_expr::{Expr, LogicalPlan, Projection};
+use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
@@ -30,6 +32,41 @@ impl PlanResolver<'_> {
                 "qualified lateral view function name",
             ));
         };
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        if let Some(sql_function) = manager.sql_function(&function_name)?
+            && matches!(sql_function.returns, spec::SqlFunctionReturns::Table(_))
+        {
+            // Its rows are those of a subquery, which the arguments correlate with the input.
+            let left = input.unwrap_or_else(|| {
+                spec::QueryPlan::new(spec::QueryNode::Empty {
+                    produce_one_row: true,
+                })
+            });
+            let call = spec::QueryPlan::new(spec::QueryNode::Read {
+                read_type: spec::ReadType::Udtf(Box::new(spec::ReadUdtf {
+                    name: spec::ObjectName::bare(function_name),
+                    arguments,
+                    named_arguments,
+                    options: vec![],
+                })),
+                is_streaming: false,
+            });
+            let right = match table_alias.and_then(|alias| alias.parts().last().cloned()) {
+                Some(name) => spec::QueryPlan::new(spec::QueryNode::TableAlias {
+                    input: Box::new(call),
+                    name,
+                    columns: column_aliases.unwrap_or_default(),
+                }),
+                None => call,
+            };
+            let join_type = match outer {
+                true => spec::JoinType::LeftOuter,
+                false => spec::JoinType::Inner,
+            };
+            return self
+                .resolve_query_lateral_join(left, right, None, join_type, state)
+                .await;
+        }
         let mut scope = state.enter_config_scope();
         let state = scope.state();
         let input = match input {

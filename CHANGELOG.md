@@ -336,6 +336,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The default of `lag` and `lead` is cast to the type of the values as `CAST` does, and a DATE for
   numbers is refused, where its days since 1970 were returned.
 
+- A persistent view does not read a CTE of the query that reads it instead of its own table of that
+  name.
+- A `LATERAL` query over a derived table works with column aliases:
+  `LATERAL (SELECT * FROM (SELECT k + 1 AS a, 2 AS b) q) t(x, y)` failed with `No field named`.
 - `SHOW DATABASES`, `SHOW VIEWS`, `SHOW COLUMNS` and `SHOW CATALOGS` have the columns that they have in
   Spark: `namespace`; `namespace`, `viewName` and `isTemporary`; `col_name`; and `catalog`. They had
   those of `spark.catalog.listDatabases()` and its like, so that programs that read the columns by name
@@ -928,6 +932,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the schemas that Spark gives them: `read_avro('events/*.avro')`, `CREATE TABLE ... USING avro` and
   `spark.read.format("avro")`. They were refused.
 
+- Temporary functions in SQL: `CREATE TEMPORARY FUNCTION f(x INT, y INT DEFAULT 1) RETURNS INT RETURN
+  x + y`. The body is an expression or a query, and `RETURNS TABLE (...)` makes a function for the
+  `FROM` clause. `DESCRIBE FUNCTION`, `SHOW USER FUNCTIONS` and `DROP TEMPORARY FUNCTION` know them.
 - Iceberg writes follow `write.manifest.compression-codec` and `write.manifest.compression-level`.
   Manifests of tables that set no codec stay uncompressed, which is fastest to read. With
   `write.summary.partition-limit`, the summary of a snapshot that changes no more partitions than that

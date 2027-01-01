@@ -238,6 +238,10 @@ impl PlanResolver<'_> {
                 database: database.into(),
                 options: DropDatabaseOptions { if_exists, cascade },
             }),
+            CommandNode::CreateTemporaryFunction { function, replace } => {
+                self.resolve_create_temporary_function(function, replace, state)
+                    .await
+            }
             CommandNode::DropFunction {
                 function,
                 if_exists,
@@ -608,7 +612,10 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn resolve_catalog_command(&self, command: CatalogCommand) -> PlanResult<LogicalPlan> {
+    pub(super) fn resolve_catalog_command(
+        &self,
+        command: CatalogCommand,
+    ) -> PlanResult<LogicalPlan> {
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(CatalogCommandNode::try_new(self.ctx, command)?),
         }))

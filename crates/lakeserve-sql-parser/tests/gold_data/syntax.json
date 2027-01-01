@@ -3164,6 +3164,19 @@
               }
             },
             {
+              "name": "Either(Keyword(Definer), Keyword(Invoker))",
+              "node": {
+                "choice": [
+                  {
+                    "nonTerminal": "Keyword(Definer)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Invoker)"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Either(Keyword(Desc), Keyword(Describe))",
               "node": {
                 "choice": [
@@ -3941,6 +3954,128 @@
               }
             },
             {
+              "name": "FunctionBody",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "SourceQuery"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "SourceExpression"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "FunctionClause",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Comment)"
+                      },
+                      {
+                        "nonTerminal": "StringLiteral"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Language)"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Option(Keyword(Not))"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Deterministic)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Contains)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Sql)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Reads)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Sql)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Data)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Sql)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Security)"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(Definer), Keyword(Invoker))"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "FunctionDefinition",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Option(Sequence(FunctionParameter, Operator(Comma)))"
+                  },
+                  {
+                    "nonTerminal": "Operator(RightParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Option(Tuple(Keyword(Returns), FunctionReturns))"
+                  },
+                  {
+                    "nonTerminal": "Vector(FunctionClause)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Return)"
+                  },
+                  {
+                    "nonTerminal": "FunctionBody"
+                  }
+                ]
+              }
+            },
+            {
               "name": "FunctionExpr",
               "node": {
                 "sequence": [
@@ -3964,6 +4099,52 @@
                   },
                   {
                     "nonTerminal": "Option(OverClause)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "FunctionParameter",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Identifier"
+                  },
+                  {
+                    "nonTerminal": "DataType"
+                  },
+                  {
+                    "nonTerminal": "Option(Tuple(Keyword(Not), Keyword(Null)))"
+                  },
+                  {
+                    "nonTerminal": "Option(Tuple(Keyword(Default), SourceExpression))"
+                  },
+                  {
+                    "nonTerminal": "Option(Tuple(Keyword(Comment), StringLiteral))"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "FunctionReturns",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "Option(ViewColumnList)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "DataType"
+                      }
+                    ]
                   }
                 ]
               }
@@ -5225,6 +5406,14 @@
               }
             },
             {
+              "name": "Keyword(Contains)",
+              "node": {
+                "terminal": {
+                  "keyword": "CONTAINS"
+                }
+              }
+            },
+            {
               "name": "Keyword(Cost)",
               "node": {
                 "terminal": {
@@ -5401,6 +5590,14 @@
               }
             },
             {
+              "name": "Keyword(Definer)",
+              "node": {
+                "terminal": {
+                  "keyword": "DEFINER"
+                }
+              }
+            },
+            {
               "name": "Keyword(Delay)",
               "node": {
                 "terminal": {
@@ -5437,6 +5634,14 @@
               "node": {
                 "terminal": {
                   "keyword": "DESCRIBE"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Deterministic)",
+              "node": {
+                "terminal": {
+                  "keyword": "DETERMINISTIC"
                 }
               }
             },
@@ -6009,6 +6214,14 @@
               }
             },
             {
+              "name": "Keyword(Invoker)",
+              "node": {
+                "terminal": {
+                  "keyword": "INVOKER"
+                }
+              }
+            },
+            {
               "name": "Keyword(Is)",
               "node": {
                 "terminal": {
@@ -6037,6 +6250,14 @@
               "node": {
                 "terminal": {
                   "keyword": "KEYS"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Language)",
+              "node": {
+                "terminal": {
+                  "keyword": "LANGUAGE"
                 }
               }
             },
@@ -6545,6 +6766,14 @@
               }
             },
             {
+              "name": "Keyword(Reads)",
+              "node": {
+                "terminal": {
+                  "keyword": "READS"
+                }
+              }
+            },
+            {
               "name": "Keyword(Real)",
               "node": {
                 "terminal": {
@@ -6681,6 +6910,22 @@
               }
             },
             {
+              "name": "Keyword(Return)",
+              "node": {
+                "terminal": {
+                  "keyword": "RETURN"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Returns)",
+              "node": {
+                "terminal": {
+                  "keyword": "RETURNS"
+                }
+              }
+            },
+            {
               "name": "Keyword(Right)",
               "node": {
                 "terminal": {
@@ -6749,6 +6994,14 @@
               "node": {
                 "terminal": {
                   "keyword": "SECONDS"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Security)",
+              "node": {
+                "terminal": {
+                  "keyword": "SECURITY"
                 }
               }
             },
@@ -6885,6 +7138,14 @@
               "node": {
                 "terminal": {
                   "keyword": "SOURCE"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Sql)",
+              "node": {
+                "terminal": {
+                  "keyword": "SQL"
                 }
               }
             },
@@ -8877,6 +9138,14 @@
               }
             },
             {
+              "name": "Option(Sequence(FunctionParameter, Operator(Comma)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Sequence(FunctionParameter, Operator(Comma))"
+                }
+              }
+            },
+            {
               "name": "Option(Sequence(StructField, Operator(Comma)))",
               "node": {
                 "optional": {
@@ -9077,6 +9346,14 @@
               }
             },
             {
+              "name": "Option(Tuple(Keyword(Default), SourceExpression))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Default), SourceExpression)"
+                }
+              }
+            },
+            {
               "name": "Option(Tuple(Keyword(Escaped), Keyword(By), StringLiteral))",
               "node": {
                 "optional": {
@@ -9209,6 +9486,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(Retain), ReferenceDuration)"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Keyword(Returns), FunctionReturns))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Returns), FunctionReturns)"
                 }
               }
             },
@@ -10605,6 +10890,28 @@
               }
             },
             {
+              "name": "Sequence(FunctionParameter, Operator(Comma))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "FunctionParameter"
+                  },
+                  {
+                    "zeroOrMore": {
+                      "sequence": [
+                        {
+                          "nonTerminal": "Operator(Comma)"
+                        },
+                        {
+                          "nonTerminal": "FunctionParameter"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
               "name": "Sequence(GroupingElement, Operator(Comma))",
               "node": {
                 "sequence": [
@@ -11488,6 +11795,12 @@
               }
             },
             {
+              "name": "SourceExpression",
+              "node": {
+                "nonTerminal": "Expression"
+              }
+            },
+            {
               "name": "SourceQuery",
               "node": {
                 "nonTerminal": "Query"
@@ -12101,6 +12414,31 @@
                       },
                       {
                         "nonTerminal": "ObjectName"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Create)"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Or), Keyword(Replace)))"
+                      },
+                      {
+                        "nonTerminal": "Option(Either(Keyword(Temp), Keyword(Temporary)))"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Function)"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Not), Keyword(Exists)))"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "FunctionDefinition"
                       }
                     ]
                   },
@@ -13788,6 +14126,19 @@
               }
             },
             {
+              "name": "Tuple(Keyword(Default), SourceExpression)",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Default)"
+                  },
+                  {
+                    "nonTerminal": "SourceExpression"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Tuple(Keyword(Delay), Keyword(Of))",
               "node": {
                 "sequence": [
@@ -14185,6 +14536,19 @@
                   },
                   {
                     "nonTerminal": "ReferenceDuration"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Returns), FunctionReturns)",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Returns)"
+                  },
+                  {
+                    "nonTerminal": "FunctionReturns"
                   }
                 ]
               }
@@ -14980,6 +15344,14 @@
               "node": {
                 "zeroOrMore": {
                   "nonTerminal": "CreateViewClause"
+                }
+              }
+            },
+            {
+              "name": "Vector(FunctionClause)",
+              "node": {
+                "zeroOrMore": {
+                  "nonTerminal": "FunctionClause"
                 }
               }
             },

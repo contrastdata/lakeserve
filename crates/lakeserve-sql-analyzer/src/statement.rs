@@ -26,7 +26,8 @@ use lakeserve_sql_parser::ast::statement::{
     ColumnAlterationList, ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList,
     ColumnDefinitionOption, ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
     CreateDatabaseClause, CreateTableClause, CreateViewClause, CreateViewDefinition,
-    DeleteTableAlias, DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertBranch,
+    DeleteTableAlias, DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, FunctionBody,
+    FunctionClause, FunctionDefinition, FunctionParameter, FunctionReturns, InsertBranch,
     InsertDirectoryDestination, MergeMatchClause, MergeMatchedAction,
     MergeNotMatchedBySourceAction, MergeNotMatchedByTargetAction, MergeSource, PartitionByItem,
     PartitionByList, PartitionClause, PartitionValue, PartitionValueList, PropertyKey,
@@ -883,7 +884,10 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                     let columns = view_columns(columns)
                         .map(from_ast_view_columns)
                         .transpose()?;
-                    let SourceQuery { query, source } = query;
+                    let SourceQuery {
+                        item: query,
+                        source,
+                    } = query;
                     let query = from_ast_query(query)?;
                     if let Some(temporary) = temporary {
                         spec::CommandNode::CreateTemporaryView {
@@ -1021,6 +1025,49 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
         } => {
             let node = spec::CommandNode::RefreshFunction {
                 function: from_ast_object_name(name)?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::CreateFunction {
+            create: _,
+            or_replace,
+            temporary,
+            function: _,
+            if_not_exists,
+            name,
+            definition,
+        } => {
+            let replace = or_replace.is_some();
+            let name = from_ast_object_name(name)?;
+            match (temporary, if_not_exists) {
+                (_, Some(_)) if replace => {
+                    return Err(SqlError::invalid(
+                        "[INVALID_SQL_SYNTAX.CREATE_ROUTINE_WITH_IF_NOT_EXISTS_AND_REPLACE] Invalid SQL syntax: Cannot create a routine with both IF NOT EXISTS and REPLACE specified.",
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(SqlError::invalid(
+                        "[INVALID_SQL_SYNTAX.CREATE_TEMP_FUNC_WITH_IF_NOT_EXISTS] Invalid SQL syntax: CREATE TEMPORARY FUNCTION with IF NOT EXISTS is not allowed.",
+                    ));
+                }
+                (Some(_), None) => {}
+                (None, _) => {
+                    return Err(SqlError::unsupported(
+                        "CREATE FUNCTION in a catalog: no catalog keeps functions. CREATE TEMPORARY FUNCTION makes one for the session",
+                    ));
+                }
+            }
+            let [name] = name.parts() else {
+                let database = &name.parts()[..name.parts().len().saturating_sub(1)];
+                let database = database.iter().map(|part| format!("`{}`", part.as_ref()));
+                return Err(SqlError::invalid(format!(
+                    "[INVALID_SQL_SYNTAX.CREATE_TEMP_FUNC_WITH_DATABASE] Invalid SQL syntax: CREATE TEMPORARY FUNCTION with specifying a database({}) is not allowed.",
+                    database.collect::<Vec<_>>().join(".")
+                )));
+            };
+            let node = spec::CommandNode::CreateTemporaryFunction {
+                function: from_ast_function(name.as_ref().to_string(), definition)?,
+                replace,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -2091,6 +2138,102 @@ fn from_ast_table_columns(
         output.push(column);
     }
     Ok(output)
+}
+
+fn from_ast_function(name: String, definition: FunctionDefinition) -> SqlResult<spec::SqlFunction> {
+    let FunctionDefinition {
+        left: _,
+        parameters,
+        right: _,
+        returns,
+        clauses,
+        r#return: _,
+        body,
+    } = definition;
+    let parameters = (parameters.into_iter())
+        .flat_map(|parameters| parameters.into_items())
+        .map(|parameter| {
+            let FunctionParameter {
+                name,
+                data_type,
+                not_null,
+                default,
+                comment,
+            } = parameter;
+            if not_null.is_some() {
+                return Err(SqlError::invalid(format!(
+                    "[USER_DEFINED_FUNCTIONS.NOT_NULL_ON_FUNCTION_PARAMETERS] User defined function is invalid: Cannot specify NOT NULL on function parameters: {}",
+                    name.value
+                )));
+            }
+            Ok(spec::SqlFunctionParameter {
+                name: name.value,
+                data_type: from_ast_data_type(data_type)?,
+                default: default.map(|(_, default)| default.source),
+                comment: comment.map(|(_, x)| from_ast_string(x)).transpose()?,
+            })
+        })
+        .collect::<SqlResult<Vec<_>>>()?;
+    let returns = match returns {
+        None => spec::SqlFunctionReturns::Scalar(None),
+        Some((_, FunctionReturns::Scalar(data_type))) => {
+            spec::SqlFunctionReturns::Scalar(Some(from_ast_data_type(data_type)?))
+        }
+        Some((_, FunctionReturns::Table { table: _, columns })) => {
+            let columns = columns.map(|columns| {
+                (columns.columns.into_items())
+                    .map(|column| match column.data_type {
+                        Some(data_type) => Ok((column.name.value, from_ast_data_type(data_type)?)),
+                        None => Err(SqlError::invalid(format!(
+                            "the column {} of a function needs a type",
+                            column.name.value
+                        ))),
+                    })
+                    .collect::<SqlResult<Vec<_>>>()
+            });
+            spec::SqlFunctionReturns::Table(columns.transpose()?)
+        }
+    };
+    let (mut comment, mut deterministic) = (None, None);
+    for clause in clauses {
+        let repeated = match clause {
+            FunctionClause::Comment(_, text) => comment.replace(from_ast_string(text)?).is_some(),
+            FunctionClause::Deterministic(not, _) => deterministic.replace(not.is_none()).is_some(),
+            FunctionClause::Language(_, language)
+                if !language.value.eq_ignore_ascii_case("sql") =>
+            {
+                return Err(SqlError::invalid(format!(
+                    "Operation not allowed: Unsupported language for user defined functions: {}.",
+                    language.value
+                )));
+            }
+            FunctionClause::Language(..)
+            | FunctionClause::Contains(..)
+            | FunctionClause::Reads(..)
+            | FunctionClause::Security(..) => false,
+        };
+        if repeated {
+            return Err(SqlError::invalid("a clause of a function is given twice"));
+        }
+    }
+    let body = match body {
+        FunctionBody::Query(query) => {
+            from_ast_query(query.item)?;
+            spec::SqlFunctionBody::Query(query.source)
+        }
+        FunctionBody::Expr(expr) => {
+            from_ast_expression(expr.item)?;
+            spec::SqlFunctionBody::Expression(expr.source)
+        }
+    };
+    Ok(spec::SqlFunction {
+        name,
+        parameters,
+        returns,
+        body,
+        comment,
+        deterministic,
+    })
 }
 
 fn from_ast_view_columns(columns: Vec<ViewColumn>) -> SqlResult<Vec<spec::ViewColumnDefinition>> {
@@ -3493,11 +3636,15 @@ fn from_ast_alter_view_operation(
         } => spec::AlterViewOperation::UnsetProperties {
             keys: from_ast_property_key_list(properties)?,
         },
-        AlterViewOperation::Query(_, SourceQuery { query, source }) => {
-            spec::AlterViewOperation::Query {
-                definition: source,
-                input: Box::new(from_ast_query(query)?),
-            }
-        }
+        AlterViewOperation::Query(
+            _,
+            SourceQuery {
+                item: query,
+                source,
+            },
+        ) => spec::AlterViewOperation::Query {
+            definition: source,
+            input: Box::new(from_ast_query(query)?),
+        },
     })
 }

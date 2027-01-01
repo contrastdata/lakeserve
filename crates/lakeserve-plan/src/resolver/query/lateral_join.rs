@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -155,8 +155,7 @@ fn collapse_projections(plan: LogicalPlan) -> datafusion_common::Result<LogicalP
             LogicalPlan::Projection(outer) if is_rename_projection(&outer) => {
                 match outer.input.as_ref() {
                     LogicalPlan::Projection(inner) if is_rename_projection(inner) => {
-                        let LogicalPlan::Projection(inner) =
-                            Arc::unwrap_or_clone(outer.input)
+                        let LogicalPlan::Projection(inner) = Arc::unwrap_or_clone(outer.input)
                         else {
                             return internal_err!("expected Projection input");
                         };
@@ -176,20 +175,27 @@ fn collapse_projections(plan: LogicalPlan) -> datafusion_common::Result<LogicalP
                     // to check if we can merge through it.
                     // (SubqueryAlias only adds a qualifier, doesn't change field names)
                     LogicalPlan::SubqueryAlias(sa)
-                        if matches!(sa.input.as_ref(), LogicalPlan::Projection(p) if is_rename_projection(p)) =>
+                        if matches!(sa.input.as_ref(), LogicalPlan::Projection(p)
+                            if is_rename_projection(p) && has_unique_names(p.input.schema())) =>
                     {
-                        let LogicalPlan::SubqueryAlias(sa) =
-                            Arc::unwrap_or_clone(outer.input)
+                        let LogicalPlan::SubqueryAlias(sa) = Arc::unwrap_or_clone(outer.input)
                         else {
                             return internal_err!("expected SubqueryAlias input");
                         };
-                        let LogicalPlan::Projection(inner) =
-                            Arc::unwrap_or_clone(sa.input)
-                        else {
+                        let LogicalPlan::Projection(inner) = Arc::unwrap_or_clone(sa.input) else {
                             return internal_err!("expected Projection inside SubqueryAlias");
                         };
 
-                        let inner_map = build_output_name_map(&inner.expr);
+                        // The columns below the alias are its own once it is put over them.
+                        let inner_map = (build_output_name_map(&inner.expr).into_iter())
+                            .map(|(name, source)| match source {
+                                Expr::Column(column) => {
+                                    let column = Column::new(Some(sa.alias.clone()), column.name);
+                                    (name, Expr::Column(column))
+                                }
+                                source => (name, source),
+                            })
+                            .collect();
                         let merged = inline_projection(&outer.expr, &inner_map);
 
                         // Rebuild: merged Projection over SubqueryAlias(inner.input)
@@ -215,12 +221,10 @@ fn collapse_projections(plan: LogicalPlan) -> datafusion_common::Result<LogicalP
                 if matches!(outer.input.as_ref(), LogicalPlan::SubqueryAlias(inner)
                     if inner.alias == outer.alias) =>
             {
-                Ok(Transformed::yes(Arc::unwrap_or_clone(
-                    match node {
-                        LogicalPlan::SubqueryAlias(sa) => sa.input,
-                        _ => return internal_err!("expected SubqueryAlias"),
-                    },
-                )))
+                Ok(Transformed::yes(Arc::unwrap_or_clone(match node {
+                    LogicalPlan::SubqueryAlias(sa) => sa.input,
+                    _ => return internal_err!("expected SubqueryAlias"),
+                })))
             }
 
             other => Ok(Transformed::no(other)),
@@ -267,10 +271,21 @@ fn inline_projection(outer_exprs: &[Expr], inner_map: &HashMap<String, Expr>) ->
                     metadata: metadata.clone(),
                 })
             }
-            Expr::Column(col) => inner_map.get(&col.name).cloned().unwrap_or(expr.clone()),
+            Expr::Column(col) => match inner_map.get(&col.name) {
+                Some(source) if source != expr => {
+                    (source.clone()).alias_qualified(col.relation.clone(), &col.name)
+                }
+                _ => expr.clone(),
+            },
             other => other.clone(),
         })
         .collect()
+}
+
+/// Whether a column of `schema` is known by its name alone.
+fn has_unique_names(schema: &DFSchemaRef) -> bool {
+    let names = schema.fields().iter().map(|field| field.name());
+    names.collect::<HashSet<_>>().len() == schema.fields().len()
 }
 
 /// Check if every expr is Col(x) AS x (identity) matching the input schema.

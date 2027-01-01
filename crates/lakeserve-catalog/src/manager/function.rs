@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use datafusion_expr::ScalarUDF;
+use lakeserve_common::spec::SqlFunction;
 use lakeserve_common_datafusion::catalog::FunctionStatus;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -26,6 +27,34 @@ impl CatalogManager {
         let state = self.state()?;
         let name = Self::canonical_function_name(name.as_ref());
         Ok(state.functions.get(&name).cloned())
+    }
+
+    /// Makes `function`, which `status` describes, a temporary function of the session.
+    pub fn create_sql_function(
+        &self,
+        function: SqlFunction,
+        status: FunctionStatus,
+        replace: bool,
+    ) -> CatalogResult<()> {
+        let mut state = self.state()?;
+        let name = Self::canonical_function_name(&function.name);
+        if !replace && state.sql_functions.contains_key(&name) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "[ROUTINE_ALREADY_EXISTS] Cannot create the routine `{}` because a routine of that name already exists. Choose a different name, drop or replace the existing routine, or add the IF NOT EXISTS clause to tolerate a pre-existing routine.",
+                function.name
+            )));
+        }
+        (state.sql_functions).insert(name, (Arc::new(function), status));
+        Ok(())
+    }
+
+    pub fn sql_function(&self, name: &str) -> CatalogResult<Option<Arc<SqlFunction>>> {
+        let state = self.state()?;
+        if state.sql_functions.is_empty() {
+            return Ok(None);
+        }
+        let name = Self::canonical_function_name(name);
+        Ok((state.sql_functions.get(&name)).map(|(function, _)| Arc::clone(function)))
     }
 
     /// Whether any function is registered, which would take the place of a built-in one of its
@@ -61,6 +90,11 @@ impl CatalogManager {
                     .filter(|name| match_pattern(name.as_ref(), pattern))
                     .map(|name| FunctionStatus::temporary(name.to_string())),
             );
+            functions.extend(
+                (state.sql_functions.values())
+                    .filter(|(function, _)| match_pattern(&function.name, pattern))
+                    .map(|(_, status)| status.clone()),
+            );
         }
         functions.sort_by(|left, right| left.name.cmp(&right.name));
         functions.dedup_by(|left, right| left.name == right.name);
@@ -88,6 +122,9 @@ impl CatalogManager {
         }
         let name = Self::canonical_function_name(name.as_ref());
         let state = self.state()?;
+        if let Some((_, status)) = state.sql_functions.get(&name) {
+            return Ok(status.clone());
+        }
         if state.functions.contains_key(&name) {
             return Ok(FunctionStatus::temporary(name.to_string()));
         }
@@ -102,7 +139,7 @@ impl CatalogManager {
         &self,
         function: &[T],
         if_exists: bool,
-        _is_temporary: bool,
+        is_temporary: bool,
     ) -> CatalogResult<()> {
         let [name] = function else {
             return Err(CatalogError::NotSupported(
@@ -111,7 +148,13 @@ impl CatalogManager {
         };
         let mut state = self.state()?;
         let name = Self::canonical_function_name(name.as_ref());
-        let found = state.functions.remove(&name).is_some();
+        if !is_temporary && state.sql_functions.contains_key(&name) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "{name} is a built-in/temporary function. 'DROP FUNCTION' expects a persistent function."
+            )));
+        }
+        let found =
+            state.sql_functions.remove(&name).is_some() || state.functions.remove(&name).is_some();
         if !found && !if_exists {
             return Err(CatalogError::NotFound(
                 CatalogObject::Function,

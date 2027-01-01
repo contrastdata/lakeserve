@@ -587,10 +587,8 @@ impl PlanResolver<'_> {
         let spec_plan = lakeserve_sql_analyzer::statement::from_ast_statement(ast)?;
         let plan = match spec_plan {
             spec::Plan::Query(query_plan) => {
-                let mentions = Mentions::of(&query_plan);
-                state.mention_metadata_columns(mentions.metadata_columns());
-                self.look_up_tables_ahead(mentions, state).await;
-                self.resolve_query_plan(query_plan, state).await?
+                let mut scope = state.enter_own_scope();
+                self.resolve_stored_query(query_plan, scope.state()).await?
             }
             _ => {
                 return Err(PlanError::invalid("view definition must be a query"));
@@ -608,6 +606,18 @@ impl PlanResolver<'_> {
             state.register_missing_input_boundary(&plan);
             Ok(plan)
         }
+    }
+
+    /// Resolves the query of a view or a function, which the statement does not show.
+    pub(in crate::resolver) async fn resolve_stored_query(
+        &self,
+        query: spec::QueryPlan,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let mentions = Mentions::of(&query);
+        state.mention_metadata_columns(mentions.metadata_columns());
+        self.look_up_tables_ahead(mentions, state).await;
+        self.resolve_query_plan(query, state).await
     }
 
     /// Apply TABLESAMPLE clause to a LogicalPlan
@@ -732,6 +742,15 @@ impl PlanResolver<'_> {
         let Ok(function_name) = <Vec<String>>::from(name).one() else {
             return Err(PlanError::unsupported("qualified table function name"));
         };
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        if let Some(function) = manager.sql_function(&function_name)? {
+            let named = (named_arguments.into_iter())
+                .map(|(name, argument)| (name.into(), argument))
+                .collect();
+            return self
+                .resolve_sql_table_function(&function, arguments, named, state)
+                .await;
+        }
         let canonical_function_name = function_name.to_ascii_lowercase();
         // A table function that the session registered, such as a Python UDTF, keeps its name.
         if let Some((_, format)) = FILE_READ_FUNCTIONS
@@ -1128,13 +1147,13 @@ fn table_sample_system_no_scan() -> PlanError {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::prelude::SessionContext;
     use lakeserve_common::spec;
 
     use crate::config::PlanConfig;
     use crate::error::{PlanError, PlanResult};
     use crate::resolver::PlanResolver;
     use crate::resolver::state::PlanResolverState;
+    use crate::testing::create_session;
 
     #[test]
     fn missing_local_paths_are_told() {
@@ -1179,7 +1198,7 @@ mod tests {
 
     #[tokio::test]
     async fn table_functions_reject_named_arguments() -> PlanResult<()> {
-        let ctx = SessionContext::new();
+        let ctx = create_session()?;
         let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
         let int = |value| spec::Expr::Literal(spec::Literal::Int32 { value: Some(value) });
         let udtf = spec::ReadUdtf {

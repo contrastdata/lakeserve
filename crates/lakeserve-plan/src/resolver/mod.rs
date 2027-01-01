@@ -18,6 +18,7 @@ mod literal;
 pub mod plan;
 pub(crate) mod query;
 mod schema;
+mod sql_function;
 mod state;
 mod tree;
 

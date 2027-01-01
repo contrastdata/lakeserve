@@ -10,7 +10,7 @@ use crate::spec::expression::{
     ObjectName, SortOrder,
 };
 use crate::spec::literal::Literal;
-use crate::spec::{DataType, Identifier, Window};
+use crate::spec::{DataType, Identifier, SqlFunction, Window};
 use crate::stack::grow;
 
 /// Unresolved logical plan node for Lakeserve.
@@ -179,6 +179,7 @@ impl CommandPlan {
             | CommandNode::CreateView { .. }
             | CommandNode::Delete { .. }
             | CommandNode::DropDatabase { .. }
+            | CommandNode::CreateTemporaryFunction { .. }
             | CommandNode::DropFunction { .. }
             | CommandNode::DropIndex { .. }
             | CommandNode::DropTable { .. }
@@ -642,6 +643,10 @@ pub enum CommandNode {
     RegisterTableFunction(CommonInlineUserDefinedTableFunction),
     RefreshFunction {
         function: ObjectName,
+    },
+    CreateTemporaryFunction {
+        function: SqlFunction,
+        replace: bool,
     },
     DropFunction {
         function: ObjectName,

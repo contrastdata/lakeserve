@@ -114,6 +114,17 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let subquery = self.resolve_subquery_plan(subquery, schema, state).await?;
+        let name = subquery_name("scalarsubquery", &subquery, state)?;
+        let expr = self.scalar_subquery(subquery, state)?;
+        Ok(NamedExpr::new(vec![name], expr))
+    }
+
+    /// The value of `subquery`, which fails if that has more than one row.
+    pub(in crate::resolver) fn scalar_subquery(
+        &self,
+        subquery: LogicalPlan,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Expr> {
         let mut root = &subquery;
         while let LogicalPlan::Projection(projection) = root {
             root = &projection.input;
@@ -135,9 +146,7 @@ impl PlanResolver<'_> {
                 "Correlated scalar subquery has duplicate grouping sets and can return more than one row",
             ));
         }
-        let name = subquery_name("scalarsubquery", &subquery, state)?;
-        let expr = self.protect_scalar_cardinality(subquery, state)?;
-        Ok(NamedExpr::new(vec![name], expr))
+        self.protect_scalar_cardinality(subquery, state)
     }
 
     /// Aggregate non-aggregate correlated scalar queries with a runtime cardinality

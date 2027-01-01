@@ -125,3 +125,25 @@ async fn an_outer_relation_with_random_rows_is_rejected() -> Result<()> {
     assert!(error.is_some_and(|e| e.contains("rand()")));
     Ok(())
 }
+
+#[tokio::test]
+async fn derived_tables_in_a_lateral_query_keep_their_names() -> Result<()> {
+    assert_rows(&[
+        (
+            "SELECT a, x, y FROM t, LATERAL \
+             (SELECT * FROM (SELECT k, v FROM u WHERE k = a) AS q) AS l(x, y)",
+            &["1|1|1", "1|1|2", "2|2|3"],
+        ),
+        (
+            "SELECT a, y FROM t, LATERAL \
+             (SELECT n FROM (SELECT k, v FROM u WHERE k <= a) AS q(m, n)) AS l(y) WHERE a = 2",
+            &["2|1", "2|2", "2|3"],
+        ),
+        (
+            "SELECT a, x FROM t LEFT JOIN LATERAL \
+             (SELECT v FROM (SELECT v, s FROM u WHERE k = a) AS q) AS l(x) ON x <> 1",
+            &["1|2", "2|3", "3|", "|"],
+        ),
+    ])
+    .await
+}

@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use datafusion_expr::ScalarUDF;
-use lakeserve_common_datafusion::catalog::ViewPlan;
+use lakeserve_common::spec::SqlFunction;
+use lakeserve_common_datafusion::catalog::{FunctionStatus, ViewPlan};
 use lakeserve_common_datafusion::extension::SessionExtension;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -44,6 +45,8 @@ pub struct CatalogManager {
 pub(super) struct CatalogManagerState {
     pub(super) catalogs: HashMap<Arc<str>, Arc<dyn CatalogProvider>>,
     pub(super) functions: HashMap<Arc<str>, datafusion_expr::ScalarUDF>,
+    /// The temporary functions that are SQL, with their descriptions.
+    pub(super) sql_functions: HashMap<Arc<str>, (Arc<SqlFunction>, FunctionStatus)>,
     pub(super) default_catalog: Arc<str>,
     pub(super) default_database: Namespace,
     pub(super) global_temporary_database: Namespace,
@@ -76,6 +79,7 @@ impl CatalogManager {
         let state = CatalogManagerState {
             catalogs,
             functions: HashMap::new(),
+            sql_functions: HashMap::new(),
             default_catalog: options.default_catalog.into(),
             default_database: options.default_database.try_into()?,
             global_temporary_database: options.global_temporary_database.try_into()?,

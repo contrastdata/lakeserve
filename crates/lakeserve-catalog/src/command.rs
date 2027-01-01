@@ -3,7 +3,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
 use lakeserve_common::error_condition::condition_message;
-use lakeserve_common::spec::StorageLevel;
+use lakeserve_common::spec::{SqlFunction, StorageLevel};
 use lakeserve_common_datafusion::array::serde::ArrowSerializer;
 use lakeserve_common_datafusion::catalog::{
     DatabaseStatus, FunctionStatus, LakehouseOperation, TableKind,
@@ -177,6 +177,11 @@ pub enum CatalogCommand {
         extended: bool,
         system_functions: Vec<FunctionStatus>,
     },
+    CreateTemporaryFunction {
+        function: SqlFunction,
+        status: FunctionStatus,
+        replace: bool,
+    },
     DropFunction {
         function: Vec<String>,
         if_exists: bool,
@@ -299,6 +304,7 @@ impl CatalogCommand {
             CatalogCommand::DescribeFunction { .. } => "DescribeFunction",
             CatalogCommand::RegisterFunction { .. } => "RegisterFunction",
             CatalogCommand::RegisterTableFunction { .. } => "RegisterTableFunction",
+            CatalogCommand::CreateTemporaryFunction { .. } => "CreateTemporaryFunction",
             CatalogCommand::DropFunction { .. } => "DropFunction",
             CatalogCommand::DropTemporaryView { .. } => "DropTemporaryView",
             CatalogCommand::DropSessionVariable { .. } => "DropSessionVariable",
@@ -387,6 +393,7 @@ impl CatalogCommand {
             | CatalogCommand::IsCached { .. }
             | CatalogCommand::AlterTable { .. }
             | CatalogCommand::RenameTable { .. }
+            | CatalogCommand::CreateTemporaryFunction { .. }
             | CatalogCommand::DropFunction { .. }
             | CatalogCommand::DropTemporaryView { .. }
             | CatalogCommand::DropView { .. }
@@ -920,6 +927,14 @@ impl CatalogCommand {
                     });
                 }
                 ArrowSerializer::default().build_record_batch(&rows)?
+            }
+            CatalogCommand::CreateTemporaryFunction {
+                function,
+                status,
+                replace,
+            } => {
+                manager.create_sql_function(function, status, replace)?;
+                display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::DropFunction {
                 function,

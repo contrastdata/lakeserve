@@ -170,6 +170,8 @@ pub(super) struct PlanResolverState {
     config: PlanResolverStateConfig,
     /// What a name of a session variable stands for.
     pub(super) session_variables: SessionVariableUse,
+    /// The SQL functions whose bodies are being resolved, in lower case.
+    pub(super) sql_functions: Vec<String>,
     /// The parameters of the statement, which stand for their values wherever it has their markers.
     parameters: Parameters,
     /// Stack of in-scope lambda parameter frames (innermost last).
@@ -254,6 +256,7 @@ impl PlanResolverState {
             subquery_references: HashMap::new(),
             config: PlanResolverStateConfig::default(),
             session_variables: SessionVariableUse::default(),
+            sql_functions: vec![],
             parameters: Parameters::default(),
             lambda_param_scopes: Vec::new(),
             windows: std::collections::HashMap::new(),
@@ -596,6 +599,14 @@ impl PlanResolverState {
         }
     }
 
+    /// Forgets, until the scope ends, the names that the statement gives to what is in reach at
+    /// this place: a view or a function sees none of them.
+    pub fn enter_own_scope(&mut self) -> OwnScope<'_> {
+        let mut names = Names::default();
+        names.swap(self);
+        OwnScope { state: self, names }
+    }
+
     pub fn enter_query_scope(&mut self, schema: DFSchemaRef) -> QueryScope<'_> {
         QueryScope::new(self, schema)
     }
@@ -845,6 +856,71 @@ impl MissingInputScope<'_> {
 impl Drop for MissingInputScope<'_> {
     fn drop(&mut self) {
         self.state.missing_input_resolution = self.previous.take();
+    }
+}
+
+/// The names in reach at some place of a statement.
+#[derive(Default)]
+struct Names {
+    outer_query_schema: Option<DFSchemaRef>,
+    enclosing_query_schemas: Vec<DFSchemaRef>,
+    missing_input_resolution: Option<MissingInputResolution>,
+    aggregate_state: AggregateState,
+    aggregate_subqueries: Option<Vec<(spec::QueryPlan, LogicalPlan)>>,
+    ctes: HashMap<CteName, Arc<CteInfo>>,
+    subquery_references: HashMap<i64, spec::QueryPlan>,
+    config: PlanResolverStateConfig,
+    parameters: Parameters,
+    lambda_param_scopes: Vec<Vec<(String, Option<FieldRef>)>>,
+    windows: std::collections::HashMap<String, spec::Window>,
+}
+
+impl Names {
+    fn swap(&mut self, state: &mut PlanResolverState) {
+        use std::mem::swap;
+        swap(&mut self.outer_query_schema, &mut state.outer_query_schema);
+        swap(
+            &mut self.enclosing_query_schemas,
+            &mut state.enclosing_query_schemas,
+        );
+        swap(
+            &mut self.missing_input_resolution,
+            &mut state.missing_input_resolution,
+        );
+        swap(&mut self.aggregate_state, &mut state.aggregate_state);
+        swap(
+            &mut self.aggregate_subqueries,
+            &mut state.aggregate_subqueries,
+        );
+        swap(&mut self.ctes, &mut state.ctes);
+        swap(
+            &mut self.subquery_references,
+            &mut state.subquery_references,
+        );
+        swap(&mut self.config, &mut state.config);
+        swap(&mut self.parameters, &mut state.parameters);
+        swap(
+            &mut self.lambda_param_scopes,
+            &mut state.lambda_param_scopes,
+        );
+        swap(&mut self.windows, &mut state.windows);
+    }
+}
+
+pub(crate) struct OwnScope<'a> {
+    state: &'a mut PlanResolverState,
+    names: Names,
+}
+
+impl OwnScope<'_> {
+    pub(crate) fn state(&mut self) -> &mut PlanResolverState {
+        self.state
+    }
+}
+
+impl Drop for OwnScope<'_> {
+    fn drop(&mut self) {
+        self.names.swap(self.state);
     }
 }
 

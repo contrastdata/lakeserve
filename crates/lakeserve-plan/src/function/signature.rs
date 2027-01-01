@@ -5,27 +5,30 @@ use lakeserve_common::spec;
 
 use crate::error::{PlanError, PlanResult};
 
-struct Parameter {
-    name: &'static str,
+/// A parameter whose default is a `T`.
+pub(crate) struct Parameter<'a, T> {
+    pub(crate) name: &'a str,
     /// The value without an argument, unless the function requires one.
-    default: Option<Option<&'static str>>,
+    pub(crate) default: Option<T>,
 }
 
-const fn required(name: &'static str) -> Parameter {
+type BuiltInParameter = Parameter<'static, Option<&'static str>>;
+
+const fn required(name: &'static str) -> BuiltInParameter {
     Parameter {
         name,
         default: None,
     }
 }
 
-const fn optional(name: &'static str, default: Option<&'static str>) -> Parameter {
+const fn optional(name: &'static str, default: Option<&'static str>) -> BuiltInParameter {
     Parameter {
         name,
         default: Some(default),
     }
 }
 
-fn parameters(function: &str) -> Option<&'static [Parameter]> {
+fn parameters(function: &str) -> Option<&'static [BuiltInParameter]> {
     Some(match function {
         "count_min_sketch" => {
             const {
@@ -62,7 +65,7 @@ fn parameters(function: &str) -> Option<&'static [Parameter]> {
 /// positional ones and then those of `named`, with the defaults of the parameters between them.
 pub(crate) fn arrange_named_arguments(
     function: &str,
-    mut arguments: Vec<spec::Expr>,
+    arguments: Vec<spec::Expr>,
     named: Vec<(String, spec::Expr)>,
 ) -> PlanResult<Vec<spec::Expr>> {
     if named.is_empty() {
@@ -75,7 +78,22 @@ pub(crate) fn arrange_named_arguments(
              instead."
         )));
     };
-    let is = |parameter: &Parameter, name: &str| parameter.name.eq_ignore_ascii_case(name);
+    arrange_arguments(function, parameters, arguments, named, |default| {
+        Ok(spec::Expr::Literal(spec::Literal::Utf8 {
+            value: default.map(str::to_string),
+        }))
+    })
+}
+
+/// The arguments of a function that has `parameters`, as [`arrange_named_arguments`] gives them.
+pub(crate) fn arrange_arguments<T>(
+    function: &str,
+    parameters: &[Parameter<'_, T>],
+    mut arguments: Vec<spec::Expr>,
+    named: Vec<(String, spec::Expr)>,
+    default_value: impl Fn(&T) -> PlanResult<spec::Expr>,
+) -> PlanResult<Vec<spec::Expr>> {
+    let is = |parameter: &Parameter<'_, T>, name: &str| parameter.name.eq_ignore_ascii_case(name);
     for (name, _) in &named {
         let Some(index) = parameters.iter().position(|x| is(x, name)) else {
             let names = parameters
@@ -108,7 +126,7 @@ pub(crate) fn arrange_named_arguments(
         let argument = match named.iter().position(|(name, _)| is(parameter, name)) {
             Some(at) => named.remove(at).1,
             None => {
-                let Some(default) = parameter.default else {
+                let Some(default) = &parameter.default else {
                     return Err(PlanError::analysis(format!(
                         "[REQUIRED_PARAMETER_NOT_FOUND] Cannot invoke routine `{function}` \
                          because the parameter named `{}` is required, but the routine call did \
@@ -118,9 +136,7 @@ pub(crate) fn arrange_named_arguments(
                         parameter.name
                     )));
                 };
-                spec::Expr::Literal(spec::Literal::Utf8 {
-                    value: default.map(str::to_string),
-                })
+                default_value(default)?
             }
         };
         arguments.push(argument);
