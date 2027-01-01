@@ -294,95 +294,17 @@ impl Mentions {
     }
 
     fn expr(&mut self, expr: &spec::Expr) {
-        use spec::Expr;
-        match expr {
-            Expr::UnresolvedAttribute { name, .. } => {
+        for expr in expr.descendants() {
+            if let spec::Expr::UnresolvedAttribute { name, .. } = expr {
                 let columns = (name.parts().iter())
                     .map(AsRef::<str>::as_ref)
                     .filter(|part| part.starts_with('_'))
                     .map(str::to_ascii_lowercase);
                 self.metadata_columns.extend(columns);
             }
-            Expr::InSubquery { expr, subquery, .. } => {
-                self.expr(expr);
+            if let Some(subquery) = expr.subquery() {
                 self.plan(subquery);
             }
-            Expr::ScalarSubquery { subquery } | Expr::Exists { subquery, .. } => {
-                self.plan(subquery);
-            }
-            Expr::UnresolvedFunction(function) => {
-                self.exprs(&function.arguments);
-                for (_, argument) in &function.named_arguments {
-                    self.expr(argument);
-                }
-                if let Some(filter) = &function.filter {
-                    self.expr(filter);
-                }
-                for order in function.order_by.iter().flatten() {
-                    self.expr(&order.child);
-                }
-            }
-            Expr::CallFunction { arguments, .. }
-            | Expr::Rollup(arguments)
-            | Expr::Cube(arguments) => self.exprs(arguments),
-            Expr::GroupingSets(sets) => {
-                for set in sets {
-                    self.exprs(set);
-                }
-            }
-            Expr::Window {
-                window_function,
-                window,
-            } => {
-                self.expr(window_function);
-                if let spec::Window::Unnamed {
-                    partition_by,
-                    order_by,
-                    ..
-                } = window
-                {
-                    self.exprs(partition_by);
-                    for order in order_by {
-                        self.expr(&order.child);
-                    }
-                }
-            }
-            Expr::UnresolvedExtractValue { child, extraction } => {
-                self.expr(child);
-                self.expr(extraction);
-            }
-            Expr::SimilarTo { expr, pattern, .. } => {
-                self.expr(expr);
-                self.expr(pattern);
-            }
-            Expr::LambdaFunction { function, .. } => self.expr(function),
-            Expr::InList { expr, list, .. } => {
-                self.expr(expr);
-                self.exprs(list);
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.expr(expr);
-                self.expr(low);
-                self.expr(high);
-            }
-            Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
-                self.expr(left);
-                self.expr(right);
-            }
-            Expr::SortOrder(order) => self.expr(&order.child),
-            Expr::Alias { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::IsFalse(expr)
-            | Expr::IsNotFalse(expr)
-            | Expr::IsTrue(expr)
-            | Expr::IsNotTrue(expr)
-            | Expr::IsNull(expr)
-            | Expr::IsNotNull(expr)
-            | Expr::IsUnknown(expr)
-            | Expr::IsNotUnknown(expr) => self.expr(expr),
-            _ => {}
         }
     }
 }

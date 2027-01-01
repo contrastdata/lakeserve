@@ -392,47 +392,10 @@ impl PlanResolver<'_> {
         )?))
     }
 
-    /// Returns whether the expression cannot contain a subquery. Expressions that
-    /// are not listed here are conservatively assumed to contain one.
     fn is_subquery_free(expr: &spec::Expr) -> bool {
-        match expr {
-            spec::Expr::Literal(_) | spec::Expr::UnresolvedAttribute { .. } => true,
-            spec::Expr::UnresolvedFunction(function) => {
-                function.filter.is_none()
-                    && function.order_by.is_none()
-                    && function.named_arguments.is_empty()
-                    && function.arguments.iter().all(Self::is_subquery_free)
-            }
-            spec::Expr::Alias { expr, .. }
-            | spec::Expr::Cast { expr, .. }
-            | spec::Expr::IsFalse(expr)
-            | spec::Expr::IsNotFalse(expr)
-            | spec::Expr::IsTrue(expr)
-            | spec::Expr::IsNotTrue(expr)
-            | spec::Expr::IsNull(expr)
-            | spec::Expr::IsNotNull(expr)
-            | spec::Expr::IsUnknown(expr)
-            | spec::Expr::IsNotUnknown(expr) => Self::is_subquery_free(expr),
-            spec::Expr::SortOrder(sort) => Self::is_subquery_free(&sort.child),
-            spec::Expr::UnresolvedExtractValue { child, extraction } => {
-                Self::is_subquery_free(child) && Self::is_subquery_free(extraction)
-            }
-            spec::Expr::IsDistinctFrom { left, right }
-            | spec::Expr::IsNotDistinctFrom { left, right } => {
-                Self::is_subquery_free(left) && Self::is_subquery_free(right)
-            }
-            spec::Expr::Between {
-                expr, low, high, ..
-            } => {
-                Self::is_subquery_free(expr)
-                    && Self::is_subquery_free(low)
-                    && Self::is_subquery_free(high)
-            }
-            spec::Expr::InList { expr, list, .. } => {
-                Self::is_subquery_free(expr) && list.iter().all(Self::is_subquery_free)
-            }
-            _ => false,
-        }
+        !expr
+            .descendants()
+            .any(|expr| expr.subquery().is_some() || matches!(expr, spec::Expr::Subquery { .. }))
     }
 
     fn has_outer_reference(expressions: &[Expr]) -> PlanResult<bool> {

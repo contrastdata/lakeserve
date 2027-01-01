@@ -318,7 +318,137 @@ impl UnresolvedFunction {
     }
 }
 
+fn push_sort_keys<'a>(
+    orders: impl IntoIterator<Item = &'a SortOrder>,
+    children: &mut Vec<&'a Expr>,
+) {
+    children.extend(orders.into_iter().map(|order| order.child.as_ref()));
+}
+
 impl Expr {
+    /// This expression and all below it, from left to right, each before those in it. They do not
+    /// include those of the query of a [`Self::subquery`]. Nothing recurses, so that an expression
+    /// can be nested as deeply as a statement allows.
+    pub fn descendants(&self) -> impl Iterator<Item = &Self> {
+        let mut rest = vec![self];
+        std::iter::from_fn(move || {
+            let expr = rest.pop()?;
+            let start = rest.len();
+            expr.push_children(&mut rest);
+            rest[start..].reverse();
+            Some(expr)
+        })
+    }
+
+    /// The query in this expression, if it is a subquery.
+    pub fn subquery(&self) -> Option<&QueryPlan> {
+        match self {
+            Self::InSubquery { subquery, .. }
+            | Self::ScalarSubquery { subquery }
+            | Self::Exists { subquery, .. } => Some(subquery),
+            _ => None,
+        }
+    }
+
+    /// Adds the expressions right below this one.
+    fn push_children<'a>(&'a self, children: &mut Vec<&'a Self>) {
+        match self {
+            Self::Literal(_)
+            | Self::UnresolvedAttribute { .. }
+            | Self::UnresolvedRegex { .. }
+            | Self::UnresolvedNamedLambdaVariable(_)
+            | Self::DefaultColumnValue
+            | Self::Placeholder(_)
+            | Self::ScalarSubquery { .. }
+            | Self::Exists { .. }
+            | Self::UnresolvedDate { .. }
+            | Self::UnresolvedTime { .. }
+            | Self::UnresolvedTimestamp { .. } => {}
+            Self::Alias { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::LambdaFunction { function: expr, .. }
+            | Self::NamedArgument { value: expr, .. }
+            | Self::InSubquery { expr, .. }
+            | Self::IsFalse(expr)
+            | Self::IsNotFalse(expr)
+            | Self::IsTrue(expr)
+            | Self::IsNotTrue(expr)
+            | Self::IsNull(expr)
+            | Self::IsNotNull(expr)
+            | Self::IsUnknown(expr)
+            | Self::IsNotUnknown(expr)
+            | Self::Table { expr }
+            | Self::IdentifierClause { expr } => children.push(expr),
+            Self::SortOrder(order) => children.push(&order.child),
+            Self::UnresolvedStar {
+                wildcard_options, ..
+            } => {
+                let replaced = wildcard_options.replace_columns.iter().flatten();
+                children.extend(replaced.map(|column| column.expression.as_ref()));
+            }
+            Self::UnresolvedFunction(function) => {
+                children.extend(&function.arguments);
+                children.extend(function.named_arguments.iter().map(|(_, value)| value));
+                children.extend(function.filter.as_deref());
+                push_sort_keys(function.order_by.iter().flatten(), children);
+            }
+            Self::Window {
+                window_function,
+                window,
+            } => {
+                children.push(window_function);
+                if let Window::Unnamed {
+                    cluster_by,
+                    partition_by,
+                    order_by,
+                    frame,
+                } = window
+                {
+                    children.extend(cluster_by.iter().chain(partition_by));
+                    push_sort_keys(order_by, children);
+                    for bound in frame.iter().flat_map(|frame| [&frame.lower, &frame.upper]) {
+                        children.extend(bound.value());
+                    }
+                }
+            }
+            Self::UnresolvedExtractValue { child, extraction } => {
+                children.extend([child.as_ref(), extraction.as_ref()]);
+            }
+            Self::UpdateFields {
+                struct_expression,
+                value_expression,
+                ..
+            } => {
+                children.push(struct_expression);
+                children.extend(value_expression.as_deref());
+            }
+            Self::CommonInlineUserDefinedFunction(function) => {
+                children.extend(&function.arguments);
+            }
+            Self::CallFunction { arguments, .. }
+            | Self::Rollup(arguments)
+            | Self::Cube(arguments)
+            | Self::Subquery {
+                in_subquery_values: arguments,
+                ..
+            } => children.extend(arguments),
+            Self::GroupingSets(sets) => children.extend(sets.iter().flatten()),
+            Self::InList { expr, list, .. } => {
+                children.push(expr);
+                children.extend(list);
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => children.extend([expr.as_ref(), low.as_ref(), high.as_ref()]),
+            Self::IsDistinctFrom { left, right } | Self::IsNotDistinctFrom { left, right } => {
+                children.extend([left.as_ref(), right.as_ref()]);
+            }
+            Self::SimilarTo { expr, pattern, .. } => {
+                children.extend([expr.as_ref(), pattern.as_ref()]);
+            }
+        }
+    }
+
     /// The terms joined by `operator` from the left, as `(a OR b) OR c`.
     pub fn logical_chain(operator: LogicalOperator, terms: Vec<Expr>) -> Self {
         let name = operator.function_name();
@@ -378,6 +508,15 @@ pub enum WindowFrameBoundary {
     /// An alternative way to specify a window frame boundary, where
     /// a negative value is a preceding boundary and a positive value is a following boundary.
     Value(Box<Expr>),
+}
+
+impl WindowFrameBoundary {
+    fn value(&self) -> Option<&Expr> {
+        match self {
+            Self::CurrentRow | Self::UnboundedPreceding | Self::UnboundedFollowing => None,
+            Self::Preceding(value) | Self::Following(value) | Self::Value(value) => Some(value),
+        }
+    }
 }
 
 /// A UDF that a client ships with a request. It belongs to Python UDF support, which is a work
@@ -543,4 +682,43 @@ pub enum SubqueryType {
     In,
     Scalar,
     Exists,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(name: &str) -> Expr {
+        Expr::UnresolvedAttribute {
+            name: ObjectName::bare(name),
+            plan_id: None,
+            is_metadata_column: false,
+        }
+    }
+
+    #[test]
+    fn an_expression_comes_before_those_in_it() {
+        let sum = UnresolvedFunction {
+            filter: Some(Box::new(Expr::IsNull(Box::new(column("b"))))),
+            ..UnresolvedFunction::built_in("sum", vec![column("a")])
+        };
+        let between = Expr::Between {
+            expr: Box::new(Expr::UnresolvedFunction(sum)),
+            negated: false,
+            low: Box::new(column("c")),
+            high: Box::new(column("d")),
+        };
+        let names = between
+            .descendants()
+            .filter_map(|expr| match expr {
+                Expr::UnresolvedAttribute { name, .. } => Some(name.parts()[0].as_ref()),
+                Expr::UnresolvedFunction(function) => {
+                    Some(function.function_name.parts()[0].as_ref())
+                }
+                Expr::IsNull(_) => Some("null"),
+                _ => None,
+            })
+            .collect::<Vec<&str>>();
+        assert_eq!(names, ["sum", "a", "null", "b", "c", "d"]);
+    }
 }
