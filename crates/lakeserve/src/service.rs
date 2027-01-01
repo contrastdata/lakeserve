@@ -12,7 +12,7 @@ const LABEL: &str = "com.contrastdb.lakeserve";
 const UNIT: &str = "lakeserve.service";
 
 pub(crate) fn install(file: Option<&Path>, args: StartArgs) -> Result<(), Box<dyn Error>> {
-    let data = data_dir(args.data_dir.clone())?;
+    let data = service_data_dir(args.data_dir.clone())?;
     // A service whose `start` would refuse the data directory would fail at every login.
     default_database_dir(&data)?;
     std::fs::create_dir_all(&data)?;
@@ -56,6 +56,13 @@ pub(crate) fn install(file: Option<&Path>, args: StartArgs) -> Result<(), Box<dy
         args.pg_address
     );
     Ok(())
+}
+
+/// The data directory for the service's command, as an absolute path: the service does not start
+/// in the current directory (launchd starts it in `/`, systemd in the home directory), where a
+/// relative path would name another directory.
+fn service_data_dir(dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(std::path::absolute(data_dir(dir)?)?)
 }
 
 /// The absolute path of a TLS certificate or key for the service's command: symbolic links are
@@ -258,6 +265,16 @@ mod tests {
         ));
         assert!(unit.contains("StandardOutput=append:/tmp/l.log\n"));
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn a_relative_data_directory_is_made_absolute_for_the_service() {
+        let dir = service_data_dir(Some(PathBuf::from("lake/data"))).unwrap();
+        assert!(dir.is_absolute());
+        assert_eq!(dir, std::env::current_dir().unwrap().join("lake/data"));
+        let absolute = PathBuf::from("/srv/lake");
+        assert_eq!(service_data_dir(Some(absolute.clone())).unwrap(), absolute);
     }
 
     #[test]

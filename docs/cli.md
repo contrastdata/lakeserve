@@ -87,7 +87,7 @@ Runs `lakeserve start` as a service of the current user, now and at every login.
 
 | Flag | Default | Meaning | Status |
 |---|---|---|---|
-| `--data-dir DIR` | `~/.lakeserve` | As for `start`. | Experimental |
+| `--data-dir DIR` | `~/.lakeserve` | As for `start`. A relative path is made absolute, since the service does not start in the current directory. | Experimental |
 | `--address ADDR` | `127.0.0.1:15002` | As for `start`. | Experimental |
 | `--http-address ADDR` | `127.0.0.1:15080` | As for `start`. | Experimental |
 | `--http-allowed-host NAME` | none | As for `start`. | Experimental |

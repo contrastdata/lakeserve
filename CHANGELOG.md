@@ -430,6 +430,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `array(array(nullif(1, 2)), array(c))`, `if(c, named_struct('a', nullif(1, 2)), named_struct('a',
   3))`, comparisons, `concat`, `array_append` and others failed with errors about types, or lost the
   connection, when a part of one value was found to never be NULL.
+
+- `lakeserve install --data-dir DIR` with a relative `DIR` writes its absolute path into the
+  service. The service starts in another directory (`/` under launchd, the home directory under
+  systemd), so it used another data directory, without the tables or the password, or failed at
+  every start.
+
 - `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
   refuses `DISTINCT`, as Spark does, which it ignored.
 
