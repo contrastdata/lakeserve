@@ -30,7 +30,8 @@ use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::{
-    KeyGroupedPartitioning, Partitioning, RangePartitioning, create_physical_sort_exprs,
+    KeyGroupedPartitioning, Partitioning, RangePartitioning, create_physical_exprs,
+    create_physical_sort_exprs,
 };
 use lakeserve_catalog_system::planner::SystemTablePhysicalPlanner;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -42,6 +43,7 @@ use lakeserve_iceberg::IcebergPhysicalPlanner;
 use lakeserve_logical_plan::append::AppendNode;
 use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_logical_plan::monotonic_id::MonotonicIdNode;
+use lakeserve_logical_plan::observe::ObserveNode;
 use lakeserve_logical_plan::range::RangeNode;
 use lakeserve_logical_plan::remote_checkpoint::{
     RemoteCheckpointCommandNode, RemoteCheckpointRelationNode,
@@ -57,6 +59,7 @@ use lakeserve_physical_plan::barrier::BarrierExec;
 use lakeserve_physical_plan::catalog_command::CatalogCommandExec;
 use lakeserve_physical_plan::lake_procedure::LakeProcedureExec;
 use lakeserve_physical_plan::monotonic_id::MonotonicIdExec;
+use lakeserve_physical_plan::observe::ObserveExec;
 use lakeserve_physical_plan::range::RangeExec;
 use lakeserve_physical_plan::remote_checkpoint::{
     CheckpointDataSource, RemoteCheckpointCommitExec, RemoteCheckpointWriteExec,
@@ -420,6 +423,22 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 Arc::clone(node.text_schema()),
                 UserDefinedLogicalNode::schema(node).inner().clone(),
             )?)
+        } else if let Some(node) = node.as_any().downcast_ref::<ObserveNode>() {
+            let [input, metrics] = physical_inputs else {
+                return internal_err!("ObserveExec requires exactly two physical inputs");
+            };
+            let observed = create_physical_exprs(
+                node.observed(),
+                UserDefinedLogicalNode::schema(node),
+                session.execution_props(),
+                planning_ctx,
+            )?;
+            Arc::new(ObserveExec::new(
+                Arc::clone(input),
+                observed,
+                Arc::clone(metrics),
+                Arc::clone(node.observation()),
+            ))
         } else if let Some(node) = node.as_any().downcast_ref::<SortWithinPartitionsNode>() {
             let [input] = physical_inputs else {
                 return internal_err!("SortExec requires exactly one physical input");

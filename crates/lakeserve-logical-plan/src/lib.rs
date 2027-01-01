@@ -6,6 +6,7 @@ pub mod append;
 pub mod barrier;
 pub mod merge;
 pub mod monotonic_id;
+pub mod observe;
 pub mod range;
 pub mod remote_checkpoint;
 pub mod repartition;

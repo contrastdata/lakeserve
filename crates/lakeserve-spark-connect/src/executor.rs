@@ -17,12 +17,14 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::EmptyRecordBatchStream;
 use fastrace::Span;
 use fastrace::future::FutureExt;
 use futures::stream::StreamExt;
 use futures::{Stream, future, stream};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::array::record_batch::cast_record_batch_positionally;
+use lakeserve_common_datafusion::observation::Observation;
 use lakeserve_common_datafusion::scan::ScanBytes;
 use lakeserve_common_datafusion::schema::{normalize_record_batch, record_batch_has_views};
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
@@ -35,11 +37,14 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::error::{SparkError, SparkResult};
+use crate::proto::observed::observed_metrics;
 use crate::query_events::Execution;
 use crate::schema::to_spark_schema;
 use crate::session::SparkSessionOptions;
 use crate::spark::connect::execute_plan_response::metrics::{MetricObject, MetricValue};
-use crate::spark::connect::execute_plan_response::{ArrowBatch, Metrics, SqlCommandResult};
+use crate::spark::connect::execute_plan_response::{
+    ArrowBatch, Metrics, ObservedMetrics, SqlCommandResult,
+};
 use crate::spark::connect::{CheckpointCommandResult, DataType};
 
 #[derive(Clone, Debug)]
@@ -50,6 +55,7 @@ pub enum ExecutorBatch {
     CheckpointCommandResult(Box<CheckpointCommandResult>),
     Schema(Box<DataType>),
     Metrics(Box<Metrics>),
+    ObservedMetrics(Vec<ObservedMetrics>),
     Complete,
 }
 
@@ -173,10 +179,41 @@ struct ExecutorTaskContext {
     buffer: Arc<Mutex<ExecutorBuffer>>,
     /// Held while the task may still run, paused for a client to reattach included.
     _execution: Option<Arc<Execution>>,
-    /// The session's scan bytes when the query started, if the session counts them.
-    scans: Option<ScanMeter>,
+    reports: Reports,
     /// The user-defined types that the session's client gave, which its result schema may keep.
     types: Arc<ClientUserDefinedTypes>,
+}
+
+/// What an execution reports of its run to the client when it ends.
+#[derive(Default)]
+pub(crate) struct Reports {
+    /// The session's scan bytes when the query started, if the session counts them.
+    pub(crate) scans: Option<ScanMeter>,
+    /// The metrics that `DataFrame.observe` asked for.
+    pub(crate) observed: Vec<Arc<Observation>>,
+}
+
+impl Reports {
+    /// The reports of an execution that reads no more rows.
+    async fn outputs(&self) -> SparkResult<Vec<ExecutorOutput>> {
+        let mut outputs = vec![];
+        let mut observed = vec![];
+        for observation in &self.observed {
+            if let Some(row) = observation.finish().await? {
+                observed.push(observed_metrics(observation, &row)?);
+            }
+        }
+        if !observed.is_empty() {
+            outputs.push(ExecutorOutput::new(ExecutorBatch::ObservedMetrics(
+                observed,
+            )));
+        }
+        if let Some(scans) = &self.scans {
+            let metrics = ExecutorBatch::Metrics(Box::new(scans.metrics()));
+            outputs.push(ExecutorOutput::new(metrics));
+        }
+        Ok(outputs)
+    }
 }
 
 /// The bytes a query's scans requested: what its session's [`ScanBytes`] counted while it ran.
@@ -275,7 +312,7 @@ impl ExecutorTaskContext {
         stream: SendableRecordBatchStream,
         options: &SparkSessionOptions,
         mode: ExecutorMode,
-        scans: Option<ScanMeter>,
+        reports: Reports,
         types: Arc<ClientUserDefinedTypes>,
     ) -> Self {
         let state = match mode {
@@ -297,7 +334,7 @@ impl ExecutorTaskContext {
             state,
             buffer: Arc::new(Mutex::new(buffer)),
             _execution: metadata.execution.upgrade(),
-            scans,
+            reports,
             types,
         }
     }
@@ -361,7 +398,7 @@ impl Executor {
             stream,
             options,
             mode,
-            None,
+            Reports::default(),
             Arc::new(ClientUserDefinedTypes::new()),
         );
         let span = Span::enter_with_local_parent("Executor::new");
@@ -386,18 +423,18 @@ impl Executor {
         }
     }
 
-    /// Gives the executor its planned stream, to run once started; with `scans`, it reports the
-    /// bytes its query's scans requested when the query ends. Its result schema keeps the
-    /// user-defined types in `types` only. Fails if it was interrupted meanwhile.
+    /// Gives the executor its planned stream, to run once started, and what to report when it
+    /// ends. Its result schema keeps the user-defined types in `types` only. Fails if it was interrupted meanwhile.
     pub(crate) fn planned(
         &self,
         stream: SendableRecordBatchStream,
         options: &SparkSessionOptions,
         mode: ExecutorMode,
-        scans: Option<ScanMeter>,
+        reports: Reports,
         types: Arc<ClientUserDefinedTypes>,
     ) -> SparkResult<()> {
-        let context = ExecutorTaskContext::new(&self.metadata, stream, options, mode, scans, types);
+        let context =
+            ExecutorTaskContext::new(&self.metadata, stream, options, mode, reports, types);
         let mut state = self.state.lock()?;
         match state.deref() {
             ExecutorState::Planning => {
@@ -475,10 +512,6 @@ impl Executor {
                     let batch = to_arrow_batch(&batch)?;
                     last.push(ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)));
                 }
-                if let Some(scans) = &context.scans {
-                    let metrics = ExecutorBatch::Metrics(Box::new(scans.metrics()));
-                    last.push(ExecutorOutput::new(metrics));
-                }
                 last
             }
             ExecutorTaskState::Command {
@@ -516,6 +549,10 @@ impl Executor {
             }
             ExecutorTaskState::Completed => return Ok(()),
         };
+        // What the stream still holds, such as the rest of a query under a limit, ends with it.
+        let schema = context.stream.schema();
+        context.stream = Box::pin(EmptyRecordBatchStream::new(schema));
+        last.extend(context.reports.outputs().await?);
         if reattachable {
             last.push(ExecutorOutput::complete());
         }

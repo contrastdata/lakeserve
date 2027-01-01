@@ -17,6 +17,7 @@ use lakeserve_common_datafusion::scan::ScanBytes;
 use lakeserve_common_datafusion::session::activity::ActivityTracker;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
+use lakeserve_logical_plan::observe::observations;
 use lakeserve_plan::{plan_statement, statement_plan};
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
@@ -24,7 +25,7 @@ use tonic::codegen::tokio_stream::Stream;
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
 use crate::executor::{
     Executor, ExecutorBatch, ExecutorMetadata, ExecutorMode, ExecutorOutput, ExecutorOutputStream,
-    ScanMeter, to_arrow_batch,
+    Reports, ScanMeter, to_arrow_batch,
 };
 use crate::insert;
 use crate::query_events::{Execution, QueryEvent};
@@ -165,6 +166,9 @@ impl Stream for ExecutePlanResponseStream {
                     ExecutorBatch::Metrics(metrics) => {
                         response.metrics = Some(*metrics);
                     }
+                    ExecutorBatch::ObservedMetrics(metrics) => {
+                        response.observed_metrics = metrics;
+                    }
                     ExecutorBatch::Complete => {
                         response.response_type =
                             Some(ResponseType::ResultComplete(ResultComplete::default()));
@@ -221,6 +225,7 @@ async fn handle_execute_plan(
         ran: false,
     };
     let executor = Arc::clone(&registration.executor);
+    let mut observed = vec![];
     let stream = executor
         .unless_interrupted(async {
             if let Some(batch) = handle_sql_config(ctx, &plan).await? {
@@ -249,6 +254,9 @@ async fn handle_execute_plan(
             };
             let config = spark.plan_config()?;
             let plan = statement_plan(request_ctx.as_ref().unwrap_or(ctx), config, plan).await?;
+            if let Some(resolved) = plan.resolved() {
+                observed = observations(resolved)?;
+            }
             // An append of the statement's own rows may be committed with others.
             if let Some(resolved) = plan.resolved()
                 && let Some(stream) = insert::buffered(ctx, resolved, execution).await?
@@ -285,7 +293,8 @@ async fn handle_execute_plan(
     let types = ctx
         .extension::<ClientUserDefinedTypes>()
         .unwrap_or_default();
-    executor.planned(stream, spark.options(), mode, scans, types)?;
+    let reports = Reports { scans, observed };
+    executor.planned(stream, spark.options(), mode, reports, types)?;
     let rx = executor.start()?;
     let mut stream = ExecutePlanResponseStream::for_session(&spark, operation_id, rx);
     if reattachable {

@@ -251,16 +251,6 @@ impl PlanResolver<'_> {
         Ok(value)
     }
 
-    pub(super) async fn resolve_query_collect_metrics(
-        &self,
-        _input: spec::QueryPlan,
-        _name: String,
-        _metrics: Vec<spec::Expr>,
-        _state: &mut PlanResolverState,
-    ) -> PlanResult<LogicalPlan> {
-        Err(PlanError::todo("collect metrics"))
-    }
-
     /// A watermark only bounds the state of a streaming query; on a batch query, which is all a
     /// relation read here is, Spark drops it (`EliminateEventTimeWatermark`) once the event time
     /// resolves, without checking its type.

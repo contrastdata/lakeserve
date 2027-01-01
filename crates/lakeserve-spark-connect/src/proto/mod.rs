@@ -6,5 +6,6 @@ pub(crate) mod data_type_json;
 pub(crate) mod expression;
 pub(crate) mod function;
 pub(crate) mod literal;
+pub(crate) mod observed;
 pub(crate) mod plan;
 pub(crate) mod statement;

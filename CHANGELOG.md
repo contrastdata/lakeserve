@@ -858,6 +858,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `INSERT INTO t BY NAME REPLACE WHERE ...` matches the columns of the query by name, as in Spark.
   Without `BY NAME` it still matches them by position.
 
+- `DataFrame.observe` computes named metrics, such as `count(*)` or `max(v)`, of the rows that pass
+  through a query while it runs, and an `Observation` gives them when it ends.
+
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
   others to the keys of its build side. A filter of a small build now carries the keys

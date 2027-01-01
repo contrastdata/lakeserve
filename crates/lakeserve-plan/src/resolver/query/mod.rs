@@ -28,6 +28,7 @@ mod lookahead;
 mod misc;
 mod missing_input;
 mod na;
+mod observe;
 mod parse;
 mod pivoting;
 mod project;
@@ -234,7 +235,7 @@ impl PlanResolver<'_> {
                 name,
                 metrics,
             } => {
-                self.resolve_query_collect_metrics(*input, name, metrics, state)
+                self.resolve_query_collect_metrics(*input, name, metrics, plan_id, state)
                     .await?
             }
             QueryNode::Parse(parse) => self.resolve_query_parse(parse, state).await?,

@@ -11,6 +11,7 @@ pub mod lake_procedure;
 pub mod materialized_cte;
 pub mod merge_cardinality_check;
 pub mod monotonic_id;
+pub mod observe;
 pub mod range;
 pub mod remote_checkpoint;
 pub mod repartition;

@@ -325,6 +325,10 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["CteScanExec"]).split(Split::InProcess),
     Entry::new(&["MaterializedCteExec"]).split(Split::InProcess),
     Entry::new(&["MaterializedCteScanExec"]).split(Split::InProcess),
+    // The observed rows go to the plan of their metrics in the process that runs both, which has
+    // the metrics for the client then.
+    Entry::new(&["ObserveExec"]).split(Split::InProcess),
+    Entry::new(&["ObservedRowsExec"]).split(Split::InProcess),
     // The capture or replay references one coordinator's live registration
     // and memory reservation. Another process cannot recreate that state.
     Entry::new(&["LiveAggregateExec"])
