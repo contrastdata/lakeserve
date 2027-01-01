@@ -196,6 +196,8 @@ pub(crate) fn sidecar_path(path: &Path) -> Option<Path> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::inverted_index as test_inverted_index;
+pub(crate) use tests::{
+    index_without_positions as test_index_without_positions, inverted_index as test_inverted_index,
+};
 #[cfg(test)]
 mod tests;

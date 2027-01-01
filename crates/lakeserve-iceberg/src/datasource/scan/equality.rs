@@ -483,7 +483,8 @@ impl IcebergScan {
         }
         // Missing tokens include NULL rows. Only subtract from a positive
         // token match on the very same field, which proves it is non-null.
-        // Never subtract approximate whole-value matches or prefixes.
+        // Never subtract approximate whole-value matches or prefixes. Only
+        // the index of a file tells whether it finds a phrase exactly.
         for (expr, clause) in exclusions {
             if clause.probes() <= remaining
                 && clause.prefixes() <= prefixes
@@ -861,6 +862,10 @@ impl EqualityLookup {
                     return None;
                 };
                 recheck |= hits.needs_recheck;
+                // Rows that may not match stay, for SQL to verify.
+                if clause.exclude && hits.needs_recheck {
+                    continue 'clauses;
+                }
                 match hits.count() {
                     Some(0) if clause.nested.is_none() => continue,
                     Some(n) if n == rows && clause.nested.is_none() => {

@@ -659,6 +659,12 @@ async fn text_index_ddl_is_table_local_and_never_changes_exact_equality() -> Res
             "3",
         ),
         ("trace LIKE 'ab%'", "2"),
+        (
+            "has_token(message, 'timeout') AND NOT has_phrase(message, 'timeout timeout')",
+            "2",
+        ),
+        ("NOT has_phrase(message, 'timeout timeout')", "4"),
+        ("n = 4 AND NOT has_phrase(message, 'timeout timeout')", "0"),
         ("n = 4 AND NOT has_token(message, 'timeout')", "0"),
         ("n = 4 AND NOT has_token_prefix(message, 'time')", "0"),
         (

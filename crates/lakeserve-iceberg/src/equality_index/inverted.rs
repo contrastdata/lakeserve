@@ -558,8 +558,12 @@ impl Lookup {
         matches!(self.mode, MatchKind::TokenPrefix | MatchKind::ValuePrefix)
     }
 
+    /// A search for words anywhere in a text, which only holds for rows that have one.
     pub(crate) fn is_token(&self) -> bool {
-        matches!(self.mode, MatchKind::Token | MatchKind::TokenPrefix)
+        matches!(
+            self.mode,
+            MatchKind::Token | MatchKind::TokenPrefix | MatchKind::Phrase
+        )
     }
 
     pub(crate) fn integer(value: i64) -> Self {

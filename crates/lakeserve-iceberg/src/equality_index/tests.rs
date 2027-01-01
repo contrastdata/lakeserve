@@ -231,6 +231,40 @@ pub(crate) fn inverted_index(
     bytes
 }
 
+/// An index that starts with a run of the first value alone, a single word, and so does not
+/// store where the words of the other values are.
+pub(crate) fn index_without_positions(
+    object: &ObjectMeta,
+    field: i32,
+    values: &[Option<&str>],
+) -> Vec<u8> {
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+
+    use super::tantivy_writer::{Run, Values};
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let run = |values: &[Option<&str>], previous: Option<&Run>| {
+        let memory = MemoryConsumer::new("test").register(&pool);
+        let mut input = Values::new(Analyzer::Text);
+        input
+            .strings(values.iter().copied(), &memory, usize::MAX)
+            .unwrap();
+        Run::build(
+            vec![(field, input)],
+            values.len(),
+            memory,
+            usize::MAX,
+            previous,
+        )
+        .unwrap()
+    };
+    let first = run(&values[..1], None);
+    let rest = run(&values[1..], Some(&first));
+    let layout = Layout::new(&object.location, object.size, values.len() as u64).unwrap();
+    let (bytes, _) = tantivy_writer::merge(vec![first, rest], layout, usize::MAX).unwrap();
+    bytes
+}
+
 fn inverted_object() -> ObjectMeta {
     let mut meta = object();
     meta.location = Path::from(meta.location.as_ref().replace("ls-eq-", "ls-iv-"));
