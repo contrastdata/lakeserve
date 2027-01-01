@@ -10,7 +10,6 @@ use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTy
 use lakeserve_plan::explain::{ExplainOptions, explain_string};
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::resolver::plan::NamedPlan;
-use log::warn;
 
 use crate::config::SPARK_VERSION;
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
@@ -21,22 +20,17 @@ use crate::session::SparkSession;
 use crate::spark::connect as sc;
 use crate::spark::connect::analyze_plan_request::explain::ExplainMode;
 use crate::spark::connect::analyze_plan_request::{
-    DdlParse as DdlParseRequest, Explain as ExplainRequest,
-    GetStorageLevel as GetStorageLevelRequest, InputFiles as InputFilesRequest,
+    DdlParse as DdlParseRequest, Explain as ExplainRequest, InputFiles as InputFilesRequest,
     IsLocal as IsLocalRequest, IsStreaming as IsStreamingRequest, JsonToDdl as JsonToDdlRequest,
-    Persist as PersistRequest, SameSemantics as SameSemanticsRequest, Schema as SchemaRequest,
-    SemanticHash as SemanticHashRequest, SparkVersion as SparkVersionRequest,
-    TreeString as TreeStringRequest, Unpersist as UnpersistRequest,
+    Schema as SchemaRequest, SparkVersion as SparkVersionRequest, TreeString as TreeStringRequest,
 };
 use crate::spark::connect::analyze_plan_response::{
-    DdlParse as DdlParseResponse, Explain as ExplainResponse,
-    GetStorageLevel as GetStorageLevelResponse, InputFiles as InputFilesResponse,
+    DdlParse as DdlParseResponse, Explain as ExplainResponse, InputFiles as InputFilesResponse,
     IsLocal as IsLocalResponse, IsStreaming as IsStreamingResponse, JsonToDdl as JsonToDdlResponse,
-    Persist as PersistResponse, SameSemantics as SameSemanticsResponse, Schema as SchemaResponse,
-    SemanticHash as SemanticHashResponse, SparkVersion as SparkVersionResponse,
-    TreeString as TreeStringResponse, Unpersist as UnpersistResponse,
+    Schema as SchemaResponse, SparkVersion as SparkVersionResponse,
+    TreeString as TreeStringResponse,
 };
-use crate::spark::connect::{StorageLevel, plan};
+use crate::spark::connect::plan;
 
 async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc::DataType> {
     let schema = analyzed_schema(ctx, plan.try_into()?).await?;
@@ -197,53 +191,6 @@ pub(crate) async fn handle_analyze_ddl_parse(
     let data_type = resolver.resolve_data_type_for_plan(&data_type)?;
     Ok(DdlParseResponse {
         parsed: Some(data_type.try_into()?),
-    })
-}
-
-pub(crate) async fn handle_analyze_same_semantics(
-    _ctx: &SessionContext,
-    _request: SameSemanticsRequest,
-) -> SparkResult<SameSemanticsResponse> {
-    Err(SparkError::todo("handle analyze same semantics"))
-}
-
-pub(crate) async fn handle_analyze_semantic_hash(
-    _ctx: &SessionContext,
-    _request: SemanticHashRequest,
-) -> SparkResult<SemanticHashResponse> {
-    Err(SparkError::todo("handle analyze semantic hash"))
-}
-
-pub(crate) async fn handle_analyze_persist(
-    _ctx: &SessionContext,
-    _request: PersistRequest,
-) -> SparkResult<PersistResponse> {
-    // TODO: Implement
-    warn!("Persist operation is not yet supported and is a no-op");
-    Ok(PersistResponse {})
-}
-
-pub(crate) async fn handle_analyze_unpersist(
-    _ctx: &SessionContext,
-    _request: UnpersistRequest,
-) -> SparkResult<UnpersistResponse> {
-    // TODO: Implement
-    warn!("Unpersist operation is not yet supported and is a no-op");
-    Ok(UnpersistResponse {})
-}
-
-pub(crate) async fn handle_analyze_get_storage_level(
-    _ctx: &SessionContext,
-    _request: GetStorageLevelRequest,
-) -> SparkResult<GetStorageLevelResponse> {
-    Ok(GetStorageLevelResponse {
-        storage_level: Some(StorageLevel {
-            use_disk: false,
-            use_memory: true,
-            use_off_heap: true,
-            deserialized: false,
-            replication: 1,
-        }),
     })
 }
 

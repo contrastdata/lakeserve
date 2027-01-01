@@ -24,3 +24,22 @@ impl TryFrom<StorageLevel> for spec::StorageLevel {
         })
     }
 }
+
+impl From<spec::StorageLevel> for StorageLevel {
+    fn from(level: spec::StorageLevel) -> Self {
+        let spec::StorageLevel {
+            use_disk,
+            use_memory,
+            use_off_heap,
+            deserialized,
+            replication,
+        } = level;
+        Self {
+            use_disk,
+            use_memory,
+            use_off_heap,
+            deserialized,
+            replication: i32::try_from(replication).unwrap_or(i32::MAX),
+        }
+    }
+}

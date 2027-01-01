@@ -245,9 +245,13 @@ impl PlanResolver<'_> {
             CommandNode::CacheTable {
                 table,
                 lazy: _,
-                storage_level: _,
+                storage_level,
                 query,
-            } => self.resolve_catalog_cache_table(table, query, state).await,
+            } => {
+                let level = storage_level.unwrap_or(spec::StorageLevel::DEFAULT);
+                self.resolve_catalog_cache_table(table, query, level, state)
+                    .await
+            }
             CommandNode::UncacheTable { table, if_exists } => {
                 self.resolve_catalog_command(CatalogCommand::UncacheTable {
                     table: table.into(),

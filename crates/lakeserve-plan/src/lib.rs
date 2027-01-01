@@ -46,6 +46,7 @@ pub mod function;
 mod kept;
 pub mod procedure;
 pub mod resolver;
+pub mod semantics;
 pub mod session_variable;
 #[cfg(test)]
 mod testing;

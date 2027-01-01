@@ -7,6 +7,9 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::FilterRenewal;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_expr_common::fingerprint::{
+    Fingerprinter, NoFingerprint, NodeFingerprint,
+};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
@@ -95,6 +98,24 @@ impl DisplayAs for RangeExec {
 }
 
 impl ExecutionPlan for RangeExec {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            range: Range { start, end, step },
+            num_partitions,
+            original_schema: _,
+            projected_schema,
+            projection,
+            properties: _,
+        } = self;
+        for value in [start, end, step] {
+            state.write_bytes(&value.to_le_bytes());
+        }
+        state.write_usize(*num_partitions);
+        state.write_hash(projection);
+        state.write_schema(projected_schema);
+        Ok(NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         Self::static_name()
     }

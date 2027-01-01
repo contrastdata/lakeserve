@@ -1515,7 +1515,7 @@ pub struct Replacement {
     pub new_value: Literal,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageLevel {
     pub use_disk: bool,
@@ -1525,18 +1525,32 @@ pub struct StorageLevel {
     pub replication: usize,
 }
 
+impl StorageLevel {
+    /// The level of what is not cached.
+    pub const NONE: Self = Self {
+        use_disk: false,
+        use_memory: false,
+        use_off_heap: false,
+        deserialized: false,
+        replication: 1,
+    };
+
+    /// The level of what is cached without a level: `MEMORY_AND_DISK`.
+    pub const DEFAULT: Self = Self {
+        use_disk: true,
+        use_memory: true,
+        use_off_heap: false,
+        deserialized: true,
+        replication: 1,
+    };
+}
+
 impl FromStr for StorageLevel {
     type Err = CommonError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_uppercase().as_str() {
-            "NONE" => Ok(Self {
-                use_disk: false,
-                use_memory: false,
-                use_off_heap: false,
-                deserialized: false,
-                replication: 1,
-            }),
+            "NONE" => Ok(Self::NONE),
             "DISK_ONLY" => Ok(Self {
                 use_disk: true,
                 use_memory: false,
@@ -1586,13 +1600,7 @@ impl FromStr for StorageLevel {
                 deserialized: false,
                 replication: 2,
             }),
-            "MEMORY_AND_DISK" => Ok(Self {
-                use_disk: true,
-                use_memory: true,
-                use_off_heap: false,
-                deserialized: true,
-                replication: 1,
-            }),
+            "MEMORY_AND_DISK" => Ok(Self::DEFAULT),
             "MEMORY_AND_DISK_2" => Ok(Self {
                 use_disk: true,
                 use_memory: true,

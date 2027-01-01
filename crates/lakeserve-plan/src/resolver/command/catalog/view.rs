@@ -111,6 +111,7 @@ impl PlanResolver<'_> {
         &self,
         table: spec::ObjectName,
         query: Option<Box<spec::QueryPlan>>,
+        level: spec::StorageLevel,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let view = match (query, table.parts()) {
@@ -138,6 +139,7 @@ impl PlanResolver<'_> {
         self.resolve_catalog_command(CatalogCommand::CacheTable {
             table: table.into(),
             view,
+            level,
         })
     }
 

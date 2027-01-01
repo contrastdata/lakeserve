@@ -2,6 +2,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
+use lakeserve_common::spec::StorageLevel;
 use lakeserve_common_datafusion::array::serde::ArrowSerializer;
 use lakeserve_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -113,6 +114,7 @@ pub enum CatalogCommand {
         table: Vec<String>,
         /// The temporary view to create first, for a query.
         view: Option<CreateTemporaryViewOptions<CatalogViewPlanId>>,
+        level: StorageLevel,
     },
     UncacheTable {
         table: Vec<String>,
@@ -571,28 +573,29 @@ impl CatalogCommand {
                 }
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CacheTable { table, view } => {
+            CatalogCommand::CacheTable { table, view, level } => {
                 if let (Some(options), [name]) = (view, table.as_slice()) {
                     let options = tracked_view_options(manager, options)?;
                     manager.create_temporary_view(name, options).await?;
                 }
-                manager.cache_table(&table).await?;
+                manager.cache(manager.cache_key_of_table(&table).await?, level)?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::UncacheTable { table, if_exists } => {
-                match manager.uncache_table(&table).await {
+                match manager.cache_key_of_table(&table).await {
                     Err(CatalogError::NotFound(_, _)) if if_exists => {}
-                    result => result?,
+                    key => manager.uncache(&key?)?,
                 }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::ClearCache => {
-                manager.clear_cached_tables()?;
+                manager.clear_cache()?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::IsCached { table } => {
-                let cached = manager.is_table_cached(&table).await?;
-                display.bools().to_record_batch(vec![cached])?
+                let key = manager.cache_key_of_table(&table).await?;
+                let level = manager.cached_level(&key)?;
+                display.bools().to_record_batch(vec![level.is_some()])?
             }
             CatalogCommand::DropTable { table, options } => {
                 manager.forget_cached_table(&table).await?;

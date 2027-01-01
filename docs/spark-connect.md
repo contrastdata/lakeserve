@@ -213,8 +213,8 @@ only in the DataFrame API and have no tests.
 | Spark version (`spark.version`) | Stable | Always `4.2.0`. |
 | DDL parse | Stable | Parses schema strings such as those `createDataFrame` takes. |
 | JSON to DDL | Experimental | |
-| Same semantics (`df.sameSemantics`) | Not implemented | Always rejected. |
-| Semantic hash (`df.semanticHash`) | Not implemented | Always rejected. |
-| Persist (`df.cache`, `df.persist`) | Not implemented | Succeeds without caching. The server logs a warning. |
-| Unpersist (`df.unpersist`) | Not implemented | Succeeds and does nothing. |
-| Get storage level (`df.storageLevel`) | Not implemented | Always reports memory and off-heap storage. |
+| Same semantics (`df.sameSemantics`) | Stable | Whether the plans of both return the same rows, after optimization. It may say so of plans that Spark tells apart. |
+| Semantic hash (`df.semanticHash`) | Stable | Changes with the files of the tables that a query reads. |
+| Persist (`df.cache`, `df.persist`) | Stable | Without an effect on reads, as [`CACHE TABLE`](sql-reference.md): the server decides what it holds in memory. `df.storageLevel` and `df.is_cached` tell what the session asked for. |
+| Unpersist (`df.unpersist`) | Stable | Also `UNCACHE TABLE` and `CLEAR CACHE`. |
+| Get storage level (`df.storageLevel`) | Stable | The level that the session asked for. |
