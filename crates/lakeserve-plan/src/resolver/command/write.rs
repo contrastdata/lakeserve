@@ -91,6 +91,8 @@ pub(super) enum WriteMode {
     TruncateIf {
         condition: Box<spec::ExprWithSource>,
     },
+    /// As [`Self::TruncateIf`], with a condition over the names of the target's columns.
+    TruncateWhere { condition: Expr },
     /// If the target exists, remove all data from partitions that overlap with the data to write,
     /// and then add the data.
     /// If the target does not exist, return an error.
@@ -319,6 +321,7 @@ impl PlanResolver<'_> {
                     WriteMode::Append { .. }
                         | WriteMode::Truncate
                         | WriteMode::TruncateIf { .. }
+                        | WriteMode::TruncateWhere { .. }
                         | WriteMode::TruncatePartitions
                 );
                 let found = self.resolve_table_info(&table).await;
@@ -376,6 +379,7 @@ impl PlanResolver<'_> {
                         error_if_absent: true
                     } | WriteMode::Truncate
                         | WriteMode::TruncateIf { .. }
+                        | WriteMode::TruncateWhere { .. }
                         | WriteMode::TruncatePartitions
                 );
                 if requires_existing && info.is_none() {
@@ -702,6 +706,9 @@ impl PlanResolver<'_> {
                     condition: Box::new(ExprWithSource::new(expr, condition.source)),
                 })
             }
+            WriteMode::TruncateWhere { condition } => Ok(SinkMode::OverwriteIf {
+                condition: Box::new(ExprWithSource::new(condition, None)),
+            }),
             WriteMode::TruncatePartitions => Ok(SinkMode::OverwritePartitions),
         }
     }
@@ -2039,7 +2046,7 @@ impl TableInfo {
                 && !matches!(column_match, WriteColumnMatch::ByPosition))
     }
 
-    fn schema(&self) -> Schema {
+    pub(super) fn schema(&self) -> Schema {
         let fields = self
             .columns
             .iter()

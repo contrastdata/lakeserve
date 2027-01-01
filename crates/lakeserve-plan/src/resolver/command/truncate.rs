@@ -78,16 +78,20 @@ impl PlanResolver<'_> {
                 },
             )
             .await?;
-        // Drain the transaction before returning an empty command result. LIMIT 0
-        // would allow the optimizer to eliminate the mutation entirely.
-        Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(BarrierNode::new(
-                vec![Arc::new(truncate)],
-                Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
-                    produce_one_row: false,
-                    schema: Arc::new(DFSchema::empty()),
-                })),
-            )),
-        }))
+        Ok(without_result(truncate))
     }
+}
+
+/// Runs `write` to its end for an empty command result. LIMIT 0 would allow the optimizer to
+/// eliminate the mutation entirely.
+pub(super) fn without_result(write: LogicalPlan) -> LogicalPlan {
+    LogicalPlan::Extension(Extension {
+        node: Arc::new(BarrierNode::new(
+            vec![Arc::new(write)],
+            Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(DFSchema::empty()),
+            })),
+        )),
+    })
 }

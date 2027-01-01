@@ -3,7 +3,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
-use datafusion_common::{Column, DFSchema, Result};
+use datafusion_common::{Column, DFSchema, Result, ScalarValue};
 use datafusion_expr::{
     BinaryExpr, Expr, Extension, LogicalPlan, LogicalPlanBuilder, Operator, UNNAMED_TABLE, col, lit,
 };
@@ -281,6 +281,26 @@ impl PlanResolver<'_> {
             .await
     }
 
+    /// The value that a `PARTITION` clause gives for a column of type `data_type`. Spark makes
+    /// every such value a string first.
+    pub(super) async fn partition_value(
+        &self,
+        value: spec::Expr,
+        data_type: &DataType,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<ScalarValue> {
+        if !is_partition_literal(&value) {
+            return Err(PlanError::invalid("PARTITION values must be literals"));
+        }
+        let schema = Arc::new(DFSchema::empty());
+        let value = self.resolve_expression(value, &schema, state).await?;
+        let to = |data_type| Field::new("value", data_type, true);
+        let mode = SparkCastMode::Fail;
+        let value = self.cast_value(value, &to(DataType::Utf8), mode, &schema)?;
+        let value = self.cast_value(value, &to(data_type.clone()), mode, &schema)?;
+        Ok(LiteralEvaluator::new().evaluate(&value)?)
+    }
+
     pub(super) async fn rewrite_insert_partition(
         &self,
         input: LogicalPlan,
@@ -294,8 +314,6 @@ impl PlanResolver<'_> {
         }
         let mut seen = Vec::new();
         let mut static_values = Vec::new();
-        let empty_schema = Arc::new(DFSchema::empty());
-        let evaluator = LiteralEvaluator::new();
         for (name, value) in partition {
             let name = name.as_ref();
             if seen
@@ -329,16 +347,10 @@ impl PlanResolver<'_> {
             let Some(value) = value else {
                 continue;
             };
-            if !is_partition_literal(&value) {
-                return Err(PlanError::invalid("PARTITION values must be literals"));
-            }
-            let value = self.resolve_expression(value, &empty_schema, state).await?;
-            let to = |data_type| Field::new("value", data_type, true);
-            let mode = SparkCastMode::Fail;
-            let value = self.cast_value(value, &to(DataType::Utf8), mode, &empty_schema)?;
-            let value =
-                self.cast_value(value, &to(column.data_type.clone()), mode, &empty_schema)?;
-            static_values.push((column.name.clone(), lit(evaluator.evaluate(&value)?)));
+            let value = self
+                .partition_value(value, &column.data_type, state)
+                .await?;
+            static_values.push((column.name.clone(), value));
         }
         let input_names = match &mut column_match {
             WriteColumnMatch::ByPosition => None,
@@ -388,19 +400,9 @@ impl PlanResolver<'_> {
                 }
             }
         }
-        if static_values.is_empty() {
+        let Some(condition) = has_partition_values(&static_values) else {
             return Ok((input, column_match, None));
-        }
-        let condition = static_values
-            .iter()
-            .map(|(name, value)| {
-                Expr::BinaryExpr(BinaryExpr::new(
-                    Box::new(col(Column::from_name(name))),
-                    Operator::IsNotDistinctFrom,
-                    Box::new(value.clone()),
-                ))
-            })
-            .reduce(Expr::and);
+        };
         let whole = static_values.len() == info.partition_by.len();
         let expressions = if matches!(column_match, WriteColumnMatch::ByPosition) {
             let mut input_columns = input.schema().columns().into_iter();
@@ -409,7 +411,8 @@ impl PlanResolver<'_> {
                 if let Some((name, value)) =
                     static_values.iter().find(|(name, _)| *name == column.name)
                 {
-                    expressions.push(value.clone().alias(state.register_field_name(name.clone())));
+                    let name = state.register_field_name(name.clone());
+                    expressions.push(lit(value.clone()).alias(name));
                 } else if let Some(column) = input_columns.next() {
                     expressions.push(col(column));
                 }
@@ -430,15 +433,15 @@ impl PlanResolver<'_> {
                 } else {
                     name
                 };
-                expressions.push(value.alias(alias));
+                expressions.push(lit(value).alias(alias));
             }
             expressions
         };
         let input = LogicalPlanBuilder::new(input)
             .project(expressions)?
             .build()?;
-        let partition = condition.map(|condition| StaticPartition { condition, whole });
-        Ok((input, column_match, partition))
+        let partition = StaticPartition { condition, whole };
+        Ok((input, column_match, Some(partition)))
     }
 
     /// Maps the `OVERWRITE` flag of an `INSERT` statement to the write mode for
@@ -553,6 +556,20 @@ fn check_insert_if_not_exists(
         )));
     }
     Ok(())
+}
+
+/// Whether the partition columns have `values`; `None` without any.
+pub(super) fn has_partition_values(values: &[(String, ScalarValue)]) -> Option<Expr> {
+    values
+        .iter()
+        .map(|(name, value)| {
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(col(Column::from_name(name))),
+                Operator::IsNotDistinctFrom,
+                Box::new(lit(value.clone())),
+            ))
+        })
+        .reduce(Expr::and)
 }
 
 fn is_partition_literal(value: &spec::Expr) -> bool {

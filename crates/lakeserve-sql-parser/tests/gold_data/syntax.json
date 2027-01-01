@@ -6,6 +6,19 @@
         "success": {
           "rules": [
             {
+              "name": "AddedPartition",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "PartitionClause"
+                  },
+                  {
+                    "nonTerminal": "Option(Tuple(Keyword(Location), StringLiteral))"
+                  }
+                ]
+              }
+            },
+            {
               "name": "AliasClause",
               "node": {
                 "sequence": [
@@ -453,7 +466,7 @@
                         "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Not), Keyword(Exists)))"
                       },
                       {
-                        "nonTerminal": "Vector(PartitionClause)"
+                        "nonTerminal": "Vector(AddedPartition)"
                       }
                     ]
                   },
@@ -466,7 +479,7 @@
                         "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Exists)))"
                       },
                       {
-                        "nonTerminal": "PartitionClause"
+                        "nonTerminal": "Sequence(PartitionClause, Operator(Comma))"
                       },
                       {
                         "nonTerminal": "Option(Keyword(Purge))"
@@ -9136,6 +9149,14 @@
               }
             },
             {
+              "name": "Option(Tuple(Keyword(Location), StringLiteral))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Location), StringLiteral)"
+                }
+              }
+            },
+            {
               "name": "Option(Tuple(Keyword(Max), Keyword(Recursion), Keyword(Level), IntegerLiteral))",
               "node": {
                 "optional": {
@@ -10870,6 +10891,28 @@
               }
             },
             {
+              "name": "Sequence(PartitionClause, Operator(Comma))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "PartitionClause"
+                  },
+                  {
+                    "zeroOrMore": {
+                      "sequence": [
+                        {
+                          "nonTerminal": "Operator(Comma)"
+                        },
+                        {
+                          "nonTerminal": "PartitionClause"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
               "name": "Sequence(PartitionValue, Operator(Comma))",
               "node": {
                 "sequence": [
@@ -11879,6 +11922,9 @@
                       },
                       {
                         "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(PartitionClause)"
                       }
                     ]
                   },
@@ -13969,6 +14015,19 @@
               }
             },
             {
+              "name": "Tuple(Keyword(Location), StringLiteral)",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Location)"
+                  },
+                  {
+                    "nonTerminal": "StringLiteral"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Tuple(Keyword(Max), Keyword(Recursion), Keyword(Level), IntegerLiteral)",
               "node": {
                 "sequence": [
@@ -14869,6 +14928,14 @@
               }
             },
             {
+              "name": "Vector(AddedPartition)",
+              "node": {
+                "zeroOrMore": {
+                  "nonTerminal": "AddedPartition"
+                }
+              }
+            },
+            {
               "name": "Vector(CaseWhen)",
               "node": {
                 "zeroOrMore": {
@@ -14953,14 +15020,6 @@
               "node": {
                 "zeroOrMore": {
                   "nonTerminal": "MergeMatchClause"
-                }
-              }
-            },
-            {
-              "name": "Vector(PartitionClause)",
-              "node": {
-                "zeroOrMore": {
-                  "nonTerminal": "PartitionClause"
                 }
               }
             },

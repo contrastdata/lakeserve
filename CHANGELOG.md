@@ -881,6 +881,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `ALTER TABLE ... ADD PARTITION`, `DROP PARTITION` and `PARTITION ... RENAME TO PARTITION`, and
+  `TRUNCATE TABLE ... PARTITION`, for tables of files. `DROP`, `RENAME` and `TRUNCATE` need a managed
+  table: the partitions of an external table are the directories that it has files in, and its files
+  are not deleted.
 - `SHOW PARTITIONS t`, also with `PARTITION (p = 1)`, and `catalog.listPartitions` list the partitions
   of a table of files. `MSCK REPAIR TABLE t`, `ALTER TABLE t RECOVER PARTITIONS` and
   `catalog.recoverPartitions` work too. A table has the partitions of its directories, so these

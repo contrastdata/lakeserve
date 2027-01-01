@@ -29,10 +29,12 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `ALTER TABLE ... WRITE ORDERED BY`, `WRITE DISTRIBUTED BY`, `WRITE UNORDERED` | Stable | Iceberg tables. |
 | `ALTER TABLE ... SET IDENTIFIER FIELDS`, `DROP IDENTIFIER FIELDS` | Stable | Iceberg tables. |
 | `ALTER TABLE ... CREATE`, `REPLACE`, `DROP BRANCH` or `TAG` | Stable | Iceberg tables with a location, with Iceberg's retention clauses. |
-| `ALTER TABLE ... ADD`, `DROP`, `RENAME PARTITION`, `SET FILEFORMAT`, `PARTITION ... SET LOCATION` | Not implemented | Hive partition management. |
+| `ALTER TABLE ... ADD PARTITION` | Stable | Tables of files. Makes the table look for files again, as a table has the partitions that have directories with files. A partition that exists is no error, and one without files is not listed. `LOCATION` must be the partition's own directory. |
+| `ALTER TABLE ... DROP PARTITION`, `PARTITION ... RENAME TO PARTITION` | Stable | Managed tables of files. Values for some of the partition columns drop every partition that has them. A rename writes the rows again. An external table is refused, as its files would have to be deleted. |
+| `ALTER TABLE ... SET FILEFORMAT`, `PARTITION ... SET LOCATION` | Not implemented | Hive partition management. |
 | `ALTER TABLE ... ADD CONSTRAINT`, `DROP CONSTRAINT` | Not implemented | CHECK constraints. |
 | `DROP TABLE` | Stable | `IF EXISTS` works. `PURGE` (Experimental) also deletes the files the metadata reaches, and fails with `gc.enabled=false`. In `iceberg_local` (the default of `lakeserve start`), `DROP TABLE` deletes the table's directory and data even without `PURGE`. See [file deletion](iceberg.md#maintenance-and-file-deletion). |
-| `TRUNCATE TABLE` | Stable | Iceberg tables: removes every row in one commit. Other tables must be managed (not external) and on a local file system. Not on views. |
+| `TRUNCATE TABLE` | Stable | Iceberg tables: removes every row in one commit. Other tables must be managed (not external) and on a local file system. `PARTITION (p = 1, ...)` empties the partitions of a managed table of files that have these values, on any storage. Not on views. |
 | `CREATE TEMPORARY VIEW`, `CREATE GLOBAL TEMPORARY VIEW` | Stable | `AS` a query, or `USING` a format with a `path` option. `OR REPLACE` works. A view shows what its tables have now and keeps its columns: if one that it reads is gone or has another type, create the view again. |
 | `CREATE VIEW` | Experimental | In `memory` catalogs and `iceberg_rest` catalogs whose server lists the view endpoints. Not in `iceberg_local` or `glue`. In `iceberg_rest`, `CREATE OR REPLACE VIEW` over an existing view is rejected. |
 | `ALTER VIEW` | Stable | `AS` a query, `RENAME TO`, and for persistent views `SET` and `UNSET TBLPROPERTIES`. A rename creates the view under its new name and then drops the old one. |

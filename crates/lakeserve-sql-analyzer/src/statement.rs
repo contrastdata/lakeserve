@@ -523,6 +523,52 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::AlterTable {
+            name,
+            operation: AlterTableOperation::AddPartitions { partitions, .. },
+            ..
+        } => {
+            let partitions = (partitions.into_iter())
+                .map(|added| {
+                    let location = added.location.map(|(_, x)| from_ast_string(x));
+                    Ok((from_ast_partition(added.partition)?, location.transpose()?))
+                })
+                .collect::<SqlResult<_>>()?;
+            alter_partitions(name, spec::PartitionOperation::Add { partitions })
+        }
+        Statement::AlterTable {
+            name,
+            operation:
+                AlterTableOperation::DropPartitions {
+                    partitions,
+                    if_exists,
+                    ..
+                },
+            ..
+        } => {
+            let partitions = (partitions.into_items())
+                .map(from_ast_partition)
+                .collect::<SqlResult<_>>()?;
+            let if_exists = if_exists.is_some();
+            alter_partitions(
+                name,
+                spec::PartitionOperation::Drop {
+                    partitions,
+                    if_exists,
+                },
+            )
+        }
+        Statement::AlterTable {
+            name,
+            operation: AlterTableOperation::RenamePartition { old, new, .. },
+            ..
+        } => alter_partitions(
+            name,
+            spec::PartitionOperation::Rename {
+                from: from_ast_partition(old)?,
+                to: from_ast_partition(new)?,
+            },
+        ),
         // Partitions are found in the directories of a table: there are none to add or drop.
         Statement::RepairTable { name, .. } => {
             let node = spec::CommandNode::RecoverPartitions {
@@ -669,9 +715,12 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             truncate: _,
             table: _,
             name,
+            partition,
         } => {
+            let partition = partition.map(from_ast_partition).transpose()?;
             let node = spec::CommandNode::TruncateTable {
                 table: from_ast_object_name(name)?,
+                partition: partition.unwrap_or_default(),
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -2798,9 +2847,18 @@ fn from_ast_property_key_list(properties: PropertyKeyList) -> SqlResult<Vec<Stri
         .collect::<SqlResult<Vec<_>>>()
 }
 
-fn from_ast_partition(
-    partition: PartitionClause,
-) -> SqlResult<Vec<(spec::Identifier, Option<spec::Expr>)>> {
+fn alter_partitions(
+    table: ObjectName,
+    operation: spec::PartitionOperation,
+) -> SqlResult<spec::Plan> {
+    let node = spec::CommandNode::AlterPartitions {
+        table: from_ast_object_name(table)?,
+        operation,
+    };
+    Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+}
+
+fn from_ast_partition(partition: PartitionClause) -> SqlResult<spec::PartitionValues> {
     let PartitionClause {
         partition: _,
         values:
@@ -3284,7 +3342,7 @@ fn from_ast_alter_table_operation(
         }
         AlterTableOperation::RenamePartition { .. }
         | AlterTableOperation::AddPartitions { .. }
-        | AlterTableOperation::DropPartition { .. }
+        | AlterTableOperation::DropPartitions { .. }
         | AlterTableOperation::SetFileFormat { .. }
         | AlterTableOperation::RecoverPartitions { .. } => Ok(spec::AlterTableOperation::Unknown),
         AlterTableOperation::RenameColumn { old, new, .. } => {

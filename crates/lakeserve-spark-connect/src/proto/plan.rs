@@ -1743,6 +1743,7 @@ impl TryFrom<Catalog> for spec::CommandNode {
             CatType::TruncateTable(x) => {
                 let sc::TruncateTable { table_name } = x;
                 Ok(spec::CommandNode::TruncateTable {
+                    partition: vec![],
                     table: object_name(&table_name)?,
                 })
             }

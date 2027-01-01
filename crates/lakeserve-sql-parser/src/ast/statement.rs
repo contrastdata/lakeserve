@@ -256,6 +256,8 @@ pub enum Statement {
         truncate: Truncate,
         table: Table,
         name: ObjectName,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        partition: Option<PartitionClause>,
     },
     ShowTableProperties {
         show: Show,
@@ -1160,13 +1162,13 @@ pub enum AlterTableOperation {
         add: Add,
         if_not_exists: Option<(If, Not, Exists)>,
         #[parser(function = |(e, _), o| compose(e, o))]
-        partitions: Vec<PartitionClause>,
+        partitions: Vec<AddedPartition>,
     },
-    DropPartition {
+    DropPartitions {
         drop: Drop,
         if_exists: Option<(If, Exists)>,
-        #[parser(function = |(e, _), o| compose(e, o))]
-        partition: PartitionClause,
+        #[parser(function = |(e, _), o| sequence(compose(e, o), unit(o)))]
+        partitions: Sequence<PartitionClause, Comma>,
         purge: Option<Purge>,
     },
     SetTableProperties {
@@ -1203,6 +1205,15 @@ pub enum AlterTableOperation {
         recover: Recover,
         partitions: Partitions,
     },
+}
+
+/// A partition of `ALTER TABLE ... ADD`, and where its files are if not in its own directory.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct AddedPartition {
+    #[parser(function = |e, o| compose(e, o))]
+    pub partition: PartitionClause,
+    pub location: Option<(Location, StringLiteral)>,
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

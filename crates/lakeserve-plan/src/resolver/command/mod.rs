@@ -235,6 +235,10 @@ impl PlanResolver<'_> {
                 table: table.into(),
                 options: DropTableOptions { if_exists, purge },
             }),
+            CommandNode::AlterPartitions { table, operation } => {
+                self.resolve_command_alter_partitions(table, operation, state)
+                    .await
+            }
             CommandNode::RecoverPartitions { table, statement } => {
                 self.resolve_command_recover_partitions(table, &statement, state)
                     .await
@@ -490,7 +494,11 @@ impl PlanResolver<'_> {
                 };
                 self.resolve_command_delete(delete, state).await
             }
-            CommandNode::TruncateTable { table } => {
+            CommandNode::TruncateTable { table, partition } if !partition.is_empty() => {
+                self.resolve_command_truncate_partition(table, partition, state)
+                    .await
+            }
+            CommandNode::TruncateTable { table, .. } => {
                 self.resolve_command_truncate(table, state).await
             }
             CommandNode::AlterTable {
