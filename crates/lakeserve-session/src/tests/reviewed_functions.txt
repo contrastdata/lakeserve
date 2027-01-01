@@ -114,6 +114,7 @@ scalar array_add
 scalar array_any_value
 scalar array_append
 scalar array_avg
+scalar array_binary_search
 scalar array_compact
 scalar array_concat
 scalar array_dims

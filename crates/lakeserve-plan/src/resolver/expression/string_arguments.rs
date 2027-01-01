@@ -1,5 +1,6 @@
 //! The casts that Spark adds to STRING arguments of arithmetic operators and of functions that take
-//! numbers or dates, and to BINARY arguments of functions that take strings.
+//! numbers or dates, to BINARY arguments of functions that take strings, and to TIMESTAMP arguments
+//! of sums.
 //! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/AnsiStringPromotionTypeCoercion.scala>
 
 use std::sync::Arc;
@@ -154,9 +155,18 @@ pub(super) fn is_binary(data_type: &DataType) -> bool {
     )
 }
 
+/// Whether the aggregate function `name` takes a TIMESTAMP as its seconds since 1970.
+fn takes_seconds(name: &str) -> bool {
+    matches!(name, "avg" | "mean" | "sum" | "try_avg" | "try_sum")
+}
+
+fn is_timestamp(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Timestamp(_, Some(_)))
+}
+
 impl PlanResolver<'_> {
     /// `arguments` of the built-in function or operator `name` with the casts that Spark adds
-    /// where one of them is a STRING. Refuses those of a type without the order that `name` needs.
+    /// where one of them is a STRING or a TIMESTAMP. Refuses those of a type without the order that `name` needs.
     /// An aggregate does not cast the rows that `filter` excludes.
     pub(super) fn cast_string_arguments(
         &self,
@@ -172,11 +182,10 @@ impl PlanResolver<'_> {
             .collect::<Vec<_>>();
         check_argument_types(name, &types)?;
         let has_string = types.iter().flatten().any(DataType::is_string);
+        let is_sum = takes_seconds(name);
         if !has_string
-            && !types
-                .iter()
-                .flatten()
-                .any(|from| from.is_null() || is_binary(from))
+            && !(types.iter().flatten())
+                .any(|from| from.is_null() || is_binary(from) || (is_sum && is_timestamp(from)))
         {
             return Ok(arguments);
         }
@@ -199,6 +208,9 @@ impl PlanResolver<'_> {
                         } else {
                             reads_plain_binary(name).then_some(DataType::Binary)
                         };
+                    }
+                    if is_sum && is_timestamp(from) {
+                        return Some(DataType::Float64);
                     }
                     let parameter = function_argument(name, index, types.len())?;
                     // The functions that take numbers take a NULL without a type themselves.

@@ -643,6 +643,27 @@ impl PlanFormatter for SparkPlanFormatter {
             "explode" | "explode_outer" => Ok("col".to_string()),
             "stack" => Ok("col0".to_string()),
             "current_database" => Ok("current_schema()".to_string()),
+            // Functions of pandas on Spark, whose constant arguments Spark leaves out.
+            "collect_top_k"
+            | "pandas_covar"
+            | "pandas_kurt"
+            | "pandas_mode"
+            | "pandas_product"
+            | "pandas_skew"
+            | "pandas_stddev"
+            | "pandas_var"
+            | "timestamp_ntz_to_long" => {
+                let (name, values) = match name {
+                    "pandas_covar" => (name, 2),
+                    "pandas_kurt" => ("pandas_kurtosis", 1),
+                    "pandas_skew" => ("pandas_skewness", 1),
+                    "pandas_var" => ("pandas_variance", 1),
+                    "timestamp_ntz_to_long" => ("cast_timestamp_ntz_to_long", 1),
+                    _ => (name, 1),
+                };
+                let values = arguments.iter().take(values).copied().collect::<Vec<_>>();
+                Ok(format!("{name}({})", values.join(", ")))
+            }
             "spark_partition_id" => {
                 let arguments = arguments.join(", ");
                 Ok(format!("{}({arguments})", name.to_uppercase()))

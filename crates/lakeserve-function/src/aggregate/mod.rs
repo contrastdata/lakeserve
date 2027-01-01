@@ -25,6 +25,7 @@ pub mod kll_sketch;
 pub mod kurtosis;
 pub mod max_min_by;
 pub mod mode;
+pub mod most_frequent;
 pub mod percentile;
 pub mod percentile_disc;
 pub mod percentile_disc_groups;

@@ -7,7 +7,8 @@ use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
@@ -43,9 +44,15 @@ impl MonotonicIdExec {
             );
         }
 
+        let mut equivalences = EquivalenceProperties::new(schema.clone())
+            .extend(input.equivalence_properties().clone())?;
+        // The IDs ascend in each partition.
+        equivalences.add_ordering([PhysicalSortExpr::new_default(Arc::new(Column::new(
+            &column_name,
+            idx,
+        )))]);
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema.clone())
-                .extend(input.equivalence_properties().clone())?,
+            equivalences,
             input.output_partitioning().clone(),
             input.pipeline_behavior(),
             input.boundedness(),

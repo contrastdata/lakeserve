@@ -45,6 +45,7 @@ pub(super) fn list_built_in_scalar_functions() -> Vec<(&'static str, ScalarFunct
     output.extend(try_arithmetic::list_built_in_try_arithmetic_functions());
     output.extend(misc::list_built_in_misc_functions());
     output.extend(crate::function::tuple_sketch::list_tuple_scalar_functions());
+    output.extend(crate::function::pandas::list_scalar_functions());
     output.extend(predicate::list_built_in_predicate_functions());
     output.extend(string::list_built_in_string_functions());
     output.extend(r#struct::list_built_in_struct_functions());

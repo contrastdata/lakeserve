@@ -1,3 +1,4 @@
+pub mod array_binary_search;
 pub mod array_intersect;
 pub mod array_item;
 pub mod array_position;

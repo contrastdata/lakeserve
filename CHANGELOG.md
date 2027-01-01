@@ -896,6 +896,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `TRUNCATE TABLE ... PARTITION`, for tables of files. `DROP`, `RENAME` and `TRUNCATE` need a managed
   table: the partitions of an external table are the directories that it has files in, and its files
   are not deleted.
+
+- Most of pandas on Spark (`pyspark.pandas`) works: `describe`, `std`, `skew`, `mode`, `prod`,
+  `rolling`, `ewm`, `interpolate`, `nlargest` of groups, the default index and more. They failed
+  because the functions that it calls were missing. Methods that run Python code on the server,
+  among them most of `.str`, are still not available. See
+  [pandas on Spark](docs/spark-connect.md#pandas-on-spark).
+
+- `sum` and `avg` of a TIMESTAMP give the seconds since 1970 as a DOUBLE, as in Spark.
 - `SHOW PARTITIONS t`, also with `PARTITION (p = 1)`, and `catalog.listPartitions` list the partitions
   of a table of files. `MSCK REPAIR TABLE t`, `ALTER TABLE t RECOVER PARTITIONS` and
   `catalog.recoverPartitions` work too. A table has the partitions of its directories, so these

@@ -138,6 +138,7 @@ use lakeserve_function::aggregate::kll_sketch::{
 use lakeserve_function::aggregate::kurtosis::KurtosisFunction;
 use lakeserve_function::aggregate::max_min_by::{MaxByFunction, MinByFunction};
 use lakeserve_function::aggregate::mode::ModeFunction;
+use lakeserve_function::aggregate::most_frequent::MostFrequentValues;
 use lakeserve_function::aggregate::percentile::PercentileFunction;
 use lakeserve_function::aggregate::percentile_disc::PercentileDisc;
 use lakeserve_function::aggregate::product::ProductFunction;
@@ -152,6 +153,7 @@ use lakeserve_function::aggregate::try_avg::TryAvgFunction;
 use lakeserve_function::aggregate::tuple_sketch::TupleSketchAggregate;
 use lakeserve_function::aggregate::vector::avg::VectorAvg;
 use lakeserve_function::aggregate::vector_sum::VectorSum;
+use lakeserve_function::scalar::array::array_binary_search::ArrayBinarySearch;
 use lakeserve_function::scalar::array::array_intersect::ArrayIntersect;
 use lakeserve_function::scalar::array::array_item::ArrayItem;
 use lakeserve_function::scalar::array::array_position::SparkArrayPosition;
@@ -293,7 +295,8 @@ use lakeserve_function::scalar::xml::to_xml::SparkToXml;
 use lakeserve_function::scalar::xml::xpath::Xpath;
 use lakeserve_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
 use lakeserve_function::window::{
-    SparkFirstLastValue, SparkFirstLastValueKind, SparkMergeSessions, SparkNtile,
+    ExponentialMean, NullsInARow, SparkFirstLastValue, SparkFirstLastValueKind, SparkMergeSessions,
+    SparkNtile,
 };
 use lakeserve_iceberg::physical_plan::{
     IcebergCommitExec, IcebergEqualityDeleteWriterExec, IcebergMergeMetadataExec,

@@ -18,6 +18,7 @@ pub(crate) mod common;
 pub(crate) mod datetime_utils;
 mod generator;
 mod metadata;
+mod pandas;
 mod scalar;
 pub(crate) mod signature;
 mod table;

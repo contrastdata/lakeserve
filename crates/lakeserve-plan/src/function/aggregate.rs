@@ -77,6 +77,7 @@ lazy_static! {
             list_built_in_aggregate_functions()
                 .into_iter()
                 .chain(crate::function::tuple_sketch::list_tuple_aggregate_functions())
+                .chain(crate::function::pandas::list_aggregate_functions())
         );
 }
 

@@ -286,6 +286,7 @@ impl RemoteExecutionCodec {
             "array_intersect" | "list_intersect" => {
                 Ok(Arc::new(ScalarUDF::from(ArrayIntersect::new())))
             }
+            ArrayBinarySearch::NAME => Ok(Arc::new(ScalarUDF::from(ArrayBinarySearch::new()))),
             "spark_array_contains" => Ok(Arc::new(SparkArrayPosition::contains())),
             "spark_array_position" | "array_position" => {
                 Ok(Arc::new(ScalarUDF::from(SparkArrayPosition::new())))
@@ -618,6 +619,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<ArrayMax>()
             || node_inner.is::<ArrayMin>()
             || node_inner.is::<ArrayIntersect>()
+            || node_inner.is::<ArrayBinarySearch>()
             || node_inner.is::<SparkArrayPosition>()
             || node_inner.is::<SparkArrayCompact>()
             || node_inner.is::<SparkCast>()
@@ -1036,6 +1038,9 @@ impl RemoteExecutionCodec {
                 "max_by" => Ok(Arc::new(AggregateUDF::from(MaxByFunction::new()))),
                 "min_by" => Ok(Arc::new(AggregateUDF::from(MinByFunction::new()))),
                 "mode" => Ok(Arc::new(AggregateUDF::from(ModeFunction::new()))),
+                MostFrequentValues::NAME => {
+                    Ok(Arc::new(AggregateUDF::from(MostFrequentValues::new())))
+                }
                 "percentile" => Ok(Arc::new(AggregateUDF::from(PercentileFunction::new()))),
                 "product" => Ok(Arc::new(AggregateUDF::from(ProductFunction::new()))),
                 "regr_avgx" => Ok(Arc::new(AggregateUDF::from(Regr::new(
@@ -1163,6 +1168,7 @@ impl RemoteExecutionCodec {
             || node.inner().is::<MaxByFunction>()
             || node.inner().is::<MinByFunction>()
             || node.inner().is::<ModeFunction>()
+            || node.inner().is::<MostFrequentValues>()
             || node.inner().is::<PercentileFunction>()
             || node.inner().is::<ProductFunction>()
             || node.inner().is::<Regr>()
@@ -1239,6 +1245,8 @@ impl RemoteExecutionCodec {
                 "nth_value" => Ok(nth_value_udwf()),
                 "merge_sessions" => Ok(Arc::new(WindowUDF::from(SparkMergeSessions::new()))),
                 "ntile" => Ok(Arc::new(WindowUDF::from(SparkNtile::new()))),
+                ExponentialMean::NAME => Ok(Arc::new(WindowUDF::from(ExponentialMean::new()))),
+                NullsInARow::NAME => Ok(Arc::new(WindowUDF::from(NullsInARow::new()))),
                 "rank" => Ok(rank_udwf()),
                 "row_number" => Ok(row_number_udwf()),
                 "percent_rank" => Ok(percent_rank_udwf()),
@@ -1260,33 +1268,36 @@ impl RemoteExecutionCodec {
     }
 
     pub(super) fn encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
-        let udwf_kind =
-            if node.inner().is::<SparkNtile>() || node.inner().is::<SparkMergeSessions>() {
-                UdwfKind::Standard(r#gen::StandardUdwf {})
-            } else if let Some(func) = node.inner().downcast_ref::<SparkFirstLastValue>() {
-                UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
-                    first: matches!(func.kind(), SparkFirstLastValueKind::First),
-                    ignore_nulls: func.ignore_nulls(),
-                })
-            } else if matches!(
-                node.name(),
-                "cume_dist"
-                    | "dense_rank"
-                    | "first"
-                    | "first_value"
-                    | "lag"
-                    | "last"
-                    | "last_value"
-                    | "lead"
-                    | "nth_value"
-                    | "rank"
-                    | "row_number"
-                    | "percent_rank"
-            ) {
-                UdwfKind::Standard(r#gen::StandardUdwf {})
-            } else {
-                return Ok(());
-            };
+        let udwf_kind = if node.inner().is::<SparkNtile>()
+            || node.inner().is::<SparkMergeSessions>()
+            || node.inner().is::<ExponentialMean>()
+            || node.inner().is::<NullsInARow>()
+        {
+            UdwfKind::Standard(r#gen::StandardUdwf {})
+        } else if let Some(func) = node.inner().downcast_ref::<SparkFirstLastValue>() {
+            UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
+                first: matches!(func.kind(), SparkFirstLastValueKind::First),
+                ignore_nulls: func.ignore_nulls(),
+            })
+        } else if matches!(
+            node.name(),
+            "cume_dist"
+                | "dense_rank"
+                | "first"
+                | "first_value"
+                | "lag"
+                | "last"
+                | "last_value"
+                | "lead"
+                | "nth_value"
+                | "rank"
+                | "row_number"
+                | "percent_rank"
+        ) {
+            UdwfKind::Standard(r#gen::StandardUdwf {})
+        } else {
+            return Ok(());
+        };
         let node = ExtendedWindowUdf {
             udwf_kind: Some(udwf_kind),
         };

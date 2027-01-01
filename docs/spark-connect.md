@@ -200,6 +200,24 @@ only in the DataFrame API and have no tests.
 | `listPartitions`, `recoverPartitions` | Stable | As `SHOW PARTITIONS` and `MSCK REPAIR TABLE`. |
 | `cacheTable`, `uncacheTable`, `isCached`, `clearCache` | Stable | Without an effect on reads: the server decides what it holds in memory. `isCached` tells what the session asked for. |
 
+### pandas on Spark
+
+`pyspark.pandas` translates pandas calls into DataFrame relations and into functions that Spark does
+not document, such as `pandas_skew`, `ewm` and `distributed_sequence_id`. Lakeserve has these
+functions, so that most methods of a DataFrame, a Series, `groupby`, `rolling`, `expanding`,
+`resample` and `ewm` work with an unchanged client. SQL can call the functions by the same names.
+
+Not available are the methods for which the client sends Python code to the server, because
+user-defined Python functions are not. These are `apply`, `transform` and `map` with a function,
+most methods of `.str` (`contains`, `strip`, `split`, `slice` and others, but not `lower`, `upper`,
+`len` and the like), `.dt.strftime`, `.dt.floor` and more of `.dt`, and `cut`.
+
+The results are Spark's apart from the last digits of floating-point statistics and these points:
+
+- `prod` multiplies the numbers. Spark adds their logarithms, so that its product of 2 and 3 is
+  6.000000000000001 or similar.
+- Spark returns values with the same count (`mode`) in any order. Lakeserve returns them ascending.
+
 ## AnalyzePlan requests
 
 | Item | Status | Notes |

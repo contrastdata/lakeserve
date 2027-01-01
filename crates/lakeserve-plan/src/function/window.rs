@@ -66,8 +66,11 @@ use crate::function::{
 };
 
 lazy_static! {
-    static ref BUILT_IN_WINDOW_FUNCTIONS: HashMap<&'static str, WinFunction> =
-        HashMap::from_iter(list_built_in_window_functions());
+    static ref BUILT_IN_WINDOW_FUNCTIONS: HashMap<&'static str, WinFunction> = HashMap::from_iter(
+        list_built_in_window_functions()
+            .into_iter()
+            .chain(crate::function::pandas::list_window_functions())
+    );
 }
 
 fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
@@ -295,7 +298,7 @@ fn kurtosis(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     })))
 }
 
-fn aggregate_udf_window_expr(
+pub(super) fn aggregate_udf_window_expr(
     func: Arc<AggregateUDF>,
     args: Vec<expr::Expr>,
     partition_by: Vec<expr::Expr>,

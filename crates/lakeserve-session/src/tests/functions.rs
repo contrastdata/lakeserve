@@ -20,7 +20,20 @@ const REVIEWED: &str = include_str!("reviewed_functions.txt");
 
 /// Calls of the scalar functions that plans can name and that a session does not list, which
 /// have no examples of their own.
-const UNLISTED: [(&str, &str); 22] = [
+const UNLISTED: [(&str, &str); 26] = [
+    (
+        "array_binary_search",
+        "SELECT array_binary_search(array(1.0D, 2.0D), 2.0D)",
+    ),
+    ("distributed_id", "SELECT distributed_id()"),
+    (
+        "distributed_sequence_id",
+        "SELECT distributed_sequence_id(true)",
+    ),
+    (
+        "timestamp_ntz_to_long",
+        "SELECT timestamp_ntz_to_long(TIMESTAMP_NTZ'2024-01-01 00:00:00')",
+    ),
     (
         "array",
         "SELECT array(a, b)[a] FROM VALUES (1, 2) AS t(a, b)",
