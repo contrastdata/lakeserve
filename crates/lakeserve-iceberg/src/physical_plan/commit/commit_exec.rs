@@ -56,8 +56,8 @@ use crate::lake_source::{
     resolve_iceberg_metadata_location,
 };
 use crate::operations::bootstrap::{
-    NewTableMetadataStyle, PersistStrategy, bootstrap_first_snapshot,
-    bootstrap_new_table_with_style, prepare_bootstrap_snapshot, publish_staged_snapshot,
+    NewTableMetadataStyle, bootstrap_new_table_with_style, prepare_bootstrap_snapshot,
+    publish_staged_snapshot,
 };
 use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy, commit_turn};
 use crate::operations::dangling_deletes::dangling_delete_files;
@@ -1681,7 +1681,8 @@ impl ExecutionPlan for IcebergCommitExec {
                         metadata_updates.push(TableUpdate::SetDefaultSpec { spec_id });
                     }
                 }
-                let maybe_snapshot = branch.view(&table_meta)?.current_snapshot().cloned();
+                // None for the first snapshot of a table that `CREATE TABLE` made.
+                let parent = branch.view(&table_meta)?.current_snapshot().cloned();
                 let schema_iceberg = table_meta.current_schema().cloned().ok_or_else(|| {
                     DataFusionError::Plan("No current schema in table metadata".to_string())
                 })?;
@@ -1698,246 +1699,6 @@ impl ExecutionPlan for IcebergCommitExec {
                 }
                 let row_lineage_start_row_id = (table_meta.format_version >= FormatVersion::V3)
                     .then(|| table_meta.next_row_id.unwrap_or(0));
-
-                // If metadata exists but there is no current snapshot (e.g. from a CREATE TABLE),
-                // bootstrap the first snapshot as a normal metadata version.
-                if maybe_snapshot.is_none() {
-                    let mut catalog_fallback_table = catalog_metadata_update_table;
-                    if let Some(catalog_table) = catalog_commit_table {
-                        let prepared_snapshot = prepare_bootstrap_snapshot(
-                            &table_url,
-                            &store_ctx,
-                            &commit_info,
-                            &table_meta,
-                            &mut statement,
-                        )
-                        .await?;
-                        let action_requirements =
-                            prepared_snapshot.action_commit().requirements().to_vec();
-                        if let Err(error) =
-                            check_requirements(Some(&table_meta), &action_requirements)
-                        {
-                            prepared_snapshot.cleanup(&mut statement).await;
-                            return Err(error);
-                        }
-                        let requirements = catalog_requirements(
-                            &table_meta,
-                            &commit_info.requirements,
-                            &action_requirements,
-                        );
-                        let mut updates = metadata_updates;
-                        updates.extend(prepared_snapshot.action_commit().updates().to_vec());
-                        let lakehouse_table = match commit_info.lakehouse_table.as_ref() {
-                            Some(table) => table,
-                            None => {
-                                prepared_snapshot.cleanup(&mut statement).await;
-                                return Err(DataFusionError::Internal(
-                                    "missing lakehouse context for Iceberg catalog commit"
-                                        .to_string(),
-                                ));
-                            }
-                        };
-                        let catalog_outcome = match Self::try_commit_to_catalog(
-                            &context,
-                            catalog_table,
-                            lakehouse_table,
-                            requirements,
-                            updates,
-                            &mut statement,
-                        )
-                        .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(error) if is_commit_state_unknown(&error) => {
-                                if Self::committed(&context, catalog_table, &object_store, snapshot_id)
-                                    .await
-                                {
-                                    statement.keep_all();
-                                    return output_batch(commit_info.row_count, true, None);
-                                }
-                                return Err(error);
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        match catalog_outcome {
-                            CatalogCommitOutcome::Committed(committed) => {
-                                if let Some(metadata_location) = committed.metadata_location() {
-                                    log::debug!(
-                                        "Iceberg catalog commit returned metadata-location={metadata_location}"
-                                    );
-                                }
-                                if committed.payload().is_some() {
-                                    log::trace!("Iceberg catalog commit returned a payload");
-                                }
-                                prepared_snapshot.commit_succeeded(&mut statement).await;
-                                return output_batch(commit_info.row_count, true, None);
-                            }
-                            CatalogCommitOutcome::NotSupported => {
-                                statement.publication_did_not_happen();
-                                prepared_snapshot.cleanup(&mut statement).await;
-                                if matches!(
-                                    catalog_commit_mode,
-                                    IcebergCatalogCommitMode::CompatibilityCatalogCommit
-                                ) {
-                                    catalog_fallback_table = Some(catalog_table);
-                                } else {
-                                    return Err(DataFusionError::Plan(
-                                        "Iceberg catalog commit is not supported by the resolved catalog authority"
-                                            .to_string(),
-                                    ));
-                                }
-                            }
-                            CatalogCommitOutcome::Conflict => {
-                                // A catalog can refuse a resend whose first request took
-                                // effect: the attempt's files are deleted only once the table
-                                // is known not to have its snapshot. Otherwise they stay, and
-                                // the next attempt's read of the table tells.
-                                let outcome_unknown = match Self::commit_outcome(
-                                    &context,
-                                    catalog_table,
-                                    &object_store,
-                                    snapshot_id,
-                                )
-                                .await
-                                {
-                                    Some(true) => {
-                                        statement.keep_all();
-                                        return output_batch(commit_info.row_count, true, None);
-                                    }
-                                    Some(false) => {
-                                        statement.publication_did_not_happen();
-                                        prepared_snapshot.cleanup(&mut statement).await;
-                                        false
-                                    }
-                                    None => true,
-                                };
-                                drop(turn);
-                                if !attempts.retry().await {
-                                    return Err(if outcome_unknown {
-                                        commit_state_unknown_error(
-                                            "the catalog refused the commit",
-                                            None,
-                                        )
-                                    } else {
-                                        commit_conflict_error(attempts, output)
-                                    });
-                                }
-                                last_outcome_unknown = outcome_unknown;
-                                continue;
-                            }
-                        }
-                    }
-
-                    let persist_strategy = if catalog_fallback_table.is_some() {
-                        PersistStrategy::NewUuidVersion
-                    } else {
-                        PersistStrategy::NewVersion
-                    };
-                    let previous_metadata_file = catalog_fallback_table
-                        .is_some()
-                        .then_some(catalog_metadata_location.as_deref())
-                        .flatten();
-                    let bootstrap_result = bootstrap_first_snapshot(
-                        &table_url,
-                        &store_ctx,
-                        &commit_info,
-                        Arc::unwrap_or_clone(table_meta),
-                        &latest_meta,
-                        previous_metadata_file,
-                        persist_strategy,
-                        &mut statement,
-                    )
-                    .await?;
-                    if let (Some(catalog_table), Some(previous_metadata_location)) =
-                        (catalog_fallback_table, catalog_metadata_location.as_deref())
-                    {
-                        let new_metadata_location = Self::table_metadata_location(
-                            &table_url,
-                            &bootstrap_result.metadata_file,
-                        )?;
-                        Self::remember_metadata(
-                            &context,
-                            &new_metadata_location,
-                            &bootstrap_result.metadata_json,
-                        );
-                        match Self::update_catalog_metadata_location(
-                            &context,
-                            catalog_table,
-                            &commit_info.table_properties,
-                            Some(previous_metadata_location),
-                            &new_metadata_location,
-                            &mut statement,
-                        )
-                        .await
-                        {
-                            Ok(()) => statement.committed(&bootstrap_result.kept).await,
-                            Err(error)
-                                if is_catalog_conflict(&error) || is_commit_state_unknown(&error) =>
-                            {
-                                let conflict = is_catalog_conflict(&error);
-                                if conflict {
-                                    log::warn!(
-                                        "Iceberg metadata location update conflict: {error}"
-                                    );
-                                }
-                                drop(turn);
-                                if conflict && attempts.retry().await {
-                                    // The swap may have taken effect. Resolve it on the next
-                                    // authoritative read, without an extra outcome lookup.
-                                    last_outcome_unknown = true;
-                                    continue;
-                                }
-                                return match Self::commit_outcome(
-                                    &context,
-                                    catalog_table,
-                                    &object_store,
-                                    snapshot_id,
-                                )
-                                .await
-                                {
-                                    Some(true) => {
-                                        statement.keep_all();
-                                        output_batch(commit_info.row_count, true, None)
-                                    }
-                                    Some(false) if is_catalog_conflict(&error) => {
-                                        Err(commit_conflict_error(attempts, output))
-                                    }
-                                    Some(false) => Err(error),
-                                    None => Err(commit_state_unknown_error(
-                                        "the catalog refused the metadata location update",
-                                        Some(&error),
-                                    )),
-                                };
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    } else if let Some(catalog_table) = catalog_registered_metadata_table {
-                        let new_metadata_location = Self::table_metadata_location(
-                            &table_url,
-                            &bootstrap_result.metadata_file,
-                        )?;
-                        Self::remember_metadata(
-                            &context,
-                            &new_metadata_location,
-                            &bootstrap_result.metadata_json,
-                        );
-                        Self::record_registered_metadata_location(
-                            &context,
-                            catalog_table,
-                            &commit_info.table_properties,
-                            catalog_recorded_metadata_location.as_deref(),
-                            &new_metadata_location,
-                            statement.publish_deadline(),
-                        )
-                        .await;
-                    }
-
-                    return output_batch(commit_info.row_count, true, None);
-                }
-
-                let snapshot = maybe_snapshot.ok_or_else(|| {
-                    DataFusionError::Plan("No current snapshot in table metadata".to_string())
-                })?;
 
                 let current_version = metadata_file_version_from_path(&latest_meta).unwrap_or(0);
                 let next_version = current_version + 1;
@@ -1966,7 +1727,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 // Build transaction and action based on the snapshot update algorithm.
                 let tx = Transaction::new(
                     table_url.to_string(),
-                    snapshot,
+                    parent,
                     table_meta.last_sequence_number,
                 );
                 let manifest_meta = tx.default_manifest_metadata(
@@ -2110,8 +1871,10 @@ impl ExecutionPlan for IcebergCommitExec {
                             ));
                         }
                         CatalogCommitOutcome::Conflict => {
-                            // As for the first snapshot: the attempt's files are deleted only
-                            // once the table is known not to have its snapshot.
+                            // A catalog can refuse a resend whose first request took
+                            // effect: the attempt's files are deleted only once the table is
+                            // known not to have its snapshot. Otherwise they stay, and the
+                            // next attempt's read of the table tells.
                             let outcome_unknown = match Self::commit_outcome(
                                 &context,
                                 catalog_table,

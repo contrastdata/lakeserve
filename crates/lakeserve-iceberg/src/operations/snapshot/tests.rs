@@ -424,7 +424,7 @@ async fn check_commit_cache(
         file.referenced_data_file = None;
         file
     };
-    let commit = |transaction: Transaction, path: &'static str, bootstrap: bool| {
+    let commit = |transaction: Transaction, path: &'static str| {
         let (store_ctx, metadata, partition_spec, cache) = (
             store_ctx.clone(),
             metadata.clone(),
@@ -439,7 +439,6 @@ async fn check_commit_cache(
                 Some(store_ctx),
                 Some(metadata),
             )
-            .with_bootstrap(bootstrap)
             .with_partition_specs(vec![partition_spec])
             .prepare(SnapshotUpdateKind::FastAppend, &mut statement)
             .await
@@ -457,17 +456,9 @@ async fn check_commit_cache(
             snapshot
         }
     };
-    let parent = SnapshotBuilder::new()
-        .with_snapshot_id(0)
-        .with_sequence_number(0)
-        .with_manifest_list(String::new())
-        .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
-        .build()
-        .expect("parent snapshot");
     let first = commit(
-        Transaction::new(table_url.to_string(), parent, 0),
+        Transaction::new(table_url.to_string(), None, 0),
         "first.parquet",
-        true,
     )
     .await;
 
@@ -498,9 +489,8 @@ async fn check_commit_cache(
         .await
         .expect("deleted manifest list");
     let second = commit(
-        Transaction::new(table_url.to_string(), first, 1),
+        Transaction::new(table_url.to_string(), Some(first), 1),
         "second.parquet",
-        false,
     )
     .await;
     let second_list = crate::io::load_manifest_list_with_version(
@@ -626,7 +616,7 @@ async fn partition_replacement_preserves_other_blobs_in_shared_puffin_file() {
         .with_summary(crate::spec::snapshots::Summary::new(Operation::Overwrite))
         .build()
         .expect("snapshot");
-    let transaction = Transaction::new(table_url.to_string(), snapshot, 1);
+    let transaction = Transaction::new(table_url.to_string(), Some(snapshot), 1);
     let producer = SnapshotProducer::new(
         &transaction,
         vec![],
@@ -692,7 +682,7 @@ fn targeted_rewrite_rejects_a_removal_path_missing_from_parent() {
             .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
             .build()
             .expect("parent snapshot");
-        let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 1);
+        let transaction = Transaction::new(table_url.to_string(), Some(parent_snapshot), 1);
         let error = SnapshotProducer::new(&transaction, vec![], Some(store_ctx), None)
             .with_removed_data_file_paths(vec!["data/missing.parquet".to_string()])
             .commit(SnapshotUpdateKind::CopyOnWrite)
@@ -800,7 +790,7 @@ fn targeted_rewrite_marks_removed_files_and_reuses_unaffected_manifests() {
             .expect("parent snapshot");
         let transaction = Transaction::new(
             table_url.to_string(),
-            parent_snapshot,
+            Some(parent_snapshot),
             parent_sequence_number,
         );
         let action_commit = SnapshotProducer::new(
@@ -939,17 +929,9 @@ fn snapshot_commit_rejects_position_deletes_after_format_v3_upgrade() {
             FormatVersion::V3,
             ManifestContentType::Data,
         );
-        let parent_snapshot = SnapshotBuilder::new()
-            .with_snapshot_id(0)
-            .with_sequence_number(0)
-            .with_manifest_list(String::new())
-            .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
-            .build()
-            .expect("parent snapshot");
-        let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 0);
+        let transaction = Transaction::new(table_url.to_string(), None, 0);
 
         let result = SnapshotProducer::new(&transaction, vec![], Some(store_ctx), Some(metadata))
-            .with_bootstrap(true)
             .with_added_delete_files(vec![delete_file("delete.parquet", 0)])
             .with_partition_specs(vec![partition_spec])
             .commit(SnapshotUpdateKind::RowDelta)
@@ -992,18 +974,10 @@ async fn a_committed_merge_keeps_its_combined_vector_and_removes_unused_inputs()
         FormatVersion::V3,
         ManifestContentType::Data,
     );
-    let parent = SnapshotBuilder::new()
-        .with_snapshot_id(1)
-        .with_sequence_number(1)
-        .with_manifest_list(String::new())
-        .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
-        .build()
-        .expect("parent");
-    let transaction = Transaction::new(url.to_string(), parent, 0);
+    let transaction = Transaction::new(url.to_string(), None, 0);
     let mut statement = CommitStatement::new(2);
     statement.wrote(&store, &inputs);
     let prepared = SnapshotProducer::new(&transaction, vec![], Some(store.clone()), Some(metadata))
-        .with_bootstrap(true)
         .with_added_delete_files(inputs.clone())
         .with_partition_specs(vec![spec])
         .prepare(SnapshotUpdateKind::RowDelta, &mut statement)
@@ -1046,14 +1020,7 @@ fn snapshot_producer_removes_manifests_when_manifest_list_write_fails() {
             FormatVersion::V2,
             ManifestContentType::Data,
         );
-        let parent_snapshot = SnapshotBuilder::new()
-            .with_snapshot_id(0)
-            .with_sequence_number(0)
-            .with_manifest_list(String::new())
-            .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
-            .build()
-            .expect("parent snapshot");
-        let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 0);
+        let transaction = Transaction::new(table_url.to_string(), None, 0);
         let mut data_file = delete_file("data.parquet", 0);
         data_file.content = DataContentType::Data;
         data_file.referenced_data_file = None;
@@ -1065,7 +1032,6 @@ fn snapshot_producer_removes_manifests_when_manifest_list_write_fails() {
             Some(store_ctx),
             Some(metadata),
         )
-        .with_bootstrap(true)
         .with_partition_specs(vec![partition_spec])
         .prepare(SnapshotUpdateKind::FastAppend, &mut statement)
         .await
@@ -1104,14 +1070,7 @@ fn a_failed_attempt_keeps_its_manifests_for_the_next_and_a_failed_statement_remo
             FormatVersion::V2,
             ManifestContentType::Data,
         );
-        let parent_snapshot = SnapshotBuilder::new()
-            .with_snapshot_id(0)
-            .with_sequence_number(0)
-            .with_manifest_list(String::new())
-            .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
-            .build()
-            .expect("parent snapshot");
-        let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 0);
+        let transaction = Transaction::new(table_url.to_string(), None, 0);
         let mut data_file = delete_file("data.parquet", 0);
         data_file.content = DataContentType::Data;
         data_file.referenced_data_file = None;
@@ -1122,7 +1081,6 @@ fn a_failed_attempt_keeps_its_manifests_for_the_next_and_a_failed_statement_remo
                 Some(store_ctx.clone()),
                 Some(metadata.clone()),
             )
-            .with_bootstrap(true)
             .with_partition_specs(vec![partition_spec.clone()])
         };
         let objects = || async {
@@ -1246,14 +1204,7 @@ fn snapshot_commit_uses_data_files_historical_partition_spec() {
             FormatVersion::V2,
             ManifestContentType::Data,
         );
-        let parent_snapshot = SnapshotBuilder::new()
-            .with_snapshot_id(0)
-            .with_sequence_number(0)
-            .with_manifest_list(String::new())
-            .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
-            .build()
-            .expect("parent snapshot");
-        let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 0);
+        let transaction = Transaction::new(table_url.to_string(), None, 0);
         let mut added_data_file = delete_file("data.parquet", historical_spec.spec_id());
         added_data_file.content = DataContentType::Data;
         added_data_file.referenced_data_file = None;
@@ -1264,7 +1215,6 @@ fn snapshot_commit_uses_data_files_historical_partition_spec() {
             Some(store_ctx.clone()),
             Some(metadata),
         )
-        .with_bootstrap(true)
         .with_partition_specs(vec![historical_spec, current_spec])
         .commit(SnapshotUpdateKind::RowDelta)
         .await
@@ -1358,7 +1308,7 @@ fn snapshot_producer_writes_historical_delete_manifests_and_table_sequence() {
             )
             .build()
             .expect("parent snapshot");
-        let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 11);
+        let transaction = Transaction::new(table_url.to_string(), Some(parent_snapshot), 11);
         let mut historical_delete = delete_file("delete-1.parquet", 1);
         historical_delete.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(42)))];
         let action_commit = SnapshotProducer::new(
@@ -1440,7 +1390,7 @@ fn carried_delete_files_are_removed_by_name() {
         .with_summary(crate::spec::snapshots::Summary::new(Operation::Overwrite))
         .build()
         .expect("snapshot");
-    let transaction = Transaction::new("file:///table/".to_string(), snapshot, 1);
+    let transaction = Transaction::new("file:///table/".to_string(), Some(snapshot), 1);
     let producer = SnapshotProducer::new(&transaction, vec![], None, None)
         .with_removed_delete_files(vec![delete_file("delete/partition.parquet", 0)])
         .with_replaced_delete_file_paths(vec!["delete/carried.parquet".to_string()]);
@@ -1476,7 +1426,7 @@ fn main_after_append(base_main: Option<SnapshotReference>) -> Result<SnapshotRef
             .with_summary(crate::spec::snapshots::Summary::new(Operation::Append))
             .build()
             .expect("parent snapshot");
-        let transaction = Transaction::new(table_url.to_string(), parent_snapshot, 1);
+        let transaction = Transaction::new(table_url.to_string(), Some(parent_snapshot), 1);
         let action_commit = SnapshotProducer::new(
             &transaction,
             vec![data_file("data/added.parquet", 1)],

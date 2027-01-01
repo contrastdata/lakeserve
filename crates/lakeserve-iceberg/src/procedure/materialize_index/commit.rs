@@ -328,7 +328,7 @@ impl<'a> Changes<'a> {
         let parent_id = parent.snapshot_id();
         let sequence_number = Transaction::new(
             url.to_string(),
-            parent.clone(),
+            Some(parent.clone()),
             metadata.last_sequence_number,
         )
         .next_sequence_number(version)
