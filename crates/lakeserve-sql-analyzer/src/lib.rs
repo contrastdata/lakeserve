@@ -10,6 +10,7 @@ mod nesting;
 mod parse_checks;
 pub mod parser;
 pub mod query;
+pub mod schema_text;
 pub mod statement;
 mod value;
 pub mod variables;

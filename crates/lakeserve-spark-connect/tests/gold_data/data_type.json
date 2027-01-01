@@ -549,7 +549,7 @@
       "input": "it is not a data type",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'is'. SQLSTATE: 42601 (line 1, pos 3)\n\n== SQL ==\nit is not a data type\n---^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near 'is'. SQLSTATE: 42601 (line 1, pos 10): expected ':', or data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'is'. SQLSTATE: 42601 (line 1, pos 10): expected ':', or data type"
       }
     },
     {
@@ -711,14 +711,14 @@
       "input": "struct<x+y: int, 1.1:timestamp>",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near '<'. SQLSTATE: 42601 (line 1, pos 6)\n\n== SQL ==\nstruct<x+y: int, 1.1:timestamp>\n------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '<'. SQLSTATE: 42601 (line 1, pos 13): expected ':', or data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<'. SQLSTATE: 42601 (line 1, pos 13): expected ':', or data type"
       }
     },
     {
       "input": "struct<x: int",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near '<'. SQLSTATE: 42601 (line 1, pos 6)\n\n== SQL ==\nstruct<x: int\n------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '<'. SQLSTATE: 42601 (line 1, pos 13): expected ':', or data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<'. SQLSTATE: 42601 (line 1, pos 13): expected ':', or data type"
       }
     },
     {
@@ -749,14 +749,14 @@
       "input": "time(0) WITH TIME ZONE",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'WITH'. SQLSTATE: 42601 (line 1, pos 8)\n\n== SQL ==\ntime(0) WITH TIME ZONE\n--------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '('. SQLSTATE: 42601 (line 1, pos 11): expected ':', or data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near '('. SQLSTATE: 42601 (line 1, pos 11): expected ':', or data type"
       }
     },
     {
       "input": "time(0) WITHOUT TIMEZONE",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'WITHOUT'. SQLSTATE: 42601 (line 1, pos 8)\n\n== SQL ==\ntime(0) WITHOUT TIMEZONE\n--------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '('. SQLSTATE: 42601 (line 1, pos 11): expected ':', or data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near '('. SQLSTATE: 42601 (line 1, pos 11): expected ':', or data type"
       }
     },
     {
@@ -809,7 +809,7 @@
       "input": "timestamp WITHOUT TIMEZONE",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'WITHOUT'. SQLSTATE: 42601 (line 1, pos 10)\n\n== SQL ==\ntimestamp WITHOUT TIMEZONE\n----------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near 'WITHOUT'. SQLSTATE: 42601 (line 1, pos 17): expected ':', or data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'WITHOUT'. SQLSTATE: 42601 (line 1, pos 17): expected ':', or data type"
       }
     },
     {
@@ -866,14 +866,14 @@
       "input": "unknown",
       "exception": "\n[UNSUPPORTED_DATATYPE] Unsupported data type \"UNKNOWN\". SQLSTATE: 0A000 (line 1, pos 0)\n\n== SQL ==\nunknown\n^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '>'. SQLSTATE: 42601 (line 1, pos 14): expected ':', or data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near '>'. SQLSTATE: 42601 (line 1, pos 14): expected ':', or data type"
       }
     },
     {
       "input": "unknown(1,2,3)",
       "exception": "\n[UNSUPPORTED_DATATYPE] Unsupported data type \"UNKNOWN(1,2,3)\". SQLSTATE: 0A000 (line 1, pos 0)\n\n== SQL ==\nunknown(1,2,3)\n^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '('. SQLSTATE: 42601 (line 1, pos 14): expected ':', or data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near '('. SQLSTATE: 42601 (line 1, pos 14): expected ':', or data type"
       }
     },
     {

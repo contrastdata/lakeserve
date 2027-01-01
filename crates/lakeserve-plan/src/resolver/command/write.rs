@@ -1715,7 +1715,11 @@ impl PlanResolver<'_> {
         Ok(found)
     }
 
-    fn make_nullable_if_needed(expr: Expr, field: &Field, schema: &DFSchema) -> PlanResult<Expr> {
+    pub(super) fn make_nullable_if_needed(
+        expr: Expr,
+        field: &Field,
+        schema: &DFSchema,
+    ) -> PlanResult<Expr> {
         if field.is_nullable() && !expr.nullable(schema)? {
             let null = lit(ScalarValue::try_from(field.data_type())?);
             Ok(when(lit(true), expr).otherwise(null)?)

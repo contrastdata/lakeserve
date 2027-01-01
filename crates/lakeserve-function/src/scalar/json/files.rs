@@ -11,7 +11,7 @@ use crate::scalar::json::json_reader::{Scanner, Syntax, read_rows};
 use crate::scalar::text_columns::rows_to_batch;
 use crate::scalar::text_files::TextTypes;
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_ddl_schema,
+    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_schema,
 };
 
 /// The options that a read of JSON files sets. It is what workers receive.
@@ -147,7 +147,7 @@ impl JsonFileSchema {
         let Some(ddl) = rows.ddl(&self.options) else {
             return Ok(Fields::empty());
         };
-        match parse_ddl_schema(&ddl, &self.session_timezone, SchemaReader::Json)? {
+        match parse_schema(&ddl, &self.session_timezone, SchemaReader::Json)? {
             DataType::Struct(fields) => Ok(fields),
             other => internal_err!("the rows of JSON files are of the type {other}"),
         }
@@ -215,7 +215,7 @@ mod tests {
     }
 
     fn rows(options: &[(&str, &str)], schema: &str, texts: &[&str]) -> Result<Vec<String>> {
-        let DataType::Struct(fields) = parse_ddl_schema(schema, "UTC", SchemaReader::Json)? else {
+        let DataType::Struct(fields) = parse_schema(schema, "UTC", SchemaReader::Json)? else {
             return internal_err!("{schema}");
         };
         let texts = StringArray::from_iter_values(texts);

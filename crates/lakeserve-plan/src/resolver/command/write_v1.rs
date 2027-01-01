@@ -35,6 +35,16 @@ impl PlanResolver<'_> {
             }
         });
 
+        let has_path = options
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("path"));
+        if has_path && matches!(save_type, SaveType::Path(_)) {
+            return Err(PlanError::analysis(
+                "There is a 'path' option set and save() is called with a path parameter. Either \
+                 remove the path option, or call save() without the parameter.",
+            ));
+        }
+
         let input = self.resolve_write_input(*input, state).await?;
         let clustering_columns = self.resolve_write_cluster_by_columns(clustering_columns)?;
 

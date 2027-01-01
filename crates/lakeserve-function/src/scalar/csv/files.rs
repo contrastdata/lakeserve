@@ -14,7 +14,7 @@ use crate::scalar::csv::options::{CsvFunction, validate_options};
 use crate::scalar::text_columns::{Column, rows_to_batch};
 use crate::scalar::text_files::TextTypes;
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_ddl_schema,
+    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_schema,
 };
 
 /// The options that a read of CSV files sets. It is what workers receive.
@@ -405,7 +405,7 @@ impl CsvFileSchema {
             }
         }
         let fields = self.names.iter().zip(merged).map(|(name, t)| {
-            let t = parse_ddl_schema(&t.ddl(), &self.session_timezone, SchemaReader::Csv)?;
+            let t = parse_schema(&t.ddl(), &self.session_timezone, SchemaReader::Csv)?;
             Ok(Field::new(name, t, true))
         });
         fields.collect()

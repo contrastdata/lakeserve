@@ -13,12 +13,12 @@ use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTy
 use lakeserve_plan::explain::{ExplainOptions, explain_string};
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::resolver::plan::NamedPlan;
+use lakeserve_sql_analyzer::schema_text::{parse_json_data_type, parse_schema};
 
 use crate::config::SPARK_VERSION;
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
-use crate::proto::data_type::parse_spark_data_type;
-use crate::proto::data_type_json::parse_spark_json_data_type;
-use crate::schema::{to_ddl_string, to_spark_schema, to_tree_string};
+use crate::proto::data_type::client_data_type;
+use crate::schema::{to_spark_schema, to_tree_string};
 use crate::session::SparkSession;
 use crate::spark::connect as sc;
 use crate::spark::connect::analyze_plan_request::explain::ExplainMode;
@@ -194,12 +194,16 @@ pub(crate) async fn handle_analyze_ddl_parse(
     ctx: &SessionContext,
     request: DdlParseRequest,
 ) -> SparkResult<DdlParseResponse> {
-    let data_type = parse_spark_data_type(request.ddl_string.as_str())?;
+    let data_type = match request.ddl_string.trim() {
+        "" => spec::DataType::Struct {
+            fields: spec::Fields::empty(),
+        },
+        text => parse_schema(text)?,
+    };
     let spark = ctx.extension::<SparkSession>()?;
     let resolver = PlanResolver::new(ctx, spark.plan_config()?);
-    let data_type = resolver.resolve_data_type_for_plan(&data_type)?;
     Ok(DdlParseResponse {
-        parsed: Some(data_type.try_into()?),
+        parsed: Some(client_data_type(&data_type, &resolver)?),
     })
 }
 
@@ -207,8 +211,7 @@ pub(crate) async fn handle_analyze_json_to_ddl(
     _ctx: &SessionContext,
     request: JsonToDdlRequest,
 ) -> SparkResult<JsonToDdlResponse> {
-    let data_type = parse_spark_json_data_type(&request.json_string)?;
-    let ddl_string = to_ddl_string(&data_type)?;
+    let ddl_string = parse_json_data_type(&request.json_string)?.to_ddl();
     Ok(JsonToDdlResponse { ddl_string })
 }
 
@@ -483,8 +486,8 @@ mod tests {
             assert!(!text.contains("Udt("), "{text}");
             assert!(!text.contains(PICKLE), "{text}");
             assert_eq!(
-                to_ddl_string(&schema)?,
-                "top BIGINT, nested STRUCT<point: BIGINT>"
+                spec::DataType::try_from(schema)?.to_ddl(),
+                "top BIGINT,nested STRUCT<point: BIGINT>"
             );
         }
         std::fs::remove_dir_all(&dir)?;

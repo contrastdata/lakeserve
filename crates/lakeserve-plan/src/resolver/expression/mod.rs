@@ -42,6 +42,7 @@ pub(crate) use ordering::{
     check_distinct_columns, check_distribution_key, check_grouping_key, check_order, type_name,
 };
 pub(crate) use predicate::coerce_comparison_predicate;
+pub(super) use unresolved::unresolved_field;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct NamedExpr {

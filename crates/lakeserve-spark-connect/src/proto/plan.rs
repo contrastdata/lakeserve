@@ -7,9 +7,10 @@ use lakeserve_sql_analyzer::expression::{from_ast_expression, from_ast_object_na
 use lakeserve_sql_analyzer::parser::{
     parse_expression, parse_object_name, rewrite_positional_parameter_markers,
 };
+use lakeserve_sql_analyzer::schema_text::parse_schema;
 
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
-use crate::proto::data_type::{DEFAULT_FIELD_NAME, parse_spark_data_type};
+use crate::proto::data_type::DEFAULT_FIELD_NAME;
 use crate::proto::expression::udf_kind;
 use crate::proto::statement::parse_plan;
 use crate::spark::connect as sc;
@@ -249,7 +250,7 @@ impl RelationNode {
                                 if s.is_empty() {
                                     None
                                 } else {
-                                    Some(parse_spark_data_type(s.as_str()))
+                                    Some(parse_schema(&s))
                                 }
                             })
                             .transpose()?
@@ -608,7 +609,7 @@ impl RelationNode {
                         if s.is_empty() {
                             None
                         } else {
-                            Some(parse_spark_data_type(s.as_str()))
+                            Some(parse_schema(&s))
                         }
                     })
                     .transpose()?

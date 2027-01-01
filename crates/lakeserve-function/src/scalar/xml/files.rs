@@ -10,7 +10,7 @@ use datafusion_common::{Result, internal_err, not_impl_err, plan_err};
 use crate::scalar::text_columns::rows_to_batch;
 use crate::scalar::text_files::TextTypes;
 use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_ddl_schema,
+    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_schema,
 };
 use crate::scalar::xml::from_xml::check_schema;
 use crate::scalar::xml::infer::{InferOptions, Inference, formats, infer_rows, merge};
@@ -176,7 +176,7 @@ impl XmlFileSchema {
         let Some(ddl) = row.ddl(false) else {
             return Ok(Fields::empty());
         };
-        match parse_ddl_schema(&ddl, &self.session_timezone, SchemaReader::Xml)? {
+        match parse_schema(&ddl, &self.session_timezone, SchemaReader::Xml)? {
             DataType::Struct(fields) => Ok(fields),
             other => internal_err!("the rows of XML files are of the type {other}"),
         }

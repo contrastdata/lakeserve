@@ -1,5 +1,5 @@
-//! Spark's store assignment: which types a write accepts for a table column, and how it converts
-//! the written values.
+//! Spark's store assignment: which types a write accepts for a table column, or `DataFrame.to` for
+//! a schema, and how the values are converted.
 
 use std::sync::Arc;
 
@@ -22,6 +22,7 @@ use lakeserve_function::scalar::struct_function::StructFunction;
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::unresolved_field;
 
 mod types;
 pub(super) use types::store_assignment_compatible;
@@ -40,6 +41,54 @@ pub(super) enum FieldMatch {
     Name,
 }
 
+/// What values are converted for.
+#[derive(Debug, Clone, Copy)]
+enum Assignment<'a> {
+    /// The columns of a table, under the session's store assignment policy.
+    Table { name: &'a str, fields: FieldMatch },
+    /// The columns of a schema. Fields are matched by name: those that the values lack are NULL,
+    /// and those that the schema lacks are left out.
+    Schema,
+}
+
+impl Assignment<'_> {
+    /// The error of a field at `path` whose name more than one field of the values has.
+    fn ambiguous(&self, path: &[String], matches: usize) -> PlanError {
+        match self {
+            Assignment::Table { name, .. } => incompatible(
+                name,
+                "AMBIGUOUS_COLUMN_NAME",
+                format!(
+                    "Ambiguous column name {} in the input data.",
+                    quote_path(path)
+                ),
+            ),
+            Assignment::Schema => PlanError::condition(
+                "AMBIGUOUS_COLUMN_OR_FIELD",
+                &[("name", &quote_path(path)), ("n", &matches.to_string())],
+            ),
+        }
+    }
+
+    /// The error of a field that the fields of the values at `path`, `source`, lack.
+    fn missing(&self, field: &str, path: &[String], source: &Fields) -> PlanError {
+        match self {
+            Assignment::Table { name, .. } => incompatible(
+                name,
+                "CANNOT_FIND_DATA",
+                format!(
+                    "Cannot find data for the output column {}.",
+                    quote_path(&[path, &[field.to_string()]].concat())
+                ),
+            ),
+            Assignment::Schema => {
+                let names = source.iter().map(|field| vec![field.name().clone()]);
+                unresolved_field(field, path, names.collect())
+            }
+        }
+    }
+}
+
 impl PlanResolver<'_> {
     /// Converts a value written to the column `column` of `table` as Spark's table output
     /// resolution does under the session's store assignment policy.
@@ -51,28 +100,66 @@ impl PlanResolver<'_> {
         table: &str,
         schema: &DFSchemaRef,
     ) -> PlanResult<Expr> {
-        self.assign_field(
-            expr,
-            column,
+        let to = Assignment::Table {
+            name: table,
             fields,
-            table,
-            schema,
-            &[column.name().clone()],
-        )
+        };
+        let path = [column.name().clone()];
+        let source = expr.to_field(schema)?.1;
+        if self.config.store_assignment_policy != StoreAssignmentPolicy::Legacy
+            && source.data_type() != column.data_type()
+            && !(is_variant_storage_type(source.data_type())
+                && is_variant_storage_type(column.data_type()))
+        {
+            self.check_store_assignment(&source, column, to, &path)?;
+        }
+        self.assign_field(expr, column, to, schema, &path)
+    }
+
+    /// The column of `source` for each field of `target`, as `DataFrame.to` finds them by name.
+    /// It is `None` for a field to be NULL.
+    pub(in crate::resolver) fn match_schema(
+        &self,
+        source: &Fields,
+        target: &Fields,
+    ) -> PlanResult<Vec<Option<usize>>> {
+        let pairs = self.match_struct_fields(source, target, Assignment::Schema, &[])?;
+        let columns = pairs.into_iter().map(|(from, to)| {
+            let Some(from) = from else {
+                return Ok(None);
+            };
+            self.check_store_assignment(from, to, Assignment::Schema, &[from.name().clone()])?;
+            Ok(source.iter().position(|field| std::ptr::eq(field, from)))
+        });
+        columns.collect()
+    }
+
+    /// Converts a value to a field of a schema that [`Self::match_schema`] accepts for it.
+    pub(in crate::resolver) fn assign_to_schema(
+        &self,
+        expr: Expr,
+        field: &Field,
+        schema: &DFSchemaRef,
+    ) -> PlanResult<Expr> {
+        let path = [field.name().clone()];
+        let value = self.assign_field(expr, field, Assignment::Schema, schema, &path)?;
+        Self::make_nullable_if_needed(value, field, schema)
     }
 
     fn assign_field(
         &self,
         expr: Expr,
         column: &Field,
-        fields: FieldMatch,
-        table: &str,
+        to: Assignment,
         schema: &DFSchemaRef,
         path: &[String],
     ) -> PlanResult<Expr> {
         let source = expr.get_type(schema)?;
         let target = column.data_type();
-        let policy = self.config.store_assignment_policy;
+        let policy = match to {
+            Assignment::Table { .. } => self.config.store_assignment_policy,
+            Assignment::Schema => StoreAssignmentPolicy::Ansi,
+        };
         let value = if source == *target {
             expr.clone()
         } else if is_variant_storage_type(&source) && is_variant_storage_type(target) {
@@ -80,10 +167,10 @@ impl PlanResolver<'_> {
         } else if policy == StoreAssignmentPolicy::Legacy {
             self.cast_value(expr.clone(), column, SparkCastMode::Legacy, schema)?
         } else {
-            self.check_store_assignment(&source, target, fields, table, path)?;
             if is_nested_type(&source) && is_nested_type(target) {
-                self.assign_nested(expr.clone(), column, fields, table, schema, path)?
-            } else if policy == StoreAssignmentPolicy::Ansi
+                self.assign_nested(expr.clone(), column, to, schema, path)?
+            } else if matches!(to, Assignment::Table { .. })
+                && policy == StoreAssignmentPolicy::Ansi
                 && is_numeric_type(&source)
                 && is_numeric_type(target)
                 && !strict_store_assignment_compatible(&source, target)
@@ -106,7 +193,8 @@ impl PlanResolver<'_> {
                 self.cast_value(expr.clone(), column, SparkCastMode::Fail, schema)?
             }
         };
-        if column.is_nullable() || !value.nullable(schema)? {
+        // The NULLs of a value are an error of its type when it is converted to a schema.
+        if column.is_nullable() || matches!(to, Assignment::Schema) || !value.nullable(schema)? {
             return Ok(value);
         }
         let message = format!(
@@ -120,8 +208,7 @@ impl PlanResolver<'_> {
         &self,
         expr: Expr,
         column: &Field,
-        fields: FieldMatch,
-        table: &str,
+        to: Assignment,
         schema: &DFSchemaRef,
         path: &[String],
     ) -> PlanResult<Expr> {
@@ -130,7 +217,7 @@ impl PlanResolver<'_> {
         let child = |name: &str| [path, &[name.to_string()]].concat();
         let value = if let (DataType::Struct(source), DataType::Struct(target)) = (&source, target)
         {
-            let pairs = self.match_struct_fields(source, target, fields, table, path)?;
+            let pairs = self.match_struct_fields(source, target, to, path)?;
             let unique_fields = source
                 .iter()
                 .enumerate()
@@ -148,20 +235,17 @@ impl PlanResolver<'_> {
             let values = pairs
                 .into_iter()
                 .map(|(source_field, target_field)| {
+                    let Some(source_field) = source_field else {
+                        let null = ScalarValue::try_new_null(target_field.data_type())?;
+                        return Ok(lit(null));
+                    };
                     let index = source
                         .iter()
                         .position(|field| std::ptr::eq(field, source_field))
                         .ok_or_else(|| PlanError::internal("missing store assignment field"))?;
                     let value = get_field()
                         .call(vec![renamed.clone(), lit(format!("__store_field_{index}"))]);
-                    self.assign_field(
-                        value,
-                        target_field,
-                        fields,
-                        table,
-                        schema,
-                        &child(target_field.name()),
-                    )
+                    self.assign_field(value, target_field, to, schema, &child(target_field.name()))
                 })
                 .collect::<PlanResult<Vec<_>>>()?;
             let names = target.iter().map(|field| field.name().clone()).collect();
@@ -171,6 +255,9 @@ impl PlanResolver<'_> {
             // nullable fields refuses.
             let value = ScalarUDF::from(SparkStructRename::new(column.data_type().clone()))
                 .call(vec![value]);
+            if matches!(to, Assignment::Schema) && !expr.nullable(schema)? {
+                return Ok(value);
+            }
             when(
                 expr.clone().is_null(),
                 lit(ScalarValue::try_new_null(column.data_type())?),
@@ -182,8 +269,7 @@ impl PlanResolver<'_> {
             let parameter = format!("__store_element_{}", path.len());
             let variable =
                 Expr::LambdaVariable(LambdaVariable::new(parameter.clone(), Some(source.clone())));
-            let body =
-                self.assign_field(variable, target, fields, table, schema, &child("element"))?;
+            let body = self.assign_field(variable, target, to, schema, &child("element"))?;
             let input = cast(expr.clone(), DataType::List(source.clone()));
             Expr::HigherOrderFunction(HigherOrderFunction::new(
                 Arc::new(HigherOrderUDF::new_from_impl(SparkArrayTransform::new())),
@@ -198,7 +284,7 @@ impl PlanResolver<'_> {
                 key_name.clone(),
                 Some(Arc::new(source_key.clone())),
             ));
-            let key = self.assign_field(key, target_key, fields, table, schema, &child("key"))?;
+            let key = self.assign_field(key, target_key, to, schema, &child("key"))?;
             let value = Expr::HigherOrderFunction(HigherOrderFunction::new(
                 Arc::new(HigherOrderUDF::new_from_impl(SparkTransformKeys::new(
                     false,
@@ -212,14 +298,7 @@ impl PlanResolver<'_> {
                 value_name.clone(),
                 Some(Arc::new(source_value.clone())),
             ));
-            let body = self.assign_field(
-                variable,
-                target_value,
-                fields,
-                table,
-                schema,
-                &child("value"),
-            )?;
+            let body = self.assign_field(variable, target_value, to, schema, &child("value"))?;
             Expr::HigherOrderFunction(HigherOrderFunction::new(
                 Arc::new(HigherOrderUDF::new_from_impl(SparkTransformValues::new())),
                 vec![
@@ -228,7 +307,7 @@ impl PlanResolver<'_> {
                 ],
             ))
         } else {
-            return Err(self.cannot_safely_cast(&source, target, table, path));
+            return Err(self.cannot_safely_cast(&source, target, to, path));
         };
         if matches!(target, DataType::Map(_, _)) {
             // The keys and values already hold the target types and were checked for nulls one
@@ -239,93 +318,93 @@ impl PlanResolver<'_> {
         Ok(cast(value, target.clone()))
     }
 
-    /// Checks that a value of type `source` can be stored in a field of type `target` at `path`.
+    /// Checks that a value of the type of `source` can be stored in the field `target` at `path`.
     fn check_store_assignment(
         &self,
-        source: &DataType,
-        target: &DataType,
-        fields: FieldMatch,
-        table: &str,
+        source: &Field,
+        target: &Field,
+        to: Assignment,
         path: &[String],
     ) -> PlanResult<()> {
         let child = |name: &str| [path, &[name.to_string()]].concat();
-        if let DataType::Dictionary(_, source) = source {
-            return self.check_store_assignment(source, target, fields, table, path);
+        let lacks_null = |source: &Field, target: &Field| {
+            matches!(to, Assignment::Schema) && source.is_nullable() && !target.is_nullable()
+        };
+        let refused = |condition, name| {
+            let path = quote_path(path);
+            PlanError::condition(condition, &[(name, &path)])
+        };
+        if lacks_null(source, target) {
+            return Err(refused("NULLABLE_COLUMN_OR_FIELD", "name"));
         }
-        if let DataType::Dictionary(_, target) = target {
-            return self.check_store_assignment(source, target, fields, table, path);
-        }
+        let (source, target) = (plain_type(source), plain_type(target));
         if source == &DataType::Null {
             return Ok(());
         }
         if let (Some(source), Some(target)) =
             (list_element_field(source), list_element_field(target))
         {
-            return self.check_store_assignment(
-                source.data_type(),
-                target.data_type(),
-                fields,
-                table,
-                &child("element"),
-            );
+            if lacks_null(source, target) {
+                let condition = "NOT_NULL_CONSTRAINT_VIOLATION.ARRAY_ELEMENT";
+                return Err(refused(condition, "columnPath"));
+            }
+            return self.check_store_assignment(source, target, to, &child("element"));
         }
         if let (Some((source_key, source_value)), Some((target_key, target_value))) =
             (map_fields(source), map_fields(target))
         {
-            self.check_store_assignment(
-                source_key.data_type(),
-                target_key.data_type(),
-                fields,
-                table,
-                &child("key"),
-            )?;
-            return self.check_store_assignment(
-                source_value.data_type(),
-                target_value.data_type(),
-                fields,
-                table,
-                &child("value"),
-            );
+            if lacks_null(source_value, target_value) {
+                let condition = "NOT_NULL_CONSTRAINT_VIOLATION.MAP_VALUE";
+                return Err(refused(condition, "columnPath"));
+            }
+            self.check_store_assignment(source_key, target_key, to, &child("key"))?;
+            return self.check_store_assignment(source_value, target_value, to, &child("value"));
         }
         if let (DataType::Struct(source_fields), DataType::Struct(target_fields)) = (source, target)
         {
             for (source_field, target_field) in
-                self.match_struct_fields(source_fields, target_fields, fields, table, path)?
+                self.match_struct_fields(source_fields, target_fields, to, path)?
             {
-                self.check_store_assignment(
-                    source_field.data_type(),
-                    target_field.data_type(),
-                    fields,
-                    table,
-                    &child(target_field.name()),
-                )?;
+                let Some(source_field) = source_field else {
+                    continue;
+                };
+                let name = match to {
+                    Assignment::Table { .. } => target_field.name(),
+                    Assignment::Schema => source_field.name(),
+                };
+                self.check_store_assignment(source_field, target_field, to, &child(name))?;
             }
             return Ok(());
         }
+        let strict = matches!(to, Assignment::Table { .. })
+            && self.config.store_assignment_policy == StoreAssignmentPolicy::Strict;
         let compatible = !is_nested_type(source)
             && !is_nested_type(target)
-            && match self.config.store_assignment_policy {
-                StoreAssignmentPolicy::Strict => strict_store_assignment_compatible(source, target),
-                _ => ansi_store_assignment_compatible(source, target),
+            && match strict {
+                true => strict_store_assignment_compatible(source, target),
+                false => ansi_store_assignment_compatible(source, target),
             };
         if compatible {
             Ok(())
         } else {
-            Err(self.cannot_safely_cast(source, target, table, path))
+            Err(self.cannot_safely_cast(source, target, to, path))
         }
     }
 
-    /// Pairs the fields of a written struct with the table struct's fields they are stored in.
+    /// Pairs the fields of a written struct with the target struct's fields they are stored in.
     fn match_struct_fields<'a>(
         &self,
         source: &'a Fields,
         target: &'a Fields,
-        fields: FieldMatch,
-        table: &str,
+        to: Assignment,
         path: &[String],
-    ) -> PlanResult<Vec<(&'a FieldRef, &'a FieldRef)>> {
+    ) -> PlanResult<Vec<(Option<&'a FieldRef>, &'a FieldRef)>> {
         let names = |fields: &[FieldRef]| {
             quote_names(&fields.iter().map(|f| f.name().clone()).collect::<Vec<_>>())
+        };
+        let (table, fields) = match to {
+            Assignment::Table { name, fields } => (name, fields),
+            Assignment::Schema => return self.match_fields_by_name(source, target, to, path),
         };
         let extra_fields = |extra: &[FieldRef]| {
             incompatible(
@@ -340,18 +419,10 @@ impl PlanResolver<'_> {
         };
         match fields {
             FieldMatch::Position | FieldMatch::PositionInColumnList => {
-                if source.len() < target.len() && fields == FieldMatch::PositionInColumnList {
-                    let path = [path, &[target[source.len()].name().clone()]].concat();
-                    return Err(incompatible(
-                        table,
-                        "CANNOT_FIND_DATA",
-                        format!(
-                            "Cannot find data for the output column {}.",
-                            quote_path(&path)
-                        ),
-                    ));
-                }
                 if source.len() < target.len() {
+                    if fields == FieldMatch::PositionInColumnList {
+                        return Err(to.missing(target[source.len()].name(), path, source));
+                    }
                     return Err(incompatible(
                         table,
                         "STRUCT_MISSING_FIELDS",
@@ -365,49 +436,13 @@ impl PlanResolver<'_> {
                 if source.len() > target.len() {
                     return Err(extra_fields(&source[target.len()..]));
                 }
-                Ok(source.iter().zip(target.iter()).collect())
+                Ok(source.iter().map(Some).zip(target.iter()).collect())
             }
             FieldMatch::Name => {
-                let same_name = |a: &FieldRef, b: &FieldRef| {
-                    if self.config.case_sensitive {
-                        a.name() == b.name()
-                    } else {
-                        a.name().eq_ignore_ascii_case(b.name())
-                    }
-                };
-                let pairs = target
-                    .iter()
-                    .map(|target_field| {
-                        let mut matches = source
-                            .iter()
-                            .filter(|source_field| same_name(source_field, target_field));
-                        let source_field = matches.next().ok_or_else(|| {
-                            let path = [path, &[target_field.name().clone()]].concat();
-                            incompatible(
-                                table,
-                                "CANNOT_FIND_DATA",
-                                format!(
-                                    "Cannot find data for the output column {}.",
-                                    quote_path(&path)
-                                ),
-                            )
-                        })?;
-                        if matches.next().is_some() {
-                            return Err(incompatible(
-                                table,
-                                "AMBIGUOUS_COLUMN_NAME",
-                                format!(
-                                    "Ambiguous column name {} in the input data.",
-                                    quote_path(&[path, &[target_field.name().clone()]].concat())
-                                ),
-                            ));
-                        }
-                        Ok((source_field, target_field))
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?;
+                let pairs = self.match_fields_by_name(source, target, to, path)?;
                 let extra = source
                     .iter()
-                    .filter(|source_field| !target.iter().any(|t| same_name(source_field, t)))
+                    .filter(|field| !target.iter().any(|t| self.is_same_field(field, t)))
                     .cloned()
                     .collect::<Vec<_>>();
                 if extra.is_empty() {
@@ -419,26 +454,68 @@ impl PlanResolver<'_> {
         }
     }
 
+    fn is_same_field(&self, a: &FieldRef, b: &FieldRef) -> bool {
+        self.merge_name_key(a.name()) == self.merge_name_key(b.name())
+    }
+
+    /// The field of `source` with the name of each field of `target`. Only a schema may have
+    /// fields that `source` lacks.
+    fn match_fields_by_name<'a>(
+        &self,
+        source: &'a Fields,
+        target: &'a Fields,
+        to: Assignment,
+        path: &[String],
+    ) -> PlanResult<Vec<(Option<&'a FieldRef>, &'a FieldRef)>> {
+        let pairs = target.iter().map(|target_field| {
+            let matches = source
+                .iter()
+                .filter(|source_field| self.is_same_field(source_field, target_field))
+                .collect::<Vec<_>>();
+            match matches.as_slice() {
+                [] if matches!(to, Assignment::Schema) && target_field.is_nullable() => {
+                    Ok((None, target_field))
+                }
+                [] => Err(to.missing(target_field.name(), path, source)),
+                [source_field] => Ok((Some(*source_field), target_field)),
+                more => {
+                    let path = [path, &[target_field.name().clone()]].concat();
+                    Err(to.ambiguous(&path, more.len()))
+                }
+            }
+        });
+        pairs.collect()
+    }
+
     fn cannot_safely_cast(
         &self,
         source: &DataType,
         target: &DataType,
-        table: &str,
+        to: Assignment,
         path: &[String],
     ) -> PlanError {
         let types = self
             .sql_type(source)
             .and_then(|source| Ok((source, self.sql_type(target)?)));
-        match types {
-            Ok((source, target)) => incompatible(
-                table,
+        let (source, target) = match types {
+            Ok(types) => types,
+            Err(e) => return e,
+        };
+        let path = quote_path(path);
+        match to {
+            Assignment::Table { name, .. } => incompatible(
+                name,
                 "CANNOT_SAFELY_CAST",
-                format!(
-                    "Cannot safely cast {} {source} to {target}.",
-                    quote_path(path)
-                ),
+                format!("Cannot safely cast {path} {source} to {target}."),
             ),
-            Err(e) => e,
+            Assignment::Schema => PlanError::condition(
+                "INVALID_COLUMN_OR_FIELD_DATA_TYPE",
+                &[
+                    ("name", &path),
+                    ("type", &source),
+                    ("expectedType", &target),
+                ],
+            ),
         }
     }
 
@@ -450,6 +527,14 @@ impl PlanResolver<'_> {
             .plan_formatter()
             .data_type_to_simple_string(data_type)?;
         Ok(format!("\"{}\"", name.to_ascii_uppercase()))
+    }
+}
+
+/// The type of the values of `field`.
+fn plain_type(field: &Field) -> &DataType {
+    match field.data_type() {
+        DataType::Dictionary(_, values) => values,
+        other => other,
     }
 }
 
