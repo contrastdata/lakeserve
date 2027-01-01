@@ -44,6 +44,15 @@ pub struct PlanResolver<'a> {
 }
 
 impl<'a> PlanResolver<'a> {
+    /// A resolver for what a catalog keeps, with the `settings` of the session that created it.
+    fn with_settings_of_creation(&self, settings: &[(String, String)]) -> Self {
+        Self {
+            ctx: self.ctx,
+            config: Arc::new(self.config.with_view_settings(settings)),
+            buffered_target: self.buffered_target,
+        }
+    }
+
     pub fn new(ctx: &'a SessionContext, config: Arc<PlanConfig>) -> Self {
         Self {
             ctx,

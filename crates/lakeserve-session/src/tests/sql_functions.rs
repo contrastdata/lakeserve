@@ -379,10 +379,6 @@ fn wrong_definitions_are_refused() -> Result<()> {
                 "CREATE OR REPLACE FUNCTION IF NOT EXISTS p(x INT) RETURNS INT RETURN x",
                 "[INVALID_SQL_SYNTAX.CREATE_ROUTINE_WITH_IF_NOT_EXISTS_AND_REPLACE]",
             ),
-            (
-                "CREATE FUNCTION p(x INT) RETURNS INT RETURN x",
-                "CREATE TEMPORARY FUNCTION makes one for the session",
-            ),
         ] {
             assert_fails(&tables, statement, expected).await?;
         }
@@ -420,7 +416,7 @@ fn functions_are_replaced_described_and_dropped() -> Result<()> {
         assert_fails(
             &tables,
             "CREATE OR REPLACE TEMPORARY FUNCTION f(x INT) RETURNS INT RETURN ff(x)",
-            "calls itself",
+            "[CYCLIC_FUNCTION_REFERENCE] Cyclic function reference detected: f -> ff -> f",
         )
         .await?;
         assert_eq!(

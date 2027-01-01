@@ -1,14 +1,14 @@
 use std::sync::{Arc, PoisonError};
 
-use lakeserve_common_datafusion::catalog::DatabaseStatus;
+use lakeserve_common_datafusion::catalog::{DatabaseStatus, StoredFunction};
 use tokio::time::Instant;
 
-use crate::error::CatalogResult;
+use crate::error::{CatalogError, CatalogResult};
 use crate::manager::CatalogManager;
 use crate::provider::{
     AlterDatabaseOptions, CreateDatabaseOptions, DropDatabaseOptions, Namespace,
 };
-use crate::utils::{match_pattern, quote_names_if_needed};
+use crate::utils::{match_pattern, quote_names_if_needed, quote_namespace_if_needed};
 
 impl CatalogManager {
     pub fn default_database(&self) -> CatalogResult<Namespace> {
@@ -106,6 +106,19 @@ impl CatalogManager {
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
         let (provider, database) = self.resolve_database(database)?;
+        // The catalog does not know that the functions of a database are among its properties.
+        if !options.cascade {
+            let status = match provider.get_database(&database).await {
+                Err(CatalogError::NotFound(..)) => None,
+                status => Some(status?),
+            };
+            let mut properties = status.iter().flat_map(|status| &status.properties);
+            if properties.any(|(key, _)| StoredFunction::name_of(key).is_some()) {
+                return Err(CatalogError::SchemaNotEmpty(quote_namespace_if_needed(
+                    &database,
+                )));
+            }
+        }
         let dropped = provider.drop_database(&database, options).await;
         // Its tables went with it, if it had any: no session reads a state of one any longer,
         // whether or not the catalog got to dropping them all.

@@ -5,7 +5,7 @@ use datafusion::execution::TaskContext;
 use lakeserve_common::spec::{SqlFunction, StorageLevel};
 use lakeserve_common_datafusion::array::serde::ArrowSerializer;
 use lakeserve_common_datafusion::catalog::{
-    DatabaseStatus, FunctionStatus, LakehouseOperation, TableKind,
+    DatabaseStatus, FunctionStatus, LakehouseOperation, StoredFunction, TableKind,
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::plan::PlanService;
@@ -166,6 +166,8 @@ pub enum CatalogCommand {
     },
     GetFunction {
         function: Vec<String>,
+        /// See `CatalogCommand::ListFunctions.system_functions`.
+        system_functions: Vec<FunctionStatus>,
     },
     ListFunctions {
         database: Vec<String>,
@@ -181,6 +183,16 @@ pub enum CatalogCommand {
         function: SqlFunction,
         status: FunctionStatus,
         replace: bool,
+    },
+    /// Makes `function` the one of a catalog that is called `name`.
+    CreateFunction {
+        name: Vec<String>,
+        function: StoredFunction,
+        replace: bool,
+        if_not_exists: bool,
+    },
+    RefreshFunction {
+        function: Vec<String>,
     },
     DropFunction {
         function: Vec<String>,
@@ -304,6 +316,8 @@ impl CatalogCommand {
             CatalogCommand::RegisterFunction { .. } => "RegisterFunction",
             CatalogCommand::RegisterTableFunction { .. } => "RegisterTableFunction",
             CatalogCommand::CreateTemporaryFunction { .. } => "CreateTemporaryFunction",
+            CatalogCommand::CreateFunction { .. } => "CreateFunction",
+            CatalogCommand::RefreshFunction { .. } => "RefreshFunction",
             CatalogCommand::DropFunction { .. } => "DropFunction",
             CatalogCommand::DropTemporaryView { .. } => "DropTemporaryView",
             CatalogCommand::DropSessionVariable { .. } => "DropSessionVariable",
@@ -393,6 +407,8 @@ impl CatalogCommand {
             | CatalogCommand::AlterTable { .. }
             | CatalogCommand::RenameTable { .. }
             | CatalogCommand::CreateTemporaryFunction { .. }
+            | CatalogCommand::CreateFunction { .. }
+            | CatalogCommand::RefreshFunction { .. }
             | CatalogCommand::DropFunction { .. }
             | CatalogCommand::DropTemporaryView { .. }
             | CatalogCommand::DropView { .. }
@@ -579,7 +595,7 @@ impl CatalogCommand {
                     .await?
                     .into_iter()
                     .map(|status| ShowFunctionsRow {
-                        function: status.name,
+                        function: status.full_name(),
                     })
                     .collect::<Vec<_>>();
                 ArrowSerializer::default().build_record_batch(&rows)?
@@ -824,13 +840,19 @@ impl CatalogCommand {
                     .await
                 {
                     Ok(_) => true,
-                    Err(CatalogError::NotFound(_, _)) => false,
+                    Err(CatalogError::NotFound(..) | CatalogError::UnresolvedRoutine(_)) => false,
                     Err(e) => return Err(e),
                 };
                 display.bools().to_record_batch(vec![value])?
             }
-            CatalogCommand::GetFunction { .. } => {
-                return Err(CatalogError::NotSupported("get function".to_string()));
+            CatalogCommand::GetFunction {
+                function,
+                system_functions,
+            } => {
+                let status = manager
+                    .get_function_status(&function, &system_functions)
+                    .await?;
+                display.functions().to_record_batch(vec![status])?
             }
             CatalogCommand::ListFunctions {
                 database,
@@ -851,7 +873,7 @@ impl CatalogCommand {
                     .get_function_status(&function, &system_functions)
                     .await?;
                 let mut rows = vec![DescribeFunctionRow {
-                    function_desc: format!("Function: {}", status.name),
+                    function_desc: format!("Function: {}", status.full_name()),
                 }];
                 if !status.class_name.is_empty() {
                     rows.push(DescribeFunctionRow {
@@ -876,14 +898,33 @@ impl CatalogCommand {
                 manager.create_sql_function(function, status, replace)?;
                 display.bools().to_record_batch(vec![true])?
             }
+            CatalogCommand::CreateFunction {
+                name,
+                function,
+                replace,
+                if_not_exists,
+            } => {
+                manager
+                    .create_stored_function(&name, &function, replace, if_not_exists)
+                    .await?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::RefreshFunction { function } => {
+                // Nothing is kept of a function that could be out of date.
+                if manager.stored_function(&function).await?.is_none() {
+                    return Err(manager.unresolved_function(&function)?);
+                }
+                display.bools().to_record_batch(vec![true])?
+            }
             CatalogCommand::DropFunction {
                 function,
                 if_exists,
                 is_temporary,
             } => {
-                manager
-                    .deregister_function(&function, if_exists, is_temporary)
-                    .await?;
+                match function.as_slice() {
+                    [name] if is_temporary => manager.drop_session_function(name, if_exists)?,
+                    name => manager.drop_stored_function(name, if_exists).await?,
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::RegisterFunction { udf } => {
@@ -1055,10 +1096,11 @@ impl CatalogCommand {
                 ];
 
                 if extended {
-                    let props = if status.properties.is_empty() {
+                    let mut sorted_props = status.properties.clone();
+                    sorted_props.retain(|(key, _)| StoredFunction::name_of(key).is_none());
+                    let props = if sorted_props.is_empty() {
                         String::new()
                     } else {
-                        let mut sorted_props = status.properties.clone();
                         sorted_props.sort_by(|(a, _), (b, _)| a.cmp(b));
                         let entries: Vec<String> = sorted_props
                             .iter()

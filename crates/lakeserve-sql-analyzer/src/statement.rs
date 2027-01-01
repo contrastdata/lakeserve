@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::iter::once;
 
 use either::Either;
-use lakeserve_common::error_condition::condition_message;
+use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec;
 use lakeserve_common::spec::QueryPlan;
 use lakeserve_common::stack::deeper;
@@ -20,7 +20,7 @@ use lakeserve_sql_parser::ast::operator::{Minus, Plus};
 use lakeserve_sql_parser::ast::query::{
     AliasClause, IdentList, NamedExpr, Query, QueryBody, QueryTerm, TableOptionsClause, WhereClause,
 };
-use lakeserve_sql_parser::ast::source::SourceQuery;
+use lakeserve_sql_parser::ast::source::{SourceQuery, Sourced};
 use lakeserve_sql_parser::ast::statement::{
     AlterColumnOperation, AlterDatabaseOperation, AlterTableOperation, AlterViewOperation,
     AnalyzeTableModifier, AsQueryClause, Assignment, AssignmentList, ColumnAlteration,
@@ -1025,7 +1025,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
         } => {
             let replace = or_replace.is_some();
             let name = from_ast_object_name(name)?;
-            match (temporary, if_not_exists) {
+            match (&temporary, &if_not_exists) {
                 (_, Some(_)) if replace => {
                     return Err(SqlError::invalid(
                         "[INVALID_SQL_SYNTAX.CREATE_ROUTINE_WITH_IF_NOT_EXISTS_AND_REPLACE] Invalid SQL syntax: Cannot create a routine with both IF NOT EXISTS and REPLACE specified.",
@@ -1036,12 +1036,25 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                         "[INVALID_SQL_SYNTAX.CREATE_TEMP_FUNC_WITH_IF_NOT_EXISTS] Invalid SQL syntax: CREATE TEMPORARY FUNCTION with IF NOT EXISTS is not allowed.",
                     ));
                 }
-                (Some(_), None) => {}
-                (None, _) => {
-                    return Err(SqlError::unsupported(
-                        "CREATE FUNCTION in a catalog: no catalog keeps functions. CREATE TEMPORARY FUNCTION makes one for the session",
-                    ));
-                }
+                _ => {}
+            }
+            let Sourced {
+                item: definition,
+                source,
+            } = definition;
+            if temporary.is_none() {
+                let Some(own_name) = name.parts().last() else {
+                    return Err(SqlError::invalid("a function without a name"));
+                };
+                let own_name = own_name.as_ref().to_string();
+                let node = spec::CommandNode::CreateFunction {
+                    definition: format!("CREATE FUNCTION {}{source}", quoted_name(&[&own_name])),
+                    function: from_ast_function(own_name, definition)?,
+                    name,
+                    replace,
+                    if_not_exists: if_not_exists.is_some(),
+                };
+                return Ok(spec::Plan::Command(spec::CommandPlan::new(node)));
             }
             let [name] = name.parts() else {
                 let database = &name.parts()[..name.parts().len().saturating_sub(1)];

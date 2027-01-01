@@ -71,9 +71,7 @@ impl PlanResolver<'_> {
             order_by,
         } = function;
 
-        let Ok(function_name) = <Vec<String>>::from(function_name).one() else {
-            return Err(PlanError::unsupported("qualified function name"));
-        };
+        let function_name = Vec::<String>::from(function_name);
         // The DataFrame API has named arguments among the others, and SQL and PySpark's registered
         // functions have them apart.
         let (arguments, names) = Self::extract_kwargs(arguments);
@@ -105,7 +103,7 @@ impl PlanResolver<'_> {
         }
 
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-        if let Some(function) = catalog_manager.sql_function(&function_name)? {
+        if let Some(function) = self.find_sql_function(&function_name, state).await? {
             let unsupported = [
                 (is_distinct, "DISTINCT"),
                 (filter.is_some(), "FILTER CLAUSE"),
@@ -113,16 +111,20 @@ impl PlanResolver<'_> {
                 (order_by.is_some(), "WITHIN GROUP (ORDER BY ...)"),
             ];
             if let Some((_, clause)) = unsupported.iter().find(|(given, _)| *given) {
-                return Err(PlanError::analysis(format!(
-                    "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{}` does not support {clause}.",
-                    function.name
-                )));
+                return Err(PlanError::condition(
+                    "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+                    &[("prettyName", &function.quoted_name()), ("syntax", clause)],
+                ));
             }
             return self
                 .resolve_sql_function_call(&function, positional, named, schema, state)
                 .await;
         }
 
+        let function_name = match <[String; 1]>::try_from(function_name) {
+            Ok([name]) => name,
+            Err(name) => return Err(catalog_manager.unresolved_function(&name)?.into()),
+        };
         let canonical_function_name = function_name.to_ascii_lowercase();
         let arguments = arrange_named_arguments(&canonical_function_name, positional, named)?;
         // A function registered with the catalog manager takes precedence over a built-in
@@ -420,10 +422,11 @@ impl PlanResolver<'_> {
                 &[("funcName", &call)],
             ));
         }
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        let mut schema = vec![manager.default_catalog()?.to_string()];
-        schema.extend(Vec::<String>::from(manager.default_database()?));
-        Ok(unknown_function_error(name, Some(&quoted_name(&schema))))
+        let namespace = self
+            .ctx
+            .extension::<CatalogManager>()?
+            .current_namespace()?;
+        Ok(unknown_function_error(name, Some(&namespace)))
     }
 
     /// A built-in aggregate function, or else one that the server registered in the session.

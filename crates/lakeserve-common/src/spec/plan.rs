@@ -179,6 +179,7 @@ impl CommandPlan {
             | CommandNode::CreateView { .. }
             | CommandNode::Delete { .. }
             | CommandNode::DropDatabase { .. }
+            | CommandNode::CreateFunction { .. }
             | CommandNode::CreateTemporaryFunction { .. }
             | CommandNode::DropFunction { .. }
             | CommandNode::DropIndex { .. }
@@ -643,6 +644,15 @@ pub enum CommandNode {
     RegisterTableFunction(CommonInlineUserDefinedTableFunction),
     RefreshFunction {
         function: ObjectName,
+    },
+    /// Creates a function in a catalog.
+    CreateFunction {
+        name: ObjectName,
+        function: SqlFunction,
+        /// The statement as the catalog keeps it, without the database in the name.
+        definition: String,
+        replace: bool,
+        if_not_exists: bool,
     },
     CreateTemporaryFunction {
         function: SqlFunction,

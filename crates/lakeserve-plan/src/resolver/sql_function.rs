@@ -1,4 +1,6 @@
-//! Functions whose bodies are SQL: `CREATE TEMPORARY FUNCTION f(x INT) RETURNS INT RETURN x + 1`.
+//! Functions whose bodies are SQL: `CREATE FUNCTION f(x INT) RETURNS INT RETURN x + 1`.
+//!
+//! A catalog keeps the function, or the session does if it is `TEMPORARY`.
 //!
 //! The body is resolved over a relation that has the parameters as its columns, so that its names
 //! are found as anywhere else. The arguments then take the places of these columns. What is left
@@ -15,11 +17,14 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{DFSchema, DFSchemaRef, ExprSchema, Result, TableReference, plan_err};
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::logical_plan::SubqueryAlias;
+use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Subquery};
 use lakeserve_catalog::command::CatalogCommand;
 use lakeserve_catalog::error::{CatalogError, CatalogObject};
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
-use lakeserve_common_datafusion::catalog::FunctionStatus;
+use lakeserve_common_datafusion::catalog::{FunctionStatus, StoredFunction};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_function::scalar::explode::Explode;
@@ -29,13 +34,66 @@ use lakeserve_sql_analyzer::parser::{parse_expression, parse_one_statement};
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::is_built_in_function;
 use crate::function::signature::{Parameter, arrange_arguments};
-use crate::function::{
-    get_built_in_table_function, is_built_in_function, is_built_in_generator_function,
-};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::query::read::FILE_READ_FUNCTIONS;
 use crate::resolver::state::PlanResolverState;
+
+/// A `CREATE FUNCTION` for a catalog.
+pub(super) struct CreatedFunction {
+    pub name: spec::ObjectName,
+    pub function: spec::SqlFunction,
+    /// The statement as the catalog keeps it.
+    pub definition: String,
+}
+
+/// A function whose body is SQL, as a call finds it.
+pub(super) struct FoundFunction {
+    function: Arc<spec::SqlFunction>,
+    /// Where a catalog has it, unless it is one of the session.
+    home: Option<Home>,
+}
+
+/// What a function of a catalog has besides its definition.
+struct Home {
+    /// Its catalog, its namespace and its name.
+    name: Vec<String>,
+    /// The catalog and the namespace of the names in its body.
+    namespace: Vec<String>,
+    /// The settings that its body depends on.
+    settings: Vec<(String, String)>,
+}
+
+impl FoundFunction {
+    fn of_session(function: Arc<spec::SqlFunction>) -> Self {
+        Self {
+            function,
+            home: None,
+        }
+    }
+
+    pub(super) fn gives_rows(&self) -> bool {
+        matches!(self.function.returns, spec::SqlFunctionReturns::Table(_))
+    }
+
+    /// The name that calls of it have as columns.
+    fn written_name(&self) -> String {
+        match &self.home {
+            Some(home) => home.name.join("."),
+            None => self.function.name.clone(),
+        }
+    }
+
+    /// The name that error messages have.
+    pub(super) fn quoted_name(&self) -> String {
+        match &self.home {
+            Some(home) => quoted_name(&home.name),
+            None => quoted_name(&[&self.function.name]),
+        }
+    }
+}
 
 /// What a function gives, with its parameters as columns.
 enum Body {
@@ -52,6 +110,164 @@ struct Resolved {
 }
 
 impl PlanResolver<'_> {
+    /// The function whose body is SQL that a call of `name` reaches, if it reaches one. A name alone
+    /// is first that of a function of the session, then that of a built-in one, and then that of
+    /// one in the current namespace. What a catalog keeps sees no functions of the session.
+    pub(super) async fn find_sql_function(
+        &self,
+        name: &[String],
+        state: &PlanResolverState,
+    ) -> PlanResult<Option<FoundFunction>> {
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        if let [name] = name {
+            if state.view_namespace().is_empty()
+                && let Some(function) = manager.sql_function(name)?
+            {
+                return Ok(Some(FoundFunction::of_session(function)));
+            }
+            if self.is_known_function(name)? {
+                return Ok(None);
+            }
+        }
+        let name = manager.resolve_object_name_in(state.view_namespace(), name)?;
+        let Some((name, stored)) = manager.stored_function(&name).await? else {
+            return Ok(None);
+        };
+        let statement = from_ast_statement(parse_one_statement(&stored.definition)?)?;
+        let spec::Plan::Command(spec::CommandPlan {
+            node: spec::CommandNode::CreateFunction { function, .. },
+            ..
+        }) = statement
+        else {
+            return Err(PlanError::invalid(format!(
+                "the definition of the function {} does not create one",
+                quoted_name(&name)
+            )));
+        };
+        Ok(Some(FoundFunction {
+            function: Arc::new(function),
+            home: Some(Home {
+                name,
+                namespace: stored.namespace,
+                settings: stored.settings,
+            }),
+        }))
+    }
+
+    /// Whether `name` is that of a function that is not SQL: a built-in one, or one that the server
+    /// registered in the session.
+    fn is_known_function(&self, name: &str) -> PlanResult<bool> {
+        let name = name.to_ascii_lowercase();
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        Ok(is_built_in_function(&name)
+            || FILE_READ_FUNCTIONS.iter().any(|(read, _)| *read == name)
+            || manager.get_function(&name)?.is_some()
+            || self.ctx.udaf(&name).is_ok()
+            || self.ctx.table_function(&name).is_ok())
+    }
+
+    /// Refuses a name alone that is not one of a catalog's functions in `statement`, which is for
+    /// those.
+    pub(super) fn check_stored_function_name(
+        &self,
+        statement: &str,
+        name: &spec::ObjectName,
+        hint: &str,
+    ) -> PlanResult<()> {
+        let [name] = name.parts() else {
+            return Ok(());
+        };
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        if self.is_known_function(name.as_ref())? || manager.has_session_function(name.as_ref())? {
+            return Err(PlanError::analysis(format!(
+                "{} is a built-in/temporary function. '{statement}' expects a persistent function.{hint}",
+                name.as_ref()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_drop_function(
+        &self,
+        function: spec::ObjectName,
+        if_exists: bool,
+        is_temporary: bool,
+    ) -> PlanResult<LogicalPlan> {
+        if is_temporary {
+            let [name] = function.parts() else {
+                return Err(PlanError::condition(
+                    "INVALID_SQL_SYNTAX.MULTI_PART_NAME",
+                    &[
+                        ("statement", "DROP TEMPORARY FUNCTION"),
+                        ("name", &quoted_name(function.parts())),
+                    ],
+                ));
+            };
+            if is_built_in_function(&name.as_ref().to_ascii_lowercase()) {
+                return Err(PlanError::analysis(format!(
+                    "Cannot drop built-in function '{}'.",
+                    name.as_ref()
+                )));
+            }
+        } else {
+            let hint = " Please use fully qualified identifier to drop the persistent function.";
+            self.check_stored_function_name("DROP FUNCTION", &function, hint)?;
+        }
+        self.resolve_catalog_command(CatalogCommand::DropFunction {
+            function: function.into(),
+            if_exists,
+            is_temporary,
+        })
+    }
+
+    pub(super) async fn resolve_create_function(
+        &self,
+        created: CreatedFunction,
+        replace: bool,
+        if_not_exists: bool,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let CreatedFunction {
+            name,
+            function,
+            definition,
+        } = created;
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let mut full_name = manager.resolve_fully_qualified_object_name(name.parts())?;
+        if let Some(name) = full_name.last_mut() {
+            *name = name.to_ascii_lowercase();
+        }
+        check_parameters(&function)?;
+        state.created = Some(("FUNCTION", quoted_name(&full_name[1..])));
+        let namespace = manager.current_namespace()?;
+        let settings = self.config.view_settings();
+        let function = FoundFunction {
+            function: Arc::new(function),
+            home: Some(Home {
+                name: full_name.clone(),
+                // Its body sees here what the statement does, to refuse what only the session has.
+                namespace: vec![],
+                settings: settings.clone(),
+            }),
+        };
+        let resolved = self.resolve_sql_function(&function, state).await?;
+        let function = function.function;
+        let function = StoredFunction {
+            definition,
+            signature: self.sql_function_signature(&function, &resolved, state)?,
+            comment: function.comment.clone(),
+            body: function.body.text().to_string(),
+            namespace,
+            settings,
+        };
+        self.resolve_catalog_command(CatalogCommand::CreateFunction {
+            name: full_name,
+            function,
+            replace,
+            if_not_exists,
+        })
+    }
+
     pub(super) async fn resolve_create_temporary_function(
         &self,
         function: spec::SqlFunction,
@@ -59,11 +275,7 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let name = &function.name;
-        let canonical_name = name.to_ascii_lowercase();
-        if is_built_in_function(&canonical_name)
-            || is_built_in_generator_function(&canonical_name)
-            || get_built_in_table_function(&canonical_name).is_ok()
-        {
+        if is_built_in_function(&name.to_ascii_lowercase()) {
             if replace {
                 return Err(PlanError::analysis(format!(
                     "[USER_DEFINED_FUNCTIONS.CANNOT_REPLACE_NON_SQL_UDF_WITH_SQL_UDF] User defined function is invalid: Cannot replace the non-SQL function {name} with a SQL function."
@@ -72,8 +284,14 @@ impl PlanResolver<'_> {
             return Err(CatalogError::AlreadyExists(CatalogObject::Function, name.clone()).into());
         }
         check_parameters(&function)?;
-        let resolved = self.resolve_sql_function(&function, state).await?;
-        let status = self.sql_function_status(&function, &resolved, state)?;
+        let found = FoundFunction::of_session(Arc::new(function.clone()));
+        let resolved = self.resolve_sql_function(&found, state).await?;
+        let status = FunctionStatus::sql(
+            function.name.clone(),
+            self.sql_function_signature(&function, &resolved, state)?,
+            function.comment.as_deref(),
+            function.body.text(),
+        );
         self.resolve_catalog_command(CatalogCommand::CreateTemporaryFunction {
             function,
             status,
@@ -84,22 +302,23 @@ impl PlanResolver<'_> {
     /// The value of a call of `function` over `schema`.
     pub(super) async fn resolve_sql_function_call(
         &self,
-        function: &spec::SqlFunction,
+        found: &FoundFunction,
         arguments: Vec<spec::Expr>,
         named: Vec<(String, spec::Expr)>,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        if matches!(function.returns, spec::SqlFunctionReturns::Table(_)) {
-            return Err(PlanError::analysis(format!(
-                "[NOT_A_SCALAR_FUNCTION] `{0}` appears as a scalar expression here, but the function was defined as a table function. Please update the query to move the function call into the FROM clause, or redefine `{0}` as a scalar function instead.",
-                function.name
-            )));
+        if found.gives_rows() {
+            return Err(PlanError::condition(
+                "NOT_A_SCALAR_FUNCTION",
+                &[("functionName", &found.quoted_name())],
+            ));
         }
+        let function = &*found.function;
         let (names, arguments) = self
-            .resolve_sql_function_arguments(function, arguments, named, schema, state)
+            .resolve_sql_function_arguments(found, arguments, named, schema, state)
             .await?;
-        let resolved = self.resolve_sql_function(function, state).await?;
+        let resolved = self.resolve_sql_function(found, state).await?;
         let arguments = Arguments::new(&resolved.parameters, arguments, schema);
         let value = match resolved.body {
             Body::Value(value) => arguments.in_expr(value, false)?,
@@ -109,10 +328,10 @@ impl PlanResolver<'_> {
                 self.cast_returned(function, value, schema, state)?
             }
         };
-        arguments.check(function)?;
+        arguments.check(found)?;
         let service = self.ctx.extension::<PlanService>()?;
         let name = service.plan_formatter().function_to_string(
-            &function.name,
+            &found.written_name(),
             names.iter().map(String::as_str).collect(),
             false,
         )?;
@@ -122,29 +341,29 @@ impl PlanResolver<'_> {
     /// The rows of a call of `function` in a `FROM` clause.
     pub(super) async fn resolve_sql_table_function(
         &self,
-        function: &spec::SqlFunction,
+        found: &FoundFunction,
         arguments: Vec<spec::Expr>,
         named: Vec<(String, spec::Expr)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        if matches!(function.returns, spec::SqlFunctionReturns::Scalar(_)) {
-            return Err(PlanError::analysis(format!(
-                "[NOT_A_TABLE_FUNCTION] `{0}` appears as a table function here, but the function was defined as a scalar function. Please update the query to move the function call outside the FROM clause, or redefine `{0}` as a table function instead.",
-                function.name
-            )));
+        if !found.gives_rows() {
+            return Err(PlanError::condition(
+                "NOT_A_TABLE_FUNCTION",
+                &[("functionName", &found.quoted_name())],
+            ));
         }
         let schema = Arc::new(DFSchema::empty());
         let (_, arguments) = self
-            .resolve_sql_function_arguments(function, arguments, named, &schema, state)
+            .resolve_sql_function_arguments(found, arguments, named, &schema, state)
             .await?;
-        let resolved = self.resolve_sql_function(function, state).await?;
+        let resolved = self.resolve_sql_function(found, state).await?;
         let arguments = Arguments::new(&resolved.parameters, arguments, &schema);
         let Body::Query(plan) = resolved.body else {
             return Err(PlanError::internal("a table function without a query"));
         };
         let plan = arguments.in_plan(plan)?;
-        arguments.check(function)?;
-        let name = TableReference::bare(function.name.as_str());
+        arguments.check(found)?;
+        let name = TableReference::bare(found.function.name.as_str());
         let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(Arc::new(plan), name)?);
         state.register_missing_input_boundary(&plan);
         Ok(plan)
@@ -154,12 +373,13 @@ impl PlanResolver<'_> {
     /// gives are written.
     async fn resolve_sql_function_arguments(
         &self,
-        function: &spec::SqlFunction,
+        found: &FoundFunction,
         arguments: Vec<spec::Expr>,
         named: Vec<(String, spec::Expr)>,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<(Vec<String>, Vec<Expr>)> {
+        let function = &*found.function;
         let parameters = (function.parameters.iter())
             .map(|parameter| Parameter {
                 name: parameter.name.as_str(),
@@ -185,8 +405,8 @@ impl PlanResolver<'_> {
                 }
             };
             return Err(PlanError::analysis(format!(
-                "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `{}` requires {expected} parameters but the actual number is {}.",
-                function.name,
+                "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The {} requires {expected} parameters but the actual number is {}.",
+                found.quoted_name(),
                 arguments.len()
             )));
         }
@@ -213,26 +433,37 @@ impl PlanResolver<'_> {
     /// statement that calls it.
     async fn resolve_sql_function(
         &self,
-        function: &spec::SqlFunction,
+        found: &FoundFunction,
         state: &mut PlanResolverState,
     ) -> PlanResult<Resolved> {
-        let name = function.name.to_ascii_lowercase();
-        if state.sql_functions.contains(&name) {
-            return Err(PlanError::unsupported(format!(
-                "the function `{}` calls itself",
-                function.name
-            )));
+        let name = found.written_name().to_ascii_lowercase();
+        let is_called = state.sql_functions.contains(&name);
+        state.sql_functions.push(name);
+        if is_called {
+            return Err(PlanError::condition(
+                "CYCLIC_FUNCTION_REFERENCE",
+                &[("path", &state.sql_functions.join(" -> "))],
+            ));
         }
-        state.check_persistent("FUNCTION", &function.name)?;
         // Another function of the name can take its place without a change of any table.
         if let Some(inputs) = &mut state.inputs {
             inputs.others = true;
         }
-        state.sql_functions.push(name);
         let resolved = {
             let mut scope = state.enter_own_scope();
-            self.resolve_sql_function_body(function, scope.state())
-                .await
+            let state = scope.state();
+            match &found.home {
+                Some(home) => {
+                    state.set_view_namespace(home.namespace.clone());
+                    self.with_settings_of_creation(&home.settings)
+                        .resolve_sql_function_body(&found.function, state)
+                        .await
+                }
+                None => {
+                    state.check_persistent("FUNCTION", &found.function.name)?;
+                    self.resolve_sql_function_body(&found.function, state).await
+                }
+            }
         };
         state.sql_functions.pop();
         resolved
@@ -345,13 +576,13 @@ impl PlanResolver<'_> {
         self.cast_explicitly(value, &to, mode, schema)
     }
 
-    /// What `DESCRIBE FUNCTION` and `SHOW FUNCTIONS` say of `function`.
-    fn sql_function_status(
+    /// What calls of `function` give it and what it returns, as `DESCRIBE FUNCTION` shows it.
+    fn sql_function_signature(
         &self,
         function: &spec::SqlFunction,
         resolved: &Resolved,
         state: &mut PlanResolverState,
-    ) -> PlanResult<FunctionStatus> {
+    ) -> PlanResult<String> {
         let text = |data_type: &DataType| -> PlanResult<String> {
             Ok(self.sql_type(data_type)?.trim_matches('"').to_string())
         };
@@ -387,21 +618,11 @@ impl PlanResolver<'_> {
                 return Err(PlanError::internal("a table function without a query"));
             }
         };
-        let signature = format!(
+        Ok(format!(
             "{}({}) RETURNS {returns}",
             function.name,
             parameters.join(", ")
-        );
-        let usage = match &function.comment {
-            Some(comment) => format!("{signature} - {comment}"),
-            None => signature.clone(),
-        };
-        Ok(FunctionStatus {
-            signatures: vec![signature],
-            usage: Some(usage),
-            arguments: Some(format!("\n    Body:\n      {}\n", function.body.text())),
-            ..FunctionStatus::temporary(function.name.clone())
-        })
+        ))
     }
 }
 
@@ -582,12 +803,12 @@ impl<'a> Arguments<'a> {
     }
 
     /// Refuses a call whose argument would be computed more than once with different values.
-    fn check(&self, function: &spec::SqlFunction) -> PlanResult<()> {
+    fn check(&self, function: &FoundFunction) -> PlanResult<()> {
         for (value, uses) in self.values.values() {
             if (uses.count.get() > 1 || uses.in_subquery.get()) && value.is_volatile() {
                 return Err(PlanError::unsupported(format!(
-                    "[UNSUPPORTED_SQL_UDF_USAGE] an argument of `{}` that is not deterministic, as the function uses it more than once; compute it in a subquery of the FROM clause",
-                    function.name
+                    "[UNSUPPORTED_SQL_UDF_USAGE] an argument of {} that is not deterministic, as the function uses it more than once; compute it in a subquery of the FROM clause",
+                    function.quoted_name()
                 )));
             }
         }

@@ -3,6 +3,7 @@ pub mod iceberg;
 pub mod lakehouse;
 pub mod managed;
 mod status;
+mod stored_function;
 mod view_origin;
 mod view_plan;
 
@@ -11,6 +12,7 @@ use datafusion_expr::expr;
 pub use lakehouse::*;
 use serde::{Deserialize, Serialize};
 pub use status::*;
+pub use stored_function::StoredFunction;
 pub use view_origin::ViewOrigin;
 pub use view_plan::{ViewPlan, ViewRead};
 

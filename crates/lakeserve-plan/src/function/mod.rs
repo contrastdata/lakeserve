@@ -6,7 +6,7 @@ use datafusion::arrow::array::timezone::Tz;
 use datafusion::catalog::TableFunction;
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 use datafusion_expr::expr::Expr;
-use lakeserve_common::error_condition::quoted_name;
+use lakeserve_catalog::manager::function::unresolved_function;
 use lakeserve_common_datafusion::catalog::FunctionStatus;
 use lazy_static::lazy_static;
 
@@ -43,6 +43,7 @@ lazy_static! {
         HashMap::from_iter(generator::list_built_in_generator_functions());
     pub static ref BUILT_IN_TABLE_FUNCTIONS: HashMap<&'static str, Arc<TableFunction>> =
         HashMap::from_iter(table::list_built_in_table_functions());
+    static ref BUILT_IN_FUNCTION_NAMES: Vec<&'static str> = list_built_in_function_names();
 }
 
 /// Names that Spark lists as functions and that are SQL syntax here, not functions called by
@@ -66,24 +67,13 @@ const UNSUPPORTED_SPARK_FUNCTION_NAMES: &[&str] = &[
     "try_reflect",
 ];
 
-/// Where Spark looks for functions before the current schema.
-const FUNCTION_SEARCH_PATH: [&str; 2] = ["`system`.`builtin`", "`system`.`session`"];
-
-/// The error for a call of `name`, a function that is not built in, nor in `schema` if given.
-pub(crate) fn unknown_function_error(name: &str, schema: Option<&str>) -> PlanError {
+/// The error for a call of `name`, a function that is not built in, nor in `namespace` if given.
+pub(crate) fn unknown_function_error(name: &str, namespace: Option<&[String]>) -> PlanError {
     let canonical_name = name.to_ascii_lowercase();
     if UNSUPPORTED_SPARK_FUNCTION_NAMES.contains(&canonical_name.as_str()) {
         PlanError::unsupported(format!("function `{canonical_name}`"))
     } else {
-        let path = FUNCTION_SEARCH_PATH.into_iter().chain(schema);
-        let path = path.collect::<Vec<_>>().join(", ");
-        PlanError::condition(
-            "UNRESOLVED_ROUTINE",
-            &[
-                ("routineName", &quoted_name(&[name])),
-                ("searchPath", &format!("[{path}]")),
-            ],
-        )
+        PlanError::analysis(unresolved_function(&[name], namespace))
     }
 }
 
@@ -108,7 +98,7 @@ pub fn is_built_in_generator_function(name: &str) -> bool {
 
 /// Whether SQL calls a built-in function by this lowercase name, or reads it as syntax.
 pub fn is_built_in_function(name: &str) -> bool {
-    list_built_in_function_names().contains(&name)
+    BUILT_IN_FUNCTION_NAMES.binary_search(&name).is_ok()
         || UNSUPPORTED_SPARK_FUNCTION_NAMES.contains(&name)
 }
 

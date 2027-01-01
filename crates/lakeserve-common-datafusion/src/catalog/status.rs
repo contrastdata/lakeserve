@@ -83,6 +83,27 @@ impl FunctionStatus {
         }
     }
 
+    /// A function of the session whose `body` is SQL.
+    pub fn sql(name: String, signature: String, comment: Option<&str>, body: &str) -> Self {
+        let usage = match comment {
+            Some(comment) => format!("{signature} - {comment}"),
+            None => signature.clone(),
+        };
+        Self {
+            signatures: vec![signature],
+            usage: Some(usage),
+            arguments: Some(format!("\n    Body:\n      {body}\n")),
+            ..Self::temporary(name)
+        }
+    }
+
+    /// The name with the catalog and the namespace of the function, if it has one.
+    pub fn full_name(&self) -> String {
+        let parts = self.catalog.iter().chain(self.namespace.iter().flatten());
+        let parts = parts.chain([&self.name]).map(String::as_str);
+        parts.collect::<Vec<_>>().join(".")
+    }
+
     pub fn list_description(&self) -> Option<String> {
         self.usage.clone()
     }

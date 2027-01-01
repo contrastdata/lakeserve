@@ -51,6 +51,7 @@ mod tests {
     mod cast_functions;
     mod casts_of_nested_values;
     mod catalog_checks;
+    mod catalog_functions;
     mod catalog_statements;
     mod changelog_view;
     mod column_comments;
