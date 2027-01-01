@@ -162,18 +162,12 @@ pub struct CreateViewColumnOptions {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CreateTemporaryViewOptions<I = ViewPlan> {
     pub input: I,
-    pub columns: Vec<CreateTemporaryViewColumnOptions>,
     pub if_not_exists: bool,
     pub replace: bool,
     pub comment: Option<String>,
     pub properties: Vec<(String, String)>,
     /// The data source backing the view, if it was created with `USING`.
     pub source: Option<TemporaryViewSource>,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
-pub struct CreateTemporaryViewColumnOptions {
-    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]

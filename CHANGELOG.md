@@ -639,6 +639,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   counts from the end as `substring` does, and ignores any negative length. It returned other text or
   failed.
 
+- Queries, views and tables created from a query keep the comments and the metadata of the columns
+  they read, as in Spark: `df.schema` has the comments of a table's columns and what `withMetadata`
+  or an alias gave them, `DESCRIBE` of a view or of a query shows the comments, also those of the
+  fields of a struct, and `CREATE TABLE ... AS SELECT` stores them. They were lost. What a query
+  computes, such as `id + 1`, has none.
+
 - `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod` accept every pair of operands
   that Spark does and return its types. Except for DOUBLE in `try_divide` and DECIMAL in `try_mod`,
   they failed for both types, for most pairs of different types and for strings. They return NULL

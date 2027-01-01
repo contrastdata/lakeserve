@@ -15,6 +15,7 @@ use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
 use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
+use lakeserve_common_datafusion::column_metadata::with_column_comments;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
@@ -603,6 +604,8 @@ impl PlanResolver<'_> {
         } else {
             let names = state.register_field_names(columns.iter().map(|c| &c.name));
             let plan = rename_logical_plan(plan, &names)?;
+            let comments = columns.into_iter().map(|column| column.comment);
+            let plan = with_column_comments(plan, &comments.collect::<Vec<_>>())?;
             // Spark renames view columns below the view's alias, so missing-reference
             // recovery must not see the definition's column names under this output.
             state.register_missing_input_boundary(&plan);

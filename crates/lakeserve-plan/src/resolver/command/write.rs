@@ -28,6 +28,7 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, WRITE_TARGET_NULLABLE_METADATA_KEY,
 };
+use lakeserve_common_datafusion::column_metadata::{column_comment, output_fields};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::logical_expr::ExprWithSource;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
@@ -525,16 +526,13 @@ impl PlanResolver<'_> {
                     };
                     // As in Spark, a later insert can write NULL to any column, even if the
                     // values of this query never are.
-                    let columns = input
-                        .schema()
-                        .inner()
-                        .fields()
-                        .iter()
+                    let columns = output_fields(&input)
+                        .into_iter()
                         .map(|f| CreateTableColumnOptions {
                             name: f.name().clone(),
                             data_type: with_nullable_values(f.data_type()),
                             nullable: true,
-                            comment: None,
+                            comment: column_comment(&f),
                             default: None,
                             generated_always_as: None,
                             identity: None,

@@ -1,6 +1,7 @@
 use datafusion::arrow::datatypes as adt;
 use lakeserve_common::geoarrow::spatial::{SpatialKind, SpatialType};
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::column_metadata::metadata_json;
 use lakeserve_common_datafusion::variant::is_variant_storage_field;
 
 use crate::error::{SparkError, SparkResult};
@@ -51,7 +52,7 @@ impl TryFrom<adt::Field> for sdt::StructField {
             name: field.name().clone(),
             data_type: Some(data_type),
             nullable: field.is_nullable(),
-            metadata: field.metadata().get(spec::SPARK_METADATA_JSON_KEY).cloned(),
+            metadata: metadata_json(&field),
         })
     }
 }

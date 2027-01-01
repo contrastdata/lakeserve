@@ -6,6 +6,7 @@ use datafusion_common::{ExprSchema, ScalarValue};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, lit};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::session::plan::PlanFormatter;
+use lakeserve_common_datafusion::type_name::string_literal;
 use lakeserve_sql_analyzer::expression::from_ast_expression;
 use lakeserve_sql_analyzer::parser::parse_expression;
 
@@ -120,10 +121,6 @@ fn sql(expression: &str, names: &[&str]) -> PlanResult<spec::Expr> {
         name: names.iter().map(|name| (*name).into()).collect(),
         metadata: None,
     })
-}
-
-fn string_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 fn array(items: impl IntoIterator<Item = String>) -> String {

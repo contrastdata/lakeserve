@@ -1,9 +1,12 @@
-use datafusion::arrow::datatypes::SchemaRef;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::logical_expr::InvariantLevel;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
 use datafusion::prelude::SessionContext;
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::column_metadata::output_fields;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::rename::schema::rename_schema;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
@@ -47,6 +50,7 @@ async fn analyzed_schema(ctx: &SessionContext, plan: spec::QueryPlan) -> SparkRe
     let resolver = PlanResolver::new(ctx, spark.plan_config()?);
     let NamedPlan { mut plan, fields } =
         resolver.resolve_named_plan(spec::Plan::Query(plan)).await?;
+    let described = output_fields(&plan);
     let session_state = ctx.state();
     let analyzer = session_state.analyzer();
     let config = session_state.config_options();
@@ -65,10 +69,15 @@ async fn analyzed_schema(ctx: &SessionContext, plan: spec::QueryPlan) -> SparkRe
             .analyze(plan, config.as_ref())
             .map_err(|error| error.context(rule.name()))?;
     }
-    Ok(if let Some(fields) = fields {
-        rename_schema(plan.schema().inner(), fields.as_slice())?
-    } else {
-        plan.schema().inner().clone()
+    let analyzed = plan.schema().fields().iter().zip(described);
+    let schema = analyzed.map(|(field, described)| {
+        let metadata = described.metadata().clone();
+        field.as_ref().clone().with_metadata(metadata)
+    });
+    let schema = Arc::new(Schema::new(schema.collect::<Vec<_>>()));
+    Ok(match fields {
+        Some(fields) => rename_schema(&schema, &fields)?,
+        None => schema,
     })
 }
 
