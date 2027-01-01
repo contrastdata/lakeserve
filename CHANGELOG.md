@@ -766,6 +766,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `WITH r AS (...) SELECT * FROM R` finds `r`. `spark.sql.caseSensitive = true` matches them
   exactly. As in Spark 4.2, one `WITH` clause cannot define two names that differ only in case.
 
+- `INSERT OVERWRITE` of an Iceberg table without new rows commits a snapshot with the operation
+  `delete` instead of `overwrite`, as Spark does.
+
 - `to_json` and `to_csv` write numbers, times, intervals and the keys of maps as Spark does:
   `{"a":1.50}` was `{"a":1.5}`, `1.0E10` was `10000000000.0`, and an interval in `to_json` failed.
   `to_json` takes the options `ignoreNullFields`, `pretty`, `timestampFormat`, `timestampNTZFormat` and
