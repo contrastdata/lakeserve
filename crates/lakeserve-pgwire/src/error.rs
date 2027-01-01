@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use lakeserve_common::error_condition::ErrorCondition;
 use lakeserve_common::storage_credentials::redact_storage_options as redact;
 use tonic::{Code, Status};
 use tonic_types::StatusExt;
@@ -41,8 +42,6 @@ pub(crate) mod code {
     pub const UNDEFINED_FUNCTION: &str = "42883";
     pub const UNDEFINED_OBJECT: &str = "42704";
     pub const UNDEFINED_PARAMETER: &str = "42P02";
-    pub const DUPLICATE_TABLE: &str = "42P07";
-    pub const DUPLICATE_SCHEMA: &str = "42P06";
     pub const DATATYPE_MISMATCH: &str = "42804";
     pub const SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION: &str = "42000";
     pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
@@ -226,6 +225,11 @@ pub(crate) fn from_status(status: &Status) -> PgError {
                 .unwrap_or_else(|| sqlstate_of_message(&message, class.as_deref())),
         },
     };
+    // PostgreSQL's messages do not repeat the code.
+    let message = match message.rsplit_once(" SQLSTATE: ") {
+        Some((text, state)) if state.len() == 5 => text.to_string(),
+        _ => message,
+    };
     let message = match code {
         code::UNDEFINED_COLUMN => undefined_column_message(&message).unwrap_or(message),
         _ => message,
@@ -301,30 +305,20 @@ pub(crate) fn session_closed() -> PgError {
     )
 }
 
-/// The SQLSTATE of a Spark error condition, which Spark mostly takes from PostgreSQL.
+/// The SQLSTATE of a Spark error condition. Spark takes most of them from PostgreSQL; this has
+/// PostgreSQL's for the conditions for which Spark has one of its own.
 fn sqlstate_of_condition(condition: Option<&str>) -> Option<&'static str> {
     let condition = condition?;
     let main = condition.split('.').next().unwrap_or(condition);
     Some(match main {
-        "TABLE_OR_VIEW_NOT_FOUND" => code::UNDEFINED_TABLE,
-        "UNRESOLVED_COLUMN" | "UNRESOLVED_FIELD" | "UNRESOLVED_MAP_KEY" => code::UNDEFINED_COLUMN,
-        "UNRESOLVED_ROUTINE" | "ROUTINE_NOT_FOUND" => code::UNDEFINED_FUNCTION,
         "SCHEMA_NOT_FOUND" => code::INVALID_SCHEMA_NAME,
         "CATALOG_NOT_FOUND" => code::INVALID_CATALOG_NAME,
-        "TABLE_OR_VIEW_ALREADY_EXISTS" => code::DUPLICATE_TABLE,
-        "SCHEMA_ALREADY_EXISTS" => code::DUPLICATE_SCHEMA,
-        "PARSE_SYNTAX_ERROR" | "PARSE_EMPTY_STATEMENT" => code::SYNTAX_ERROR,
-        "DIVIDE_BY_ZERO" | "INTERVAL_DIVIDED_BY_ZERO" => code::DIVISION_BY_ZERO,
+        "PARSE_EMPTY_STATEMENT" => code::SYNTAX_ERROR,
         "CAST_INVALID_INPUT" => code::INVALID_TEXT_REPRESENTATION,
-        "CAST_OVERFLOW"
-        | "ARITHMETIC_OVERFLOW"
-        | "NUMERIC_VALUE_OUT_OF_RANGE"
-        | "CAST_OVERFLOW_IN_TABLE_INSERT" => code::NUMERIC_VALUE_OUT_OF_RANGE,
         "DATATYPE_MISMATCH" | "INCOMPATIBLE_DATA_FOR_TABLE" => code::DATATYPE_MISMATCH,
         "NOT_NULL_ASSERT_VIOLATION" | "NOT_NULL_CONSTRAINT_VIOLATION" => code::NOT_NULL_VIOLATION,
-        "UNSUPPORTED_FEATURE" => code::FEATURE_NOT_SUPPORTED,
         "OPERATION_CANCELED" => code::QUERY_CANCELED,
-        _ => return None,
+        _ => ErrorCondition::named(condition)?.sql_state,
     })
 }
 
@@ -497,6 +491,19 @@ mod tests {
         ));
         assert_eq!(error.code, code::QUERY_CANCELED);
         assert_eq!(error.severity, Severity::Error);
+    }
+
+    #[test]
+    fn conditions_have_the_sqlstate_that_spark_gives_them() {
+        let error = from_status(&spark_status(
+            "SCALAR_SUBQUERY_TOO_MANY_ROWS",
+            "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned. SQLSTATE: 21000",
+        ));
+        assert_eq!(error.code, "21000");
+        assert_eq!(
+            error.message,
+            "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned."
+        );
     }
 
     #[test]

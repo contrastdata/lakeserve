@@ -23,6 +23,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   pages. What was left could stay resident, and count against queries, until more was freed beside
   it.
 
+- Errors reach Spark clients with the exception class, the SQLSTATE and the message parameters that
+  Spark gives them, for every [error condition](https://spark.apache.org/docs/4.1.1/sql-error-conditions.html)
+  that a message names: `CAST('a' AS INT)` raises `NumberFormatException` and a syntax error
+  `ParseException`, which were an `AnalysisException` and an `IllegalArgumentException`. PostgreSQL
+  clients get the SQLSTATEs of all these conditions too.
+
 - Values of different types that a function, `CASE`, an array, a map or a set operation puts together
   get the type that Spark gives them. With ANSI mode a string beside a number is read as that number:
   `array(1, '2')` is an `array<bigint>` and was an `array<string>`, and `SELECT 1 UNION ALL SELECT '2'`

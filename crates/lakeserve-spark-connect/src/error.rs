@@ -7,6 +7,7 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use lakeserve_common::actor::ActorSendError;
 use lakeserve_common::error::CommonError;
+use lakeserve_common::error_condition::ErrorDescription;
 use lakeserve_common_datafusion::error::{CommonErrorCause, UnavailableError};
 use lakeserve_plan::error::PlanError;
 use lakeserve_session::error::SessionError;
@@ -93,7 +94,7 @@ impl From<SqlError> for SparkError {
             SqlError::InvalidArgument(message) => SparkError::InvalidArgument(message),
             SqlError::NotSupported(message) => SparkError::NotSupported(message),
             SqlError::InternalError(message) => SparkError::InternalError(message),
-            SqlError::SqlParserError(e) => SparkError::InvalidArgument(e.to_string()),
+            SqlError::SqlParserError(message) => SparkError::ParseError(message),
             SqlError::NotImplemented(message) => SparkError::NotImplemented(message),
             SqlError::AnalysisError(message) => SparkError::AnalysisError(message),
         }
@@ -195,91 +196,126 @@ where
     }
 }
 
-#[derive(Debug, Clone)]
-#[expect(clippy::enum_variant_names)]
-pub(crate) enum SparkThrowable {
-    ParseException(String),
-    AnalysisException(String),
-    QueryExecutionException(String),
-    NumberFormatException(String),
-    IllegalArgumentException(String),
-    ArithmeticException(String),
-    UnsupportedOperationException(String),
-    ArrayIndexOutOfBoundsException(String),
-    DateTimeException(String),
-    SparkRuntimeException(String),
-    SparkSqlException(String),
-    IcebergValidationException(String),
+/// The classes of exceptions that clients know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SparkClass {
+    Parse,
+    Analysis,
+    QueryExecution,
+    NumberFormat,
+    IllegalArgument,
+    Arithmetic,
+    UnsupportedOperation,
+    ArrayIndexOutOfBounds,
+    DateTime,
+    SparkRuntime,
+    SparkSql,
+    IcebergValidation,
     /// A write whose commit may have taken effect although it failed, which Spark with Iceberg
     /// reports as Iceberg's exception, unwrapped, so that a client can tell it by its class.
-    CommitStateUnknownException(String),
+    CommitStateUnknown,
 }
 
-/// The class of [`SparkThrowable::CommitStateUnknownException`].
+/// The class of [`SparkClass::CommitStateUnknown`].
 pub(crate) const COMMIT_STATE_UNKNOWN_CLASS: &str =
     "org.apache.iceberg.exceptions.CommitStateUnknownException";
 
-impl SparkThrowable {
-    pub fn message(&self) -> &str {
+impl SparkClass {
+    fn name(self) -> &'static str {
         match self {
-            SparkThrowable::ParseException(message)
-            | SparkThrowable::AnalysisException(message)
-            | SparkThrowable::QueryExecutionException(message)
-            | SparkThrowable::NumberFormatException(message)
-            | SparkThrowable::IllegalArgumentException(message)
-            | SparkThrowable::ArithmeticException(message)
-            | SparkThrowable::UnsupportedOperationException(message)
-            | SparkThrowable::ArrayIndexOutOfBoundsException(message)
-            | SparkThrowable::DateTimeException(message)
-            | SparkThrowable::SparkRuntimeException(message)
-            | SparkThrowable::SparkSqlException(message)
-            | SparkThrowable::IcebergValidationException(message)
-            | SparkThrowable::CommitStateUnknownException(message) => message,
-        }
-    }
-
-    pub fn class_name(&self) -> &'static str {
-        match self {
-            SparkThrowable::ParseException(_) => {
-                "org.apache.spark.sql.catalyst.parser.ParseException"
-            }
-            SparkThrowable::AnalysisException(_) => "org.apache.spark.sql.AnalysisException",
-            SparkThrowable::QueryExecutionException(_) => {
-                "org.apache.spark.sql.execution.QueryExecutionException"
-            }
-            SparkThrowable::NumberFormatException(_) => "java.lang.NumberFormatException",
-            SparkThrowable::IllegalArgumentException(_) => "java.lang.IllegalArgumentException",
-            SparkThrowable::ArithmeticException(_) => "java.lang.ArithmeticException",
-            SparkThrowable::UnsupportedOperationException(_) => {
-                "java.lang.UnsupportedOperationException"
-            }
-            SparkThrowable::ArrayIndexOutOfBoundsException(_) => {
-                "java.lang.ArrayIndexOutOfBoundsException"
-            }
-            SparkThrowable::DateTimeException(_) => "java.time.DateTimeException",
-            SparkThrowable::SparkRuntimeException(_) => "org.apache.spark.SparkRuntimeException",
-            SparkThrowable::SparkSqlException(_) => "org.apache.spark.SparkSQLException",
-            SparkThrowable::IcebergValidationException(_) => {
-                "org.apache.iceberg.exceptions.ValidationException"
-            }
-            SparkThrowable::CommitStateUnknownException(_) => COMMIT_STATE_UNKNOWN_CLASS,
+            Self::Parse => "org.apache.spark.sql.catalyst.parser.ParseException",
+            Self::Analysis => "org.apache.spark.sql.AnalysisException",
+            Self::QueryExecution => "org.apache.spark.sql.execution.QueryExecutionException",
+            Self::NumberFormat => "java.lang.NumberFormatException",
+            Self::IllegalArgument => "java.lang.IllegalArgumentException",
+            Self::Arithmetic => "java.lang.ArithmeticException",
+            Self::UnsupportedOperation => "java.lang.UnsupportedOperationException",
+            Self::ArrayIndexOutOfBounds => "java.lang.ArrayIndexOutOfBoundsException",
+            Self::DateTime => "java.time.DateTimeException",
+            Self::SparkRuntime => "org.apache.spark.SparkRuntimeException",
+            Self::SparkSql => "org.apache.spark.SparkSQLException",
+            Self::IcebergValidation => "org.apache.iceberg.exceptions.ValidationException",
+            Self::CommitStateUnknown => COMMIT_STATE_UNKNOWN_CLASS,
         }
     }
 
     /// The class and the superclasses that Spark Connect lists in an error's `classes`, which
     /// clients match: Spark lists every superclass but `Object`, and no interfaces.
-    fn classes(&self) -> Vec<&'static str> {
+    fn names(self) -> Vec<&'static str> {
         let superclasses: &[&str] = match self {
-            SparkThrowable::CommitStateUnknownException(_) => &[
+            Self::CommitStateUnknown => &[
                 "java.lang.RuntimeException",
                 "java.lang.Exception",
                 "java.lang.Throwable",
             ],
             _ => &[],
         };
-        std::iter::once(self.class_name())
+        std::iter::once(self.name())
             .chain(superclasses.iter().copied())
             .collect()
+    }
+
+    /// The class of the exception that Spark raises for an error condition wherever it finds it.
+    /// None for one that it raises with several classes, or as an [`Self::Analysis`] error.
+    fn of_condition(error: &ErrorDescription) -> Option<Self> {
+        let main = error.condition.split('.').next()?;
+        Some(match main {
+            "PARSE_SYNTAX_ERROR" | "PARSE_EMPTY_STATEMENT" => Self::Parse,
+            "ARITHMETIC_OVERFLOW"
+            | "BINARY_ARITHMETIC_OVERFLOW"
+            | "CAST_OVERFLOW"
+            | "CAST_OVERFLOW_IN_TABLE_INSERT"
+            | "DATETIME_OVERFLOW"
+            | "DIVIDE_BY_ZERO"
+            | "INTERVAL_ARITHMETIC_OVERFLOW"
+            | "INTERVAL_DIVIDED_BY_ZERO"
+            | "NUMERIC_VALUE_OUT_OF_RANGE"
+            | "REMAINDER_BY_ZERO" => Self::Arithmetic,
+            "CAST_INVALID_INPUT" => {
+                let target = error.parameters.get("targetType").map(String::as_str);
+                match target.unwrap_or_default().trim_matches('"') {
+                    "BOOLEAN" => Self::SparkRuntime,
+                    target if target.starts_with("DATE") || target.starts_with("TIME") => {
+                        Self::DateTime
+                    }
+                    _ => Self::NumberFormat,
+                }
+            }
+            "CANNOT_PARSE_TIME"
+            | "CANNOT_PARSE_TIMESTAMP"
+            | "DATETIME_FIELD_OUT_OF_BOUNDS"
+            | "INVALID_TIMEZONE" => Self::DateTime,
+            "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => {
+                Self::ArrayIndexOutOfBounds
+            }
+            "DUPLICATED_MAP_KEY"
+            | "INVALID_INDEX_OF_ZERO"
+            | "MERGE_CARDINALITY_VIOLATION"
+            | "NOT_NULL_ASSERT_VIOLATION"
+            | "NULL_MAP_KEY"
+            | "USER_RAISED_EXCEPTION" => Self::SparkRuntime,
+            "TABLE_OR_VIEW_ALREADY_EXISTS" | "SCHEMA_ALREADY_EXISTS" => Self::Analysis,
+            _ => return None,
+        })
+    }
+}
+
+/// An exception that a client raises for an error.
+#[derive(Debug, Clone)]
+pub(crate) struct SparkThrowable {
+    class: SparkClass,
+    message: String,
+}
+
+impl SparkThrowable {
+    /// The exception of the error condition in `message`, or else one of `class`.
+    fn new(class: SparkClass, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let condition = ErrorDescription::of(&message);
+        let class = condition
+            .and_then(|error| SparkClass::of_condition(&error))
+            .unwrap_or(class);
+        Self { class, message }
     }
 }
 
@@ -294,6 +330,10 @@ impl SparkThrowable {
 /// (3x + 4/3x). A cap of 2500 bytes leaves room for `ErrorInfo` details and other
 /// gRPC headers in addition to the duplicated status message.
 const MAX_GRPC_STATUS_MESSAGE_LEN: usize = 2500;
+
+/// The longest parameters of a message that its status carries, which has to leave room for the
+/// message: see [`MAX_GRPC_STATUS_MESSAGE_LEN`].
+const MAX_MESSAGE_PARAMETERS_LEN: usize = 1000;
 
 const TRUNCATED_MARKER: &str = "\n[truncated]\n";
 
@@ -321,53 +361,38 @@ fn truncate_grpc_message(message: &str) -> String {
     )
 }
 
-/// The Spark error condition a message starts with, as in `[CONDITION.SUBCONDITION] text`,
-/// also after the `kind: ` prefixes that wrapping errors put in front of it.
-fn error_condition(message: &str) -> Option<&str> {
-    std::iter::once(message)
-        .chain(message.match_indices(": [").map(|(i, _)| &message[i + 2..]))
-        .find_map(leading_condition)
-}
-
-fn leading_condition(message: &str) -> Option<&str> {
-    let (condition, _) = message.strip_prefix('[')?.split_once(']')?;
-    let valid = condition.starts_with(|c: char| c.is_ascii_uppercase())
-        && condition
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '.');
-    valid.then_some(condition)
-}
-
 impl From<SparkThrowable> for Status {
     fn from(throwable: SparkThrowable) -> Status {
-        let class = throwable.class_name();
+        let SparkThrowable { class, mut message } = throwable;
 
         let mut metadata = HashMap::new();
         // We do not add the "stackTrace" field since the Java stack trace is not available.
-        metadata.insert(
-            "classes".into(),
-            format!(
-                "[{}]",
-                throwable
-                    .classes()
-                    .iter()
-                    .map(|class| format!("\"{class}\""))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-        );
-        if let Some(condition) = error_condition(throwable.message()) {
-            metadata.insert("errorClass".into(), condition.to_string());
+        let classes = class.names().into_iter().map(|name| format!("\"{name}\""));
+        let classes = classes.collect::<Vec<_>>().join(",");
+        metadata.insert("classes".into(), format!("[{classes}]"));
+        if let Some(error) = ErrorDescription::of(&message) {
+            metadata.insert("errorClass".into(), error.condition.to_string());
+            let parameters = serde_json::to_string(&error.parameters).unwrap_or_default();
+            if !error.parameters.is_empty() && parameters.len() <= MAX_MESSAGE_PARAMETERS_LEN {
+                metadata.insert("messageParameters".into(), parameters);
+            }
+            if let Some(sql_state) = error.sql_state {
+                metadata.insert("sqlState".into(), sql_state.to_string());
+                // Spark ends the text of a condition with its SQLSTATE.
+                if !message.contains("SQLSTATE: ") {
+                    message = format!("{} SQLSTATE: {sql_state}", message.trim_end());
+                }
+            }
         }
 
         let mut details = ErrorDetails::new();
-        details.set_error_info(class, "org.apache.spark", metadata);
+        details.set_error_info(class.name(), "org.apache.spark", metadata);
 
         // Truncate the message if it exceeds the maximum length.
         // gRPC has a hard limit of 16384 bytes for total metadata size.
         // Both `grpc-message` and `grpc-status-details-bin` encode the message,
         // so long messages can easily exceed the limit.
-        let message = truncate_grpc_message(throwable.message());
+        let message = truncate_grpc_message(&message);
 
         // The original Spark Connect server implementation uses the "INTERNAL" status code
         // for all Spark exceptions, so we do the same here.
@@ -378,96 +403,65 @@ impl From<SparkThrowable> for Status {
 
 impl From<CommonErrorCause> for SparkThrowable {
     fn from(value: CommonErrorCause) -> Self {
-        match value {
-            CommonErrorCause::NotImplemented(x) => SparkThrowable::UnsupportedOperationException(x),
-            CommonErrorCause::InvalidArgument(x) => SparkThrowable::IllegalArgumentException(x),
-            CommonErrorCause::Unknown(x)
-                if matches!(
-                    error_condition(&x),
-                    Some("TABLE_OR_VIEW_ALREADY_EXISTS" | "SCHEMA_ALREADY_EXISTS")
-                ) =>
+        let class = match &value {
+            CommonErrorCause::NotImplemented(_) => SparkClass::UnsupportedOperation,
+            CommonErrorCause::InvalidArgument(_) => SparkClass::IllegalArgument,
+            CommonErrorCause::Unknown(_) | CommonErrorCause::Internal(_) => {
+                SparkClass::SparkRuntime
+            }
+            CommonErrorCause::CommitStateUnknown(_) => SparkClass::CommitStateUnknown,
+            CommonErrorCause::CommitValidation(_) => SparkClass::IcebergValidation,
+            CommonErrorCause::Io(_)
+            | CommonErrorCause::ArrowMemory(_)
+            | CommonErrorCause::ArrowCompute(_)
+            | CommonErrorCause::ArrowIpc(_)
+            | CommonErrorCause::ArrowCDataInterface(_)
+            | CommonErrorCause::FormatCsv(_)
+            | CommonErrorCause::FormatJson(_)
+            | CommonErrorCause::FormatParquet(_)
+            | CommonErrorCause::FormatAvro(_)
+            | CommonErrorCause::ArrowDictionaryKeyOverflow(_)
+            | CommonErrorCause::ArrowRunEndIndexOverflow(_)
+            | CommonErrorCause::ArrowOffsetOverflow(_) => SparkClass::QueryExecution,
+            CommonErrorCause::ArrowDivideByZero(_)
+            | CommonErrorCause::ArrowArithmeticOverflow(_) => SparkClass::Arithmetic,
+            CommonErrorCause::ArrowParse(_) => SparkClass::Parse,
+            CommonErrorCause::ArrowCast(message) => class_of_cast_error(message),
+            // The text of a timestamp that does not have its format.
+            CommonErrorCause::Execution(message)
+                if message.starts_with("Error parsing timestamp") =>
             {
-                SparkThrowable::AnalysisException(x)
+                SparkClass::DateTime
             }
-            CommonErrorCause::Unknown(x) | CommonErrorCause::Internal(x) => {
-                SparkThrowable::SparkRuntimeException(x)
+            CommonErrorCause::Schema(_)
+            | CommonErrorCause::Plan(_)
+            | CommonErrorCause::Configuration(_)
+            | CommonErrorCause::Execution(_) => SparkClass::Analysis,
+        };
+        let message = value.to_string();
+        match class {
+            // Iceberg's exceptions are told by their class alone.
+            SparkClass::CommitStateUnknown | SparkClass::IcebergValidation => {
+                Self { class, message }
             }
-            CommonErrorCause::CommitStateUnknown(x) => {
-                SparkThrowable::CommitStateUnknownException(x)
-            }
-            CommonErrorCause::CommitValidation(x) => SparkThrowable::IcebergValidationException(x),
-            CommonErrorCause::Io(x)
-            | CommonErrorCause::ArrowMemory(x)
-            | CommonErrorCause::ArrowCompute(x)
-            | CommonErrorCause::ArrowIpc(x)
-            | CommonErrorCause::ArrowCDataInterface(x)
-            | CommonErrorCause::FormatCsv(x)
-            | CommonErrorCause::FormatJson(x)
-            | CommonErrorCause::FormatParquet(x)
-            | CommonErrorCause::FormatAvro(x)
-            | CommonErrorCause::ArrowDictionaryKeyOverflow(x)
-            | CommonErrorCause::ArrowRunEndIndexOverflow(x)
-            | CommonErrorCause::ArrowOffsetOverflow(x) => {
-                SparkThrowable::QueryExecutionException(x)
-            }
-            CommonErrorCause::ArrowDivideByZero(x)
-            | CommonErrorCause::ArrowArithmeticOverflow(x) => {
-                SparkThrowable::ArithmeticException(x)
-            }
-            CommonErrorCause::ArrowParse(x) => SparkThrowable::ParseException(x),
-            CommonErrorCause::ArrowCast(x) => cast_error_to_throwable(x),
-            CommonErrorCause::Schema(x)
-            | CommonErrorCause::Plan(x)
-            | CommonErrorCause::Configuration(x) => SparkThrowable::AnalysisException(x),
-            CommonErrorCause::Execution(x) => {
-                if error_condition(&x) == Some("CAST_OVERFLOW_IN_TABLE_INSERT") {
-                    SparkThrowable::ArithmeticException(x)
-                } else if matches!(
-                    error_condition(&x),
-                    Some(
-                        "NOT_NULL_ASSERT_VIOLATION"
-                            | "MERGE_CARDINALITY_VIOLATION"
-                            | "INVALID_INDEX_OF_ZERO"
-                    )
-                ) {
-                    SparkThrowable::SparkRuntimeException(x)
-                } else if is_timestamp_parse_error(&x) {
-                    SparkThrowable::DateTimeException(x)
-                } else if is_array_index_out_of_bounds_error(&x) {
-                    SparkThrowable::ArrayIndexOutOfBoundsException(x)
-                } else {
-                    SparkThrowable::AnalysisException(x)
-                }
-            }
+            class => Self::new(class, message),
         }
     }
 }
 
-fn is_timestamp_parse_error(message: &str) -> bool {
-    message.starts_with("Error parsing timestamp")
-}
-
-fn is_array_index_out_of_bounds_error(message: &str) -> bool {
-    message.contains("[INVALID_ARRAY_INDEX]")
-        || message.contains("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT]")
-}
-
-fn cast_error_to_throwable(message: String) -> SparkThrowable {
-    // Spark ANSI cast failures map by target type:
-    //   numeric target -> NumberFormatException   (CAST('abc' AS DOUBLE/INT/...))
-    //   boolean target -> SparkRuntimeException    (CAST('abc' AS BOOLEAN))
-    // Arrow's `CastError` message ends with "to value of <Type> type".
+/// Arrow's `CastError` message ends with "to value of <Type> type".
+fn class_of_cast_error(message: &str) -> SparkClass {
     if message.contains("Boolean type") {
-        SparkThrowable::SparkRuntimeException(message)
+        SparkClass::SparkRuntime
     } else if [
         "Int8", "Int16", "Int32", "Int64", "UInt", "Float16", "Float32", "Float64", "Decimal",
     ]
     .iter()
     .any(|t| message.contains(t))
     {
-        SparkThrowable::NumberFormatException(message)
+        SparkClass::NumberFormat
     } else {
-        SparkThrowable::AnalysisException(message)
+        SparkClass::Analysis
     }
 }
 
@@ -511,17 +505,19 @@ fn spark_error_status(error: SparkError) -> Status {
                 }
             }
             e @ SparkError::MissingArgument(_) | e @ SparkError::InvalidArgument(_) => {
-                SparkThrowable::IllegalArgumentException(e.to_string()).into()
+                SparkThrowable::new(SparkClass::IllegalArgument, e.to_string()).into()
             }
-            SparkError::IoError(e) => SparkThrowable::QueryExecutionException(e.to_string()).into(),
+            SparkError::IoError(e) => {
+                SparkThrowable::new(SparkClass::QueryExecution, e.to_string()).into()
+            }
             SparkError::JsonError(e) => {
-                SparkThrowable::IllegalArgumentException(e.to_string()).into()
+                SparkThrowable::new(SparkClass::IllegalArgument, e.to_string()).into()
             }
             SparkError::NotImplemented(s) | SparkError::NotSupported(s) => {
-                SparkThrowable::UnsupportedOperationException(s).into()
+                SparkThrowable::new(SparkClass::UnsupportedOperation, s).into()
             }
-            SparkError::AnalysisError(s) => SparkThrowable::AnalysisException(s).into(),
-            SparkError::ParseError(s) => SparkThrowable::ParseException(s).into(),
+            SparkError::AnalysisError(s) => SparkThrowable::new(SparkClass::Analysis, s).into(),
+            SparkError::ParseError(s) => SparkThrowable::new(SparkClass::Parse, s).into(),
             e @ SparkError::SendError(_) => {
                 Status::cancelled(truncate_grpc_message(&e.to_string()))
             }
@@ -533,7 +529,7 @@ fn spark_error_status(error: SparkError) -> Status {
                 Status::unavailable(truncate_grpc_message(&e.to_string()))
             }
             e @ SparkError::OperationCanceled => {
-                SparkThrowable::SparkSqlException(e.to_string()).into()
+                SparkThrowable::new(SparkClass::SparkSql, e.to_string()).into()
             }
         }
     }
@@ -620,19 +616,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_catalog_conflicts_are_analysis_errors() {
-        for condition in ["TABLE_OR_VIEW_ALREADY_EXISTS", "SCHEMA_ALREADY_EXISTS"] {
-            let throwable = SparkThrowable::from(CommonErrorCause::Unknown(format!(
-                "[{condition}] already exists"
-            )));
-            assert_eq!(
-                throwable.class_name(),
-                "org.apache.spark.sql.AnalysisException"
-            );
-        }
-    }
-
-    #[test]
     fn a_commit_that_may_have_taken_effect_is_iceberg_s_exception() {
         use lakeserve_common_datafusion::error::CommitStateUnknownError;
         // As the catalog reports it, and as a metadata write does.
@@ -674,7 +657,10 @@ mod tests {
             );
         }
         // Other classes keep their one-class list.
-        let status = Status::from(SparkThrowable::SparkRuntimeException("x".to_string()));
+        let status = Status::from(SparkThrowable::new(
+            SparkClass::SparkRuntime,
+            "x".to_string(),
+        ));
         assert_eq!(
             status
                 .get_details_error_info()
@@ -683,70 +669,120 @@ mod tests {
         );
     }
 
-    #[test]
-    fn write_execution_errors_keep_their_spark_classes() {
-        for (condition, class) in [
-            (
-                "CAST_OVERFLOW_IN_TABLE_INSERT",
-                "java.lang.ArithmeticException",
-            ),
-            (
-                "NOT_NULL_ASSERT_VIOLATION",
-                "org.apache.spark.SparkRuntimeException",
-            ),
-            (
-                "MERGE_CARDINALITY_VIOLATION",
-                "org.apache.spark.SparkRuntimeException",
-            ),
-        ] {
-            let throwable = SparkThrowable::from(CommonErrorCause::Execution(format!(
-                "[{condition}] write failed"
-            )));
-            assert_eq!(throwable.class_name(), class);
-            let status = Status::from(throwable);
-            assert_eq!(
-                status
-                    .get_error_details()
-                    .error_info()
-                    .and_then(|info| info.metadata.get("errorClass")),
-                Some(&condition.to_string())
-            );
-        }
+    /// The class, the condition, the SQLSTATE and the parameters that a client reads.
+    fn read(status: &Status) -> [String; 4] {
+        let info = status.get_details_error_info();
+        let entry = |key| {
+            let info = info.as_ref();
+            info.and_then(|info| info.metadata.get(key).cloned())
+                .unwrap_or_default()
+        };
+        [
+            info.as_ref()
+                .map(|info| info.reason.clone())
+                .unwrap_or_default(),
+            entry("errorClass"),
+            entry("sqlState"),
+            entry("messageParameters"),
+        ]
     }
 
     #[test]
-    fn error_conditions_are_read_from_the_message() {
-        assert_eq!(
-            error_condition("[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write"),
-            Some("INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST")
-        );
-        assert_eq!(error_condition("[1] not a condition"), None);
-        assert_eq!(
-            error_condition(
-                "error in DataFusion: Error during planning: [NOT_SUPPORTED_CHANGE_COLUMN] Cannot change"
+    fn errors_of_a_condition_are_those_of_spark() {
+        let cast = |target| {
+            format!(
+                "[CAST_INVALID_INPUT] The value 'a' of the type \"STRING\" cannot be cast to \
+                 \"{target}\" because it is malformed. Correct the value as per the syntax, or change \
+                 its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
+            )
+        };
+        for (message, class, condition, sql_state) in [
+            (
+                "[CAST_OVERFLOW_IN_TABLE_INSERT] write failed".to_string(),
+                "java.lang.ArithmeticException",
+                "CAST_OVERFLOW_IN_TABLE_INSERT",
+                "22003",
             ),
-            Some("NOT_SUPPORTED_CHANGE_COLUMN")
-        );
-        assert_eq!(error_condition("values: [1, 2] differ"), None);
-        assert_eq!(error_condition("Table already exists: t"), None);
-
-        let status = Status::from(SparkThrowable::AnalysisException(
-            "[TABLE_OR_VIEW_NOT_FOUND] The table or view `t` cannot be found.".to_string(),
-        ));
-        let info = status.get_error_details().error_info().cloned();
+            (
+                "[NOT_NULL_ASSERT_VIOLATION] write failed".to_string(),
+                "org.apache.spark.SparkRuntimeException",
+                "NOT_NULL_ASSERT_VIOLATION",
+                "42000",
+            ),
+            (
+                "[SCHEMA_ALREADY_EXISTS] exists".to_string(),
+                "org.apache.spark.sql.AnalysisException",
+                "SCHEMA_ALREADY_EXISTS",
+                "42P06",
+            ),
+            (
+                cast("INT"),
+                "java.lang.NumberFormatException",
+                "CAST_INVALID_INPUT",
+                "22018",
+            ),
+            (
+                cast("TIMESTAMP_NTZ"),
+                "java.time.DateTimeException",
+                "CAST_INVALID_INPUT",
+                "22018",
+            ),
+            (
+                cast("BOOLEAN"),
+                "org.apache.spark.SparkRuntimeException",
+                "CAST_INVALID_INPUT",
+                "22018",
+            ),
+        ] {
+            // The same whatever layer reports it.
+            for cause in [
+                CommonErrorCause::Execution(message.clone()),
+                CommonErrorCause::Unknown(message.clone()),
+                CommonErrorCause::Plan(message.clone()),
+            ] {
+                let status = Status::from(SparkThrowable::from(cause));
+                let [found, name, state, _] = read(&status);
+                assert_eq!(
+                    [found.as_str(), &name, &state],
+                    [class, condition, sql_state]
+                );
+                let end = format!(" SQLSTATE: {sql_state}");
+                assert!(status.message().ends_with(&end), "{}", status.message());
+            }
+        }
+        let error = SparkThrowable::from(CommonErrorCause::Execution(cast("INT")));
+        let [.., parameters] = read(&Status::from(error));
         assert_eq!(
-            info.and_then(|info| info.metadata.get("errorClass").cloned()),
-            Some("TABLE_OR_VIEW_NOT_FOUND".to_string())
+            parameters,
+            r#"{"expression":"'a'","sourceType":"\"STRING\"","targetType":"\"INT\""}"#
         );
+
+        // A condition that several exceptions have keeps the class of its cause.
+        let message = "[INVALID_CONF_VALUE.TIME_ZONE] text. SQLSTATE: 22022";
+        let error = SparkError::InvalidArgument(message.to_string());
+        let status = Status::from(error);
+        assert_eq!(
+            read(&status),
+            [
+                "java.lang.IllegalArgumentException",
+                "INVALID_CONF_VALUE.TIME_ZONE",
+                "22022",
+                ""
+            ]
+        );
+        assert!(status.message().ends_with(message), "{}", status.message());
+        // So does one that Spark does not know.
+        let status = Status::from(SparkError::AnalysisError("[NOPE] text".to_string()));
+        let class = "org.apache.spark.sql.AnalysisException";
+        assert_eq!(read(&status), [class, "NOPE", "", ""]);
+        assert_eq!(status.message(), "[NOPE] text");
     }
 
     #[test]
     fn execution_timestamp_parse_error_maps_to_datetime_exception() {
-        let throwable = SparkThrowable::from(CommonErrorCause::Execution(
+        let error = SparkThrowable::from(CommonErrorCause::Execution(
             "Error parsing timestamp from '2023-01-01' using format '%d-%m-%Y': input contains invalid characters".to_string(),
         ));
-
-        assert!(matches!(&throwable, SparkThrowable::DateTimeException(_)));
-        assert_eq!(throwable.class_name(), "java.time.DateTimeException");
+        assert_eq!(error.class.name(), "java.time.DateTimeException");
     }
 }

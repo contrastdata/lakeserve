@@ -36,8 +36,9 @@ under the Apache License, Version 2.0, and modified for Lakeserve where it is no
 - Apache Spark (https://github.com/apache/spark): the Spark Connect protocol in
   crates/lakeserve-spark-connect/proto/spark/connect, the descriptions of Spark's functions and
   configuration in crates/lakeserve-plan/data and crates/lakeserve-spark-connect/data, the
-  descriptions of the data source options in crates/lakeserve-data-source/data/options, and the
-  ports of Spark's algorithms that source comments name in crates/lakeserve-function
+  descriptions of the data source options in crates/lakeserve-data-source/data/options, the
+  error conditions in crates/lakeserve-common/data/error_conditions.tsv, and the ports of Spark's
+  algorithms that source comments name in crates/lakeserve-function
   (XORShiftRandom, NumericHistogram, QuantileSummaries, NumberConverter, ToNumberParser and
   SparkDateTimeUtils.stringToTimestamp).
 - Apache Iceberg (https://github.com/apache/iceberg): the REST catalog specification in

@@ -5,6 +5,7 @@
 pub mod actor;
 pub mod config;
 pub mod error;
+pub mod error_condition;
 pub mod geoarrow;
 pub mod gold_data;
 pub mod runtime;

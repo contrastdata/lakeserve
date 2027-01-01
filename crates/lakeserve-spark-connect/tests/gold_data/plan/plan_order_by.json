@@ -426,7 +426,7 @@
       "input": "select * from my_tvf(arg1 => table(1) order by col1)",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'order'. SQLSTATE: 42601 (line 1, pos 38)\n\n== SQL ==\nselect * from my_tvf(arg1 => table(1) order by col1)\n--------------------------------------^^^\n",
       "output": {
-        "failure": "invalid argument: found order at 38:43 expected 'WITH', 'PARTITION', 'DISTRIBUTE', '.', '[', '::', ':', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', ',', or ')'"
+        "failure": "parse error: found order at 38:43 expected 'WITH', 'PARTITION', 'DISTRIBUTE', '.', '[', '::', ':', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', ',', or ')'"
       }
     },
     {
@@ -596,7 +596,7 @@
       "input": "select * from my_tvf(arg1 => table(select col1, col2, col3 from v2) distribute by col1, col2 order by col2 asc, col3 desc)",
       "exception": "\nThe table function call includes a table argument with an invalid partitioning/ordering specification: the PARTITION BY clause included multiple expressions without parentheses surrounding them; please add parentheses around these expressions and then retry the query again.\n== SQL (line 1, position 30) ==\nselect * from my_tvf(arg1 => table(select col1, col2, col3 from v2) distribute by col1, col2 order by col2 asc, col3 desc)\n                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "invalid argument: found order at 93:98 expected '->', '.', '(', string, '[', '::', ':', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', '=>', ',', or ')'"
+        "failure": "parse error: found order at 93:98 expected '->', '.', '(', string, '[', '::', ':', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', '=>', ',', or ')'"
       }
     },
     {
@@ -766,7 +766,7 @@
       "input": "select * from my_tvf(arg1 => table(select col1, col2, col3 from v2) partition by col1, col2 order by col2 asc, col3 desc)",
       "exception": "\nThe table function call includes a table argument with an invalid partitioning/ordering specification: the PARTITION BY clause included multiple expressions without parentheses surrounding them; please add parentheses around these expressions and then retry the query again.\n== SQL (line 1, position 30) ==\nselect * from my_tvf(arg1 => table(select col1, col2, col3 from v2) partition by col1, col2 order by col2 asc, col3 desc)\n                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "invalid argument: found order at 92:97 expected '->', '.', '(', string, '[', '::', ':', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', '=>', ',', or ')'"
+        "failure": "parse error: found order at 92:97 expected '->', '.', '(', string, '[', '::', ':', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', '=>', ',', or ')'"
       }
     },
     {
