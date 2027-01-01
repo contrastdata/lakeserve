@@ -326,19 +326,22 @@ These options are accepted and ignored.
 Reads and writes newline-delimited JSON, one object per line. Compressed files are recognized as
 for CSV.
 
-Without options, a malformed line fails the read. With any of the options from `mode` on in the
-table below, or a column `_corrupt_record` in the schema, files are read as Spark reads them: a
-line with an array has a row for each element, and the `mode` says what becomes of a malformed
-line. Set `mode` to `PERMISSIVE` to read on past such lines.
+Files are read as Spark reads them. A line with an array has a row for each element, blank lines
+have none, and the `mode` says what becomes of a malformed line or of a value that is not of the
+type of its column: by default it is NULL, and the column `_corrupt_record` has the text of the
+line. Set `mode` to `FAILFAST` for an error instead.
+
+Without a schema, all lines are read for the types of the columns first, which are in the order of
+their names. Pass a schema, or set `schemaInferMaxRecords`, to read large files once.
 
 ### Read options
 
 | Property | Default | Meaning | Status |
 |---|---|---|---|
-| `schemaInferMaxRecords` (`schema_infer_max_records`) | `1000` | Number of lines read to infer the schema, across the sampled files. | Stable |
+| `schemaInferMaxRecords` (`schema_infer_max_records`) | all | Number of lines read to infer the schema, from the first files. Spark has no such option. | Stable |
 | `dropFieldIfAllNull` (`drop_field_if_all_null`) | `false` | Drops fields whose values are all null or empty arrays from the inferred schema. | Stable |
 | `pathGlobFilter` (`path_glob_filter`) | none | Reads only files whose names match this glob pattern. | Stable |
-| `mode` | none | For malformed rows, and values that are not of the type of their column. `PERMISSIVE` reads them as NULL, `DROPMALFORMED` leaves the row out, `FAILFAST` fails. | Experimental |
+| `mode` | `PERMISSIVE` | For malformed rows, and values that are not of the type of their column. `PERMISSIVE` reads them as NULL, `DROPMALFORMED` leaves the row out, `FAILFAST` fails. | Experimental |
 | `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | `_corrupt_record` | The column for the text of such rows, if the schema has it. An inferred schema has it when the sampled lines need it. | Experimental |
 | `multiLine` (`multi_line`) | `false` | Reads each file as one document: an object, or an array with an object for each row. | Experimental |
 | `lineSep` (`line_sep`, `terminator`) | `\n`, `\r` or `\r\n` | What ends a line. A file with a longer one than an ASCII character is read by one thread. | Experimental |

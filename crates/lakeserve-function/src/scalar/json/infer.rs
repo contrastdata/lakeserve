@@ -32,7 +32,10 @@ impl From<Malformed> for InferError {
 
 impl InferError {
     fn negative_scale(scale: i64) -> DataFusionError {
-        plan_datafusion_err!("Negative scale is not allowed: '{scale}'")
+        plan_datafusion_err!(
+            "[NEGATIVE_SCALE_DISALLOWED] Negative scale is not allowed: '{scale}'. Set the config \
+             \"spark.sql.legacy.allowNegativeScaleOfDecimal\" to \"true\" to allow it. SQLSTATE: 0A000"
+        )
     }
 
     /// The error of a function whose argument is `json`.
@@ -102,7 +105,11 @@ impl InferOptions {
         })
     }
 
+    /// An empty string tells no type, as writers of JSON use it for a missing value.
     fn infer_string(&self, text: &str) -> InferredType {
+        if text.is_empty() {
+            return InferredType::Null;
+        }
         if self.prefers_decimal
             // As Java reads a decimal of the locale en-US.
             && let Some((precision, scale)) = decimal_digits(&text.replace(',', ""))
@@ -190,9 +197,14 @@ impl RowInference {
             // Not a row, so its text is read into a column for such.
             _ => InferredType::Struct(vec![(mode.corrupt_record.clone(), InferredType::String)]),
         };
-        let row = std::mem::replace(&mut self.row, InferredType::Null);
-        self.row = merge_types(row, rows);
+        self.merge(Self { row: rows });
         Ok(())
+    }
+
+    /// Takes in the types of other rows.
+    pub(super) fn merge(&mut self, other: Self) {
+        let row = std::mem::replace(&mut self.row, InferredType::Null);
+        self.row = merge_types(row, other.row);
     }
 
     /// The type as a DDL string, or `None` if there are no fields.

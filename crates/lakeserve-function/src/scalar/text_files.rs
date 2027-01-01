@@ -19,6 +19,17 @@ pub enum TextFileReader {
     Json(JsonFileReader),
 }
 
+/// Learns the types of the columns of files from their texts.
+pub trait TextTypes: Send + 'static {
+    /// How many rows are still to be read.
+    fn limit(&self) -> usize;
+
+    fn read(&mut self, texts: &StringArray) -> Result<()>;
+
+    /// Tells that there are no more texts.
+    fn finish(&mut self) -> Result<()>;
+}
+
 /// Reads the rows of one file, or of a part of it.
 pub enum TextFileRows {
     Csv(Box<CsvRows>),

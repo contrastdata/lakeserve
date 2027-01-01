@@ -3,29 +3,24 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::Session;
-use datafusion::common::runtime::SpawnedTask;
 use datafusion_common::cast::as_string_array;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion_common::{Result, internal_err};
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::file_stream::FileOpener;
-use futures::{StreamExt, TryStreamExt, stream};
-use lakeserve_function::scalar::csv::{CsvFileReader, CsvFileTypes};
+use futures::TryStreamExt;
+use lakeserve_function::scalar::csv::CsvFileReader;
 use lakeserve_function::scalar::text_files::TextFileReader;
-use object_store::ObjectMeta;
 
 use super::source::CsvSource;
 use crate::formats::text::rows::TextRowsSource;
-use crate::formats::text::source::TextOpener;
+use crate::formats::text::schema::SampledTexts;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::infer_listing_compression;
 use crate::options::r#gen::CsvReadOptions;
-
-/// How many bytes of a file are read by one task for its types.
-const INFERRED_PIECE_SIZE: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CsvReadFormat {
@@ -40,40 +35,6 @@ impl CsvReadFormat {
             TextFileReader::Json(_) => internal_err!("CSV files are not read as JSON"),
         }
     }
-
-    /// The parts of a file that are read on their own.
-    fn pieces(
-        &self,
-        object: &ObjectMeta,
-        compression: CompressionTypeVariant,
-    ) -> Result<Vec<PartitionedFile>> {
-        let file = PartitionedFile::from(object.clone());
-        if !self.reader.can_split()? || compression != CompressionTypeVariant::UNCOMPRESSED {
-            return Ok(vec![file]);
-        }
-        let starts = (0..object.size).step_by(INFERRED_PIECE_SIZE as usize);
-        let piece = |start: u64| {
-            let end = object.size.min(start + INFERRED_PIECE_SIZE);
-            file.clone().with_range(start as i64, end as i64)
-        };
-        Ok(starts.map(piece).collect())
-    }
-}
-
-/// Reads the types of a part of a file.
-async fn read_types(
-    texts: Arc<TextOpener>,
-    file: PartitionedFile,
-    mut types: CsvFileTypes,
-) -> Result<CsvFileTypes> {
-    let mut batches = texts.open(file)?.await?;
-    while !types.is_done()
-        && let Some(batch) = batches.try_next().await?
-    {
-        types.read(as_string_array(batch.column(0))?)?;
-    }
-    types.finish()?;
-    Ok(types)
 }
 
 #[async_trait::async_trait]
@@ -94,6 +55,10 @@ impl ReadFormat for CsvReadFormat {
         Ok(infer_listing_compression(files)?.unwrap_or(CompressionTypeVariant::UNCOMPRESSED))
     }
 
+    fn infers_from_all_files(&self) -> bool {
+        self.options.infer_schema
+    }
+
     async fn infer_schema(
         &self,
         ctx: &dyn Session,
@@ -101,61 +66,26 @@ impl ReadFormat for CsvReadFormat {
         compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
         let mut schema = self.csv_reader()?.infer()?;
-        let mut objects = vec![];
+        let texts = SampledTexts::try_new(ctx, &self.reader, files, compression)?;
         let mut has_names = false;
-        for group in files {
-            let texts = TextRowsSource::open_texts(
-                &self.reader,
-                ctx.config().batch_size(),
-                compression.into(),
-                Arc::clone(&group.store),
-            )?;
-            let texts = Arc::new(texts);
-            for object in &group.objects {
-                if !has_names {
-                    let file = PartitionedFile::from(object.clone());
-                    let mut batches = texts.open(file)?.await?;
-                    while !has_names && let Some(batch) = batches.try_next().await? {
-                        has_names = schema.read_names(as_string_array(batch.column(0))?)?;
-                    }
-                }
-                objects.push((Arc::clone(&texts), object));
+        for (texts, object) in texts.objects() {
+            let mut batches = texts
+                .open(PartitionedFile::from((*object).clone()))?
+                .await?;
+            while !has_names && let Some(batch) = batches.try_next().await? {
+                has_names = schema.read_names(as_string_array(batch.column(0))?)?;
+            }
+            if has_names {
+                break;
             }
         }
-        let schema = Arc::new(schema);
         if !self.options.infer_schema {
             return Ok(Arc::new(Schema::new(schema.finish(&[])?)));
         }
-        let mut types = vec![];
-        if let Some(mut limit) = self.options.schema_infer_max_records {
-            for (texts, object) in objects {
-                let file = PartitionedFile::from(object.clone());
-                let read = read_types(texts, file, schema.types_of(true, limit)).await?;
-                limit = read.limit();
-                types.push(read);
-            }
-        } else {
-            let mut pieces = vec![];
-            for (texts, object) in objects {
-                for piece in self.pieces(object, compression)? {
-                    pieces.push((Arc::clone(&texts), piece));
-                }
-            }
-            let schema = &schema;
-            let tasks = pieces.into_iter().map(|(texts, piece)| {
-                let from_start = piece.range.as_ref().is_none_or(|range| range.start == 0);
-                let types = schema.types_of(from_start, usize::MAX);
-                let task = SpawnedTask::spawn(read_types(texts, piece, types));
-                async move {
-                    let types = task.join_unwind().await;
-                    types.map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?
-                }
-            });
-            types = stream::iter(tasks)
-                .buffered(ctx.config().target_partitions().max(1))
-                .try_collect()
-                .await?;
-        }
+        let schema = Arc::new(schema);
+        let limit = self.options.schema_infer_max_records;
+        let types = |from_start, limit| schema.types_of(from_start, limit);
+        let types = texts.read_types(ctx, limit, types).await?;
         Ok(Arc::new(Schema::new(schema.finish(&types)?)))
     }
 

@@ -13,7 +13,7 @@ use futures::TryStreamExt;
 use lakeserve_common::spec;
 use lakeserve_function::scalar::csv::CsvFileReader;
 use lakeserve_function::scalar::json::JsonFileReader;
-use lakeserve_function::scalar::text_files::TextFileReader;
+use lakeserve_function::scalar::text_files::{TextFileReader, TextTypes};
 use lakeserve_logical_plan::text_rows::TextRowsNode;
 
 use crate::error::{PlanError, PlanResult};
@@ -128,14 +128,18 @@ impl PlanResolver<'_> {
         reader: &JsonFileReader,
         texts: LogicalPlan,
     ) -> PlanResult<SchemaRef> {
-        let mut schema = reader.infer()?;
+        let schema = Arc::new(reader.infer()?);
+        let types = self.read_types(schema.types_of(usize::MAX), texts).await?;
+        Ok(Arc::new(Schema::new(schema.finish(vec![types])?)))
+    }
+
+    async fn read_types<T: TextTypes>(&self, mut types: T, texts: LogicalPlan) -> PlanResult<T> {
         let mut batches = stream_logical_plan(self.ctx, texts).await?;
         while let Some(batch) = batches.try_next().await? {
-            for text in strings(&batch)?.iter().flatten() {
-                schema.add(text)?;
-            }
+            types.read(&strings(&batch)?)?;
         }
-        Ok(Arc::new(Schema::new(schema.finish()?)))
+        types.finish()?;
+        Ok(types)
     }
 
     /// The first record in `lines`.
@@ -168,12 +172,10 @@ impl PlanResolver<'_> {
         let schema = Arc::new(schema);
         let mut types = vec![];
         if reader.infers_types()? {
-            let mut all = schema.types_of(false, usize::MAX);
-            let mut batches = stream_logical_plan(self.ctx, lines).await?;
-            while let Some(batch) = batches.try_next().await? {
-                all.read(&strings(&batch)?)?;
-            }
-            types.push(all);
+            types.push(
+                self.read_types(schema.types_of(false, usize::MAX), lines)
+                    .await?,
+            );
         }
         Ok(Arc::new(Schema::new(schema.finish(&types)?)))
     }

@@ -26,11 +26,12 @@
 - key: schema_infer_max_records
   description: |
     The maximum number of rows to read from JSON files for schema inference if needed.
+    By default, all rows are read, as in Spark.
   default:
-    value: "1000"
-    parser: crate::options::parsers::parse_usize
+    value: ""
+    parser: crate::options::parsers::parse_optional_usize
   supported: true
-  rust_type: usize
+  rust_type: "Option<usize>"
   scopes:
     - read
   origins:
@@ -38,12 +39,12 @@
       keys:
         - schema_infer_max_records
         - schemaInferMaxRecords
-      parser: crate::options::parsers::parse_usize
+      parser: crate::options::parsers::parse_optional_usize
     - type: table_property
       keys:
         - option.schema_infer_max_records
         - option.schemaInferMaxRecords
-      parser: crate::options::parsers::parse_usize
+      parser: crate::options::parsers::parse_optional_usize
 
 - key: compression
   description: |

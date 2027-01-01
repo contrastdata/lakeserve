@@ -2,19 +2,19 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
-use datafusion::arrow::datatypes::{DataType, Fields, Schema, SchemaRef};
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Fields, SchemaRef};
 use datafusion_common::{Result, internal_err, not_impl_err};
 
 use crate::scalar::json::infer::{InferOptions, RowInference};
 use crate::scalar::json::json_reader::{Scanner, Syntax, read_rows};
 use crate::scalar::text_columns::rows_to_batch;
+use crate::scalar::text_files::TextTypes;
 use crate::scalar::text_format::{
     ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_ddl_schema,
 };
 
-/// The options that a read of JSON files sets, whose text is not simply one object per line in the
-/// strict form. It is what workers receive.
+/// The options that a read of JSON files sets. It is what workers receive.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JsonFileReader {
     options: TextOptions,
@@ -43,13 +43,6 @@ impl JsonFileReader {
 
     pub fn session_timezone(&self) -> &str {
         &self.session_timezone
-    }
-
-    /// Whether the files need this reader: an option is set, or the schema has a column for the
-    /// text of malformed rows.
-    pub fn is_needed(&self, schema: &Schema) -> bool {
-        let corrupt_record = ReadMode::DEFAULT_CORRUPT_RECORD;
-        !self.options().is_empty() || schema.column_with_name(corrupt_record).is_some()
     }
 
     /// Whether a file is one document, rather than one in each line.
@@ -85,14 +78,13 @@ impl JsonFileReader {
         })
     }
 
-    /// An empty schema, to which texts of the files are added.
+    /// Reads the schema of files from their texts.
     pub fn infer(&self) -> Result<JsonFileSchema> {
         Ok(JsonFileSchema {
             syntax: self.syntax()?,
             options: InferOptions::try_new(&self.options, &self.session_timezone)?,
             mode: ReadMode::of_files(&self.options),
             session_timezone: Arc::clone(&self.session_timezone),
-            rows: RowInference::new(),
         })
     }
 }
@@ -120,23 +112,39 @@ impl JsonRows {
     }
 }
 
-/// The schema that the texts of JSON files have together.
+/// How the schema of JSON files follows from their texts.
 pub struct JsonFileSchema {
     syntax: Syntax,
     options: InferOptions,
     mode: ReadMode,
     session_timezone: Arc<str>,
+}
+
+/// The types of the rows of a file, or of a part of it.
+pub struct JsonFileTypes {
+    schema: Arc<JsonFileSchema>,
     rows: RowInference,
+    /// How many texts are still to be read.
+    limit: usize,
 }
 
 impl JsonFileSchema {
-    pub fn add(&mut self, text: &str) -> Result<()> {
-        let mut json = Scanner::new(text, self.syntax);
-        self.rows.add(&mut json, text, &self.options, &self.mode)
+    /// Starts to read the types of a file, of which at most `limit` texts are read.
+    pub fn types_of(self: &Arc<Self>, limit: usize) -> JsonFileTypes {
+        JsonFileTypes {
+            schema: Arc::clone(self),
+            rows: RowInference::new(),
+            limit,
+        }
     }
 
-    pub fn finish(self) -> Result<Fields> {
-        let Some(ddl) = self.rows.ddl(&self.options) else {
+    /// The fields that all rows have together.
+    pub fn finish(&self, types: Vec<JsonFileTypes>) -> Result<Fields> {
+        let mut rows = RowInference::new();
+        for types in types {
+            rows.merge(types.rows);
+        }
+        let Some(ddl) = rows.ddl(&self.options) else {
             return Ok(Fields::empty());
         };
         match parse_ddl_schema(&ddl, &self.session_timezone, SchemaReader::Json)? {
@@ -146,8 +154,35 @@ impl JsonFileSchema {
     }
 }
 
+impl TextTypes for JsonFileTypes {
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn read(&mut self, texts: &StringArray) -> Result<()> {
+        let JsonFileSchema {
+            syntax,
+            options,
+            mode,
+            ..
+        } = self.schema.as_ref();
+        for text in texts.iter().flatten().take(self.limit) {
+            let mut json = Scanner::new(text, *syntax);
+            self.rows.add(&mut json, text, options, mode)?;
+        }
+        self.limit = self.limit.saturating_sub(texts.len());
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::datatypes::Schema;
+
     use super::*;
 
     const BAD: [&str; 9] = [
@@ -168,11 +203,15 @@ mod tests {
     }
 
     fn inferred(options: &[(&str, &str)], texts: &[&str]) -> Result<String> {
-        let mut schema = reader(options)?.infer()?;
+        let schema = Arc::new(reader(options)?.infer()?);
+        // Each text on its own, as if each were in another part of the files.
+        let mut rows = RowInference::new();
         for text in texts {
-            schema.add(text)?;
+            let mut types = schema.types_of(1);
+            types.read(&StringArray::from_iter_values([text]))?;
+            rows.merge(types.rows);
         }
-        Ok(schema.rows.ddl(&schema.options).unwrap_or_default())
+        Ok(rows.ddl(&schema.options).unwrap_or_default())
     }
 
     fn rows(options: &[(&str, &str)], schema: &str, texts: &[&str]) -> Result<Vec<String>> {

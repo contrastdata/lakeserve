@@ -12,6 +12,7 @@ use crate::scalar::csv::csv_reader::{CsvFormat, Lines, Record, Values, is_skippe
 use crate::scalar::csv::infer::{CsvType, InferOptions};
 use crate::scalar::csv::options::{CsvFunction, validate_options};
 use crate::scalar::text_columns::{Column, rows_to_batch};
+use crate::scalar::text_files::TextTypes;
 use crate::scalar::text_format::{
     ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_ddl_schema,
 };
@@ -411,27 +412,24 @@ impl CsvFileSchema {
     }
 }
 
-impl CsvFileTypes {
-    /// Whether enough records are read.
-    pub fn is_done(&self) -> bool {
-        self.limit == 0
-    }
-
-    pub fn limit(&self) -> usize {
+impl TextTypes for CsvFileTypes {
+    fn limit(&self) -> usize {
         self.limit
     }
 
-    pub fn read(&mut self, lines: &StringArray) -> Result<()> {
+    fn read(&mut self, lines: &StringArray) -> Result<()> {
         self.read_lines(lines, false)
     }
 
-    pub fn finish(&mut self) -> Result<()> {
+    fn finish(&mut self) -> Result<()> {
         match self.records.is_pending() {
             true => self.read_lines(&StringArray::new_null(0), true),
             false => Ok(()),
         }
     }
+}
 
+impl CsvFileTypes {
     fn read_lines(&mut self, lines: &StringArray, last: bool) -> Result<()> {
         let Self {
             schema,

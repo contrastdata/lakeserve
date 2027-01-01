@@ -11,7 +11,7 @@ use crate::options::{BuildPartialOptions, PartialOptions, ResolveOptions};
 impl BuildPartialOptions<JsonReadPartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonReadPartialOptions> {
         Ok(JsonReadPartialOptions {
-            schema_infer_max_records: self.schema_infer_max_rec,
+            schema_infer_max_records: self.schema_infer_max_rec.map(Some),
             ..JsonReadPartialOptions::default()
         })
     }
@@ -27,13 +27,6 @@ impl BuildPartialOptions<JsonWritePartialOptions> for JsonOptions {
 }
 
 impl JsonReadOptions {
-    pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
-        Ok(JsonOptions {
-            schema_infer_max_rec: Some(self.schema_infer_max_records),
-            ..JsonOptions::default()
-        })
-    }
-
     /// The options that are set for how the text is read, by their names in Spark.
     pub(super) fn text_options(&self) -> Vec<(String, String)> {
         let JsonReadOptions {
@@ -60,7 +53,9 @@ impl JsonReadOptions {
             encoding,
             line_sep,
         } = self;
-        let mut options: Vec<_> = [
+        let drop_field_if_all_null = drop_field_if_all_null.then(|| "true".to_string());
+        [
+            ("dropFieldIfAllNull", &drop_field_if_all_null),
             ("timeZone", time_zone),
             ("primitivesAsString", primitives_as_string),
             ("prefersDecimal", prefers_decimal),
@@ -86,12 +81,7 @@ impl JsonReadOptions {
         ]
         .into_iter()
         .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
-        .collect();
-        // Without any of these, the schema does not need them for this one.
-        if *drop_field_if_all_null && !options.is_empty() {
-            options.push(("dropFieldIfAllNull".to_string(), "true".to_string()));
-        }
-        options
+        .collect()
     }
 }
 
@@ -148,7 +138,6 @@ impl ResolveOptions for JsonWriteOptions {
 #[cfg(test)]
 mod tests {
     use datafusion::prelude::SessionContext;
-    use datafusion_common::parsers::CompressionTypeVariant;
 
     use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
     use crate::options::{ResolveOptions, option_list};
@@ -165,12 +154,9 @@ mod tests {
         ]);
         let options = JsonReadOptions::resolve(&state, vec![kv])?;
         assert!(options.drop_field_if_all_null);
-        let options = options
-            .into_table_options()
-            .map_err(datafusion_common::DataFusionError::from)?;
-        assert_eq!(options.schema_infer_max_rec, Some(100));
-        // As in Spark, the compression of a file read is that of its extension.
-        assert_eq!(options.compression, CompressionTypeVariant::UNCOMPRESSED);
+        assert_eq!(options.schema_infer_max_records, Some(100));
+        let options = JsonReadOptions::resolve(&state, vec![])?;
+        assert_eq!(options.schema_infer_max_records, None);
 
         Ok(())
     }

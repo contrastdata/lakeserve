@@ -172,7 +172,10 @@ pub fn infer_listing_compression(
     Ok(inferred)
 }
 
-/// List up to 10 files per URL into in-memory groups, suitable for schema inference, compression
+/// How many files are listed for what one or a few of them tell.
+pub const SAMPLED_FILES: usize = 10;
+
+/// List up to `limit` files per URL, or all, into in-memory groups, suitable for schema inference, compression
 /// inference, and partition inference.
 ///
 /// File extensions are intentionally ignored since `ListingTableUrl` carries the filtering glob
@@ -181,6 +184,7 @@ pub async fn sample_listing_files<'a>(
     ctx: &dyn Session,
     urls: &'a [ListingTableUrl],
     path_glob_filter: Option<&'a PathGlobFilter>,
+    limit: Option<usize>,
 ) -> Result<Vec<ListingFileSample<'a>>> {
     let mut samples = vec![];
     for url in urls {
@@ -189,7 +193,7 @@ pub async fn sample_listing_files<'a>(
             .await?
             // Empty files can't contribute to schema / partition inference and may error when read.
             .try_filter(|meta| futures::future::ready(meta.size > 0))
-            .take(10)
+            .take(limit.unwrap_or(usize::MAX))
             .try_collect()
             .await?;
         samples.push(ListingFileSample {

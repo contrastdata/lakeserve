@@ -70,6 +70,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   '2020-01-03' - DATE '2020-01-01')` is `INTERVAL '2' DAY` and was `2`. `CAST(... AS INT)` and
   `datediff` give the number of days.
 
+- JSON files are read as Spark reads them without any option too. Until now this took an option such as
+  `mode`:
+  - A malformed line no longer fails the read. Its row is NULL, and the column `_corrupt_record` has
+    its text. Set `mode` to `FAILFAST` for an error.
+  - The types of the columns come from all lines of all files. They came from 1000 lines of at most 10
+    files, so that a later value of another type failed the read. Set `schemaInferMaxRecords` to read
+    fewer lines, or give a schema, which reads no line twice.
+  - Columns without a schema are in the order of their names. They were in the order of the files.
+  - Values of different types in a column are strings: numbers and booleans, or objects and arrays,
+    which keep their text.
 - What is computed from intervals keeps their units: `INTERVAL '1' DAY + INTERVAL '1' HOUR` is an
   `INTERVAL DAY TO HOUR`, and `sum`, `max`, `coalesce`, arrays and `UNION` of `INTERVAL DAY` give
   `INTERVAL DAY`. They were `INTERVAL DAY TO SECOND`.
@@ -380,6 +390,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `commit.retry.*` properties when another writer commits first, and wait between their attempts.
   They tried five times without waiting, which a busy table could refuse every time.
 
+- The types of CSV files read with `inferSchema`, and of JSON files, come from all files. Only 10 of
+  them were read, and a type that did not fit the others failed the read.
 - `INSERT INTO t VALUES ...` into an Iceberg table works on a server without a configured catalog. It
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.

@@ -34,8 +34,9 @@ use crate::listing::partitions::{partitions, with_partition_texts};
 use crate::listing::planner::kept_files_for_scan;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig};
 use crate::listing::utils::{
-    infer_partitions, inferred_partition_fields, list_all_files, remove_partition_collisions,
-    rewrite_unsupported_fields, sample_listing_files, validate_partitions,
+    SAMPLED_FILES, infer_partitions, inferred_partition_fields, list_all_files,
+    remove_partition_collisions, rewrite_unsupported_fields, sample_listing_files,
+    validate_partitions,
 };
 use crate::listing::write::{ExistingFiles, FileWriteNode, FileWriteOptions};
 use crate::url::{PathGlobFilter, resolve_listing_writer_url};
@@ -68,6 +69,11 @@ pub trait ReadFormat: Any + Debug + Send + Sync + 'static {
         ctx: &dyn Session,
         files: &[ListingFileSample<'_>],
     ) -> Result<CompressionTypeVariant>;
+
+    /// Whether every file tells something of the schema, rather than a few of them.
+    fn infers_from_all_files(&self) -> bool {
+        false
+    }
 
     /// Infer the file schema from the given files.
     async fn infer_schema(
@@ -265,7 +271,13 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             named.push((path, urls.len()..urls.len() + resolved.len()));
             urls.extend(resolved);
         }
-        let sampled_files = sample_listing_files(ctx, &urls, path_glob_filter.as_ref()).await?;
+        let has_schema = (schema.as_ref()).is_some_and(|schema| !schema.fields().is_empty());
+        let limit = match !has_schema && read_format.infers_from_all_files() {
+            true => None,
+            false => Some(SAMPLED_FILES),
+        };
+        let sampled_files =
+            sample_listing_files(ctx, &urls, path_glob_filter.as_ref(), limit).await?;
         // A table can be without files, but a path that a read names is there.
         let is_table = lakehouse_table.is_some();
         if !is_table {

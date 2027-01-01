@@ -72,6 +72,87 @@ async fn malformed_lines_are_read_by_the_mode() -> Result<()> {
     Ok(())
 }
 
+/// Files are read in this way without any option too.
+#[tokio::test]
+async fn types_are_what_all_lines_have_in_common() -> Result<()> {
+    for (text, types, rows) in [
+        (
+            r#"{"z": 1, "a": {"q": 1, "c": 2}, "B": 3}
+               {"y": 1, "a": {"b": 1}}"#,
+            "struct<B:bigint,a:struct<b:bigint,c:bigint,q:bigint>,y:bigint,z:bigint>",
+            &[
+                "{3, {null, 2, 1}, null, 1}",
+                "{null, {1, null, null}, 1, null}",
+            ][..],
+        ),
+        (
+            "{\"a\": 1}\n{\"a\": 2.5}",
+            "struct<a:double>",
+            &["{1.0}", "{2.5}"],
+        ),
+        (
+            "{\"a\": true}\n{\"a\": 1}",
+            "struct<a:string>",
+            &["{true}", "{1}"],
+        ),
+        (
+            "{\"a\": {\"b\":1}}\n{\"a\": 1.50}\n{\"a\": [1, 2.50]}",
+            "struct<a:string>",
+            &["{{\"b\":1}}", "{1.50}", "{[1, 2.50]}"],
+        ),
+        (
+            "{\"a\": [1, 2.5, null]}\n{\"a\": [\"x\"]}",
+            "struct<a:array<string>>",
+            &["{[1, 2.5, null]}", "{[x]}"],
+        ),
+        (
+            "{\"a\": 9223372036854775808}\n{\"a\": 1}",
+            "struct<a:decimal(20,0)>",
+            &["{9223372036854775808}", "{1}"],
+        ),
+        (
+            "{\"a\": \"\"}\n{\"a\": 1}",
+            "struct<a:bigint>",
+            &["{null}", "{1}"],
+        ),
+        ("{\"a\": {}, \"b\": 1}", "struct<b:bigint>", &["{1}"]),
+        ("\n\n{\"a\": null}\n\n", "struct<a:string>", &["{null}"]),
+        (
+            "{\"a\": 1}\n{bad\n[{\"a\": 2}]",
+            "struct<_corrupt_record:string,a:bigint>",
+            &["{null, 1}", "{{bad, null}", "{null, 2}"],
+        ),
+    ] {
+        let files = TextFiles::new("json", &[("a.json", text)])?;
+        let select = "typeof(struct(*)), string(struct(*))";
+        let expected = rows.iter().map(|row| format!("{types}|{row}"));
+        assert_eq!(
+            files.rows(select, "a.json", "").await?,
+            expected.collect::<Vec<_>>(),
+            "{text}"
+        );
+    }
+
+    // The last of many files counts as well, and the last line of a long one.
+    let long = "{\"a\": 1}\n".repeat(20_000) + "{\"a\": \"x\"}\n";
+    let names = (0..30).map(|i| format!("many/{i:02}.json"));
+    let names = names.collect::<Vec<_>>();
+    let mut many = (names.iter())
+        .map(|name| (name.as_str(), "{\"a\": 1}\n"))
+        .collect::<Vec<_>>();
+    many.extend([("many/99.json", "{\"b\": 1.5}\n"), ("long.json", &long)]);
+    let files = TextFiles::new("json", &many)?;
+    for (select, name, expected) in [
+        ("sum(a), sum(b)", "many", "30|1.5"),
+        ("count(*), max(a)", "long.json", "20001|x"),
+    ] {
+        assert_eq!(files.rows(select, name, "").await?, [expected], "{name}");
+    }
+    let limited = files.rows("sum(a)", "long.json", "schemaInferMaxRecords => 5");
+    assert_eq!(limited.await?, ["20000"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_table_keeps_the_options_and_its_schema() -> Result<()> {
     let files = TextFiles::new(
