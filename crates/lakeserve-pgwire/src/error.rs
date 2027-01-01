@@ -281,6 +281,10 @@ fn sqlstate_of_condition(condition: Option<&str>) -> Option<&'static str> {
         "CATALOG_NOT_FOUND" => code::INVALID_CATALOG_NAME,
         "PARSE_EMPTY_STATEMENT" => code::SYNTAX_ERROR,
         "CAST_INVALID_INPUT" => code::INVALID_TEXT_REPRESENTATION,
+        // An INSERT leaves out a column that it must give.
+        _ if condition == "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA" => {
+            code::NOT_NULL_VIOLATION
+        }
         "DATATYPE_MISMATCH" | "INCOMPATIBLE_DATA_FOR_TABLE" => code::DATATYPE_MISMATCH,
         "NOT_NULL_ASSERT_VIOLATION" | "NOT_NULL_CONSTRAINT_VIOLATION" => code::NOT_NULL_VIOLATION,
         "OPERATION_CANCELED" => code::QUERY_CANCELED,
@@ -300,8 +304,6 @@ pub(crate) fn sqlstate_of_message(message: &str, class: Option<&str>) -> &'stati
         || lower.contains("the statement chains more than")
     {
         code::STATEMENT_TOO_COMPLEX
-    } else if lower.contains("is missing value for non-generated column") {
-        code::NOT_NULL_VIOLATION
     } else if lower.contains("table not found") || lower.contains("no table named") {
         code::UNDEFINED_TABLE
     } else if lower.contains("no field named") || lower.contains("column not found") {
@@ -368,10 +370,6 @@ mod tests {
                 code::DIVISION_BY_ZERO,
             ),
             (
-                "invalid argument: INSERT is missing value for non-generated column `t`",
-                code::NOT_NULL_VIOLATION,
-            ),
-            (
                 "invalid timestamp: not a time",
                 code::INVALID_DATETIME_FORMAT,
             ),
@@ -412,6 +410,10 @@ mod tests {
         assert_eq!(
             sqlstate_of_condition(Some("UNRESOLVED_COLUMN.WITH_SUGGESTION")),
             Some(code::UNDEFINED_COLUMN)
+        );
+        assert_eq!(
+            sqlstate_of_condition(Some("INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA")),
+            Some(code::NOT_NULL_VIOLATION)
         );
         assert_eq!(
             sqlstate_of_condition(Some("OPERATION_CANCELED")),

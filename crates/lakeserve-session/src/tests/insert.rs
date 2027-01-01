@@ -6,7 +6,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::assert_batches_sorted_eq;
 use lakeserve_plan::config::PlanConfig;
 
-use super::tables::{Result, Tables};
+use super::tables::{Result, Tables, rows_of};
 
 #[tokio::test]
 async fn insert_by_position_takes_queries_with_duplicate_column_names() -> Result<()> {
@@ -556,6 +556,101 @@ async fn insert_nested_timestamps_use_session_wall_clock() -> Result<()> {
             datafusion::common::ScalarValue::try_from_array(row.column(column), 0)?.to_string(),
             "2024-01-01 12:00:00"
         );
+    }
+    Ok(())
+}
+
+/// A nullable column that the statement leaves out is NULL, or its default. The rows and the errors
+/// are Spark 4.1.1's.
+#[tokio::test]
+async fn insert_fills_the_columns_it_leaves_out() -> Result<()> {
+    let tables = Tables::new()?;
+    for (name, format) in [
+        ("p", "parquet"),
+        ("j", "json"),
+        ("c", "csv"),
+        ("i", "iceberg"),
+    ] {
+        tables
+            .create(name, "a INT, b INT, n BIGINT", format)
+            .await?;
+        for insert in [
+            format!("INSERT INTO {name} (b) VALUES (4)"),
+            format!("INSERT INTO {name} (n, a) VALUES (DEFAULT, 5)"),
+            format!("INSERT INTO {name} BY NAME SELECT 1 AS n, 2 AS b"),
+        ] {
+            tables.sql(&insert).await?;
+        }
+        let select = format!("SELECT a, b, n FROM {name}");
+        let mut rows = rows_of(&tables.sql(&select).await?)?;
+        rows.sort();
+        assert_eq!(rows, ["5||", "|2|1", "|4|"], "{format}");
+        let overwrite = format!("INSERT OVERWRITE {name} (b) VALUES (6)");
+        tables.sql(&overwrite).await?;
+        assert_eq!(rows_of(&tables.sql(&select).await?)?, ["|6|"], "{format}");
+    }
+    for statement in [
+        "CREATE TABLE d (a INT DEFAULT 42, b INT, c INT NOT NULL) USING parquet",
+        "INSERT INTO d BY NAME SELECT 1 AS b, 3 AS c",
+        "CREATE TABLE q (a INT, b INT, p INT, q STRING) USING parquet PARTITIONED BY (p, q)",
+        "INSERT INTO q PARTITION (p = 1, q) (a, q) SELECT 1, 'x'",
+        "INSERT INTO q PARTITION (p = 1, q = 'y') (b) SELECT 2",
+        "INSERT INTO q (a) SELECT 3",
+        "INSERT INTO q (a, p) SELECT 4, 4",
+    ] {
+        tables.sql(statement).await?;
+    }
+    assert_eq!(rows_of(&tables.sql("SELECT * FROM d").await?)?, ["42|1|3"]);
+    let mut rows = rows_of(&tables.sql("SELECT a, b, p, q FROM q").await?)?;
+    rows.sort();
+    assert_eq!(rows, ["1||1|x", "3|||", "4||4|", "|2|1|y"]);
+    for (insert, expected) in [
+        (
+            "INSERT INTO p (z) SELECT 1",
+            "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column, variable, or function parameter with \
+             name `z` cannot be resolved. Did you mean one of the following? [`a`, `b`, `n`].",
+        ),
+        (
+            "INSERT INTO p (a, A) SELECT 1, 2",
+            "[COLUMN_ALREADY_EXISTS] The column `a` already exists.",
+        ),
+        (
+            "INSERT INTO p BY NAME SELECT 1 AS a, 2 AS b, 3 AS n, 4 AS d",
+            "[INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS]",
+        ),
+        (
+            "INSERT INTO p BY NAME SELECT 1 AS a, 2 AS a",
+            "[INCOMPATIBLE_DATA_FOR_TABLE.AMBIGUOUS_COLUMN_NAME]",
+        ),
+        (
+            "INSERT INTO p BY NAME SELECT 1 AS a, 2 AS z",
+            "[INCOMPATIBLE_DATA_FOR_TABLE.EXTRA_COLUMNS]",
+        ),
+        (
+            "INSERT INTO d (a, b) SELECT 1, 2",
+            "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA]",
+        ),
+        (
+            "INSERT INTO p SELECT 1",
+            "[INSERT_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS]",
+        ),
+    ] {
+        let error =
+            (tables.sql(insert).await.err()).ok_or_else(|| format!("{insert} succeeded"))?;
+        assert!(error.to_string().contains(expected), "{insert}: {error}");
+    }
+    let config = PlanConfig {
+        missing_columns_are_null: false,
+        ..Default::default()
+    };
+    for insert in [
+        "INSERT INTO p (a) VALUES (1)",
+        "INSERT INTO i (a) VALUES (1)",
+        "INSERT INTO p BY NAME SELECT 1 AS a",
+    ] {
+        let result = tables.sql_with_config(insert, config.clone()).await;
+        let error = result.err().ok_or_else(|| format!("{insert} succeeded"))?;
+        assert!(error.to_string().contains(".CANNOT_FIND_DATA]"), "{error}");
     }
     Ok(())
 }

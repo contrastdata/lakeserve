@@ -284,6 +284,7 @@ its value: `SET spark.sql.ansi.enabled = maybe` fails with
 | `spark.sql.session.timeZone` | the server's time zone | The session time zone, as in Spark; an invalid zone fails the `SET` or `spark.conf.set`. `SET TIME ZONE` and `datafusion.execution.time_zone` set it too. | Stable |
 | `spark.sql.ansi.enabled` | `true` | ANSI mode: errors on overflow, invalid casts and the like, as in Spark. | Stable |
 | `spark.sql.storeAssignmentPolicy` | `ANSI` | How values are coerced when written into table columns: `ANSI`, `STRICT` or `LEGACY`. | Stable |
+| `spark.sql.defaultColumn.useNullsForMissingDefaultValues` | `true` | Whether an `INSERT` with a column list or `BY NAME` writes NULL for a nullable column that it leaves out and that has no default. | Stable |
 | `spark.sql.sources.partitionOverwriteMode` | `STATIC` | Whether `INSERT OVERWRITE` of a partitioned table replaces all partitions (`STATIC`) or only those it writes (`DYNAMIC`); a write's own option takes precedence. | Stable |
 | `spark.wap.branch`, `spark.wap.id` | unset | The branch that reads and writes of Iceberg tables with `write.wap.enabled=true` use, or the ID that writes to them are staged under. See [Write-audit-publish](iceberg.md#write-audit-publish). | Experimental |
 | `spark.sql.iceberg.snapshot-property.<key>` | unset | Adds `<key>` to the summary of the snapshots that the session's writes commit, as the write option `snapshot-property.<key>` does. | Experimental |

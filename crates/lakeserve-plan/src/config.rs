@@ -51,6 +51,8 @@ pub struct PlanConfig {
     pub legacy_size_of_null: bool,
     /// Type coercion policy for values written into table columns.
     pub store_assignment_policy: StoreAssignmentPolicy,
+    /// Whether a column without a default that an `INSERT` does not name is NULL.
+    pub missing_columns_are_null: bool,
     /// Policy for duplicate keys created by map functions.
     pub map_key_dedup_policy: MapKeyDedupPolicy,
     /// Whether to allow cartesian products (cross joins) without explicit `CROSS JOIN` syntax.
@@ -245,6 +247,7 @@ impl Default for PlanConfig {
             legacy_type_coercion_datetime_to_string: false,
             legacy_size_of_null: true,
             store_assignment_policy: StoreAssignmentPolicy::Ansi,
+            missing_columns_are_null: true,
             map_key_dedup_policy: MapKeyDedupPolicy::Exception,
             cross_join_enabled: true,
             case_sensitive: false,

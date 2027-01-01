@@ -435,6 +435,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.
 
+- `INSERT`, `UPDATE`, `DELETE` and `MERGE` of a missing or duplicate column, of a partition that a
+  table does not have, or of a view fail with Spark's conditions, the same for all table formats, and
+  so does time travel of a table, view or CTE without versions.
+
 - A condition guards those after it, as in Spark: `WHERE b <> 0 AND a / b > 1`, `b = 0 OR a / b > 1`
   and `s <> 'x' AND CAST(s AS INT) > 1` no longer fail for the rows that the first condition already
   decides. They failed with a division by zero or an invalid cast unless it left few rows.
@@ -455,6 +459,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - A computed column is named after the built-in function in lower case, as in Spark, however the
   query writes it: `SELECT SUM(a)` has the column `sum(a)` and not `SUM(a)`.
+- **`INSERT` with a column list or `BY NAME` fills the nullable columns it leaves out** with NULL in tables of Parquet, CSV, JSON and other files, as it did in Iceberg tables. Errors about the columns of an `INSERT` have Spark's conditions.
+
 - After a grouping ran below an `ORDER BY` with a `LIMIT`, such as `SELECT k, count(*) AS n FROM t
   GROUP BY k ORDER BY n DESC LIMIT 10`, later queries that join or group the result of the same
   grouping are planned with all its groups. They were planned as if it had only the few that could

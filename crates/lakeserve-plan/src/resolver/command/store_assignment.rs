@@ -577,6 +577,18 @@ pub(super) fn extra_columns(table: &str, columns: &[String]) -> PlanError {
     )
 }
 
+/// The error of a write by name whose query has two columns of a name.
+pub(super) fn ambiguous_column_name(table: &str, column: &str) -> PlanError {
+    incompatible(
+        table,
+        "AMBIGUOUS_COLUMN_NAME",
+        format!(
+            "Ambiguous column name in the input data {}.",
+            quote_identifier(column)
+        ),
+    )
+}
+
 /// The error of a write by name whose query lacks a column that must be written.
 pub(super) fn cannot_find_data(table: &str, column: &str) -> PlanError {
     incompatible(

@@ -481,6 +481,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
 
         if let Some(value) = read(
             config,
+            SparkConfigKey::SPARK_SQL_DEFAULT_COLUMN_USE_NULLS_FOR_MISSING_DEFAULT_VALUES,
+            parse_bool,
+        ) {
+            output.missing_columns_are_null = value;
+        }
+
+        if let Some(value) = read(
+            config,
             SparkConfigKey::SPARK_SQL_SOURCES_PARTITION_OVERWRITE_MODE,
             parse_dynamic_partition_overwrite,
         ) {

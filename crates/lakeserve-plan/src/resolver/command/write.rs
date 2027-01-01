@@ -46,7 +46,7 @@ use lakeserve_source::datasource::{
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::store_assignment::{
-    FieldMatch, arity_mismatch, cannot_find_data, extra_columns,
+    FieldMatch, ambiguous_column_name, arity_mismatch, cannot_find_data, extra_columns,
 };
 use crate::resolver::state::PlanResolverState;
 
@@ -115,8 +115,36 @@ pub(super) enum WriteTarget {
 #[expect(clippy::enum_variant_names)]
 pub(super) enum WriteColumnMatch {
     ByPosition,
+    /// The columns of the input have the names of those of the table.
     ByName,
-    ByColumns { columns: Vec<spec::Identifier> },
+    /// As `BY NAME` in an `INSERT`, which also in the tables of files makes a column NULL that the
+    /// input does not have.
+    ByNameOrNull,
+    ByColumns {
+        columns: Vec<spec::Identifier>,
+    },
+}
+
+impl WriteColumnMatch {
+    /// How the fields of a struct find those of the column that it is written to.
+    fn of_fields(&self) -> FieldMatch {
+        match self {
+            Self::ByPosition => FieldMatch::Position,
+            Self::ByName | Self::ByNameOrNull => FieldMatch::Name,
+            Self::ByColumns { .. } => FieldMatch::PositionInColumnList,
+        }
+    }
+}
+
+/// Refuses a value for a column whose values are always those of its identity.
+fn check_identity_is_given(column: &TableColumnStatus) -> PlanResult<()> {
+    match &column.identity {
+        Some(identity) if !identity.allow_explicit_insert => Err(PlanError::invalid(format!(
+            "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
+            column.name
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The write option that goes before `spark.sql.sources.partitionOverwriteMode`.
@@ -400,6 +428,7 @@ impl PlanResolver<'_> {
                 let mut static_partition = None;
 
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
+                    let column_match = self.resolve_column_list(column_match, info)?;
                     let (partition_input, column_match, partition) = self
                         .rewrite_insert_partition(
                             input,
@@ -878,6 +907,7 @@ impl PlanResolver<'_> {
                     lakehouse_table: Some(lakehouse_table),
                     columns,
                     default_values,
+                    missing_columns_are_null: self.config.missing_columns_are_null,
                     location,
                     format,
                     partition_by,
@@ -981,10 +1011,8 @@ impl PlanResolver<'_> {
             c.generated_always_as.is_some() || info.has_column_default(c) || c.identity.is_some()
         });
         let has_default_values = Self::plan_has_default_column_value(&input)?;
-        // Iceberg fills the columns that a write by name or by column list omits.
-        let omits_lakehouse_columns = info.format.eq_ignore_ascii_case("iceberg")
-            && !matches!(&column_match, WriteColumnMatch::ByPosition);
-        if has_column_expressions || has_default_values || omits_lakehouse_columns {
+        let fills_columns = info.nulls_are_written_for_missing(&column_match);
+        if has_column_expressions || has_default_values || fills_columns {
             self.rewrite_write_input_with_column_expressions(input, column_match, info, state)
                 .await
         } else {
@@ -1032,57 +1060,18 @@ impl PlanResolver<'_> {
         info: &TableInfo,
         state: &PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let table_schema = Schema::new(info.columns.iter().map(|x| x.field()).collect::<Vec<_>>());
-        match column_match {
-            WriteColumnMatch::ByPosition => {
-                if input.schema().fields().len() != table_schema.fields().len() {
-                    let columns = info.columns.iter().map(|c| c.name.clone()).collect();
-                    return Err(Self::arity_mismatch(info, columns, &input, state));
-                }
-                let expr = input
-                    .schema()
-                    .columns()
-                    .into_iter()
-                    .zip(table_schema.fields().iter())
-                    .map(|(column, field)| {
-                        let expr = self.store_assign(
-                            col(column),
-                            field,
-                            FieldMatch::Position,
-                            &info.name,
-                            input.schema(),
-                        )?;
-                        Ok(Self::make_nullable_if_needed(expr, field, input.schema())?
-                            .alias(field.name()))
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?;
-                Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
-            }
-            WriteColumnMatch::ByName => {
-                self.project_by_name(input, &table_schema, FieldMatch::Name, info, state)
-            }
-            WriteColumnMatch::ByColumns { columns } => {
-                if input.schema().fields().len() != columns.len() {
-                    let columns = columns.iter().map(|c| c.as_ref().to_string()).collect();
-                    return Err(Self::arity_mismatch(info, columns, &input, state));
-                }
-                let expr = input
-                    .schema()
-                    .columns()
-                    .into_iter()
-                    .zip(columns)
-                    .map(|(column, name)| col(column).alias(name))
-                    .collect::<Vec<_>>();
-                let plan = LogicalPlanBuilder::new(input).project(expr)?.build()?;
-                self.project_by_name(
-                    plan,
-                    &table_schema,
-                    FieldMatch::PositionInColumnList,
-                    info,
-                    state,
-                )
-            }
-        }
+        let values = self.match_write_columns(&input, &column_match, info, state)?;
+        let expr = (info.columns.iter().zip(values))
+            .map(|(column, value)| {
+                let field = column.field();
+                let value = value.ok_or_else(|| cannot_find_data(&info.name, field.name()))?;
+                let fields = column_match.of_fields();
+                let value = self.store_assign(value, &field, fields, &info.name, input.schema())?;
+                let value = Self::make_nullable_if_needed(value, &field, input.schema())?;
+                Ok(value.alias(field.name()))
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
     }
 
     pub(super) fn write_names_equal(&self, left: &str, right: &str) -> bool {
@@ -1091,49 +1080,6 @@ impl PlanResolver<'_> {
         } else {
             left.eq_ignore_ascii_case(right)
         }
-    }
-
-    /// Projects the input columns named like the table's columns, in the table's order.
-    fn project_by_name(
-        &self,
-        input: LogicalPlan,
-        table_schema: &Schema,
-        fields: FieldMatch,
-        info: &TableInfo,
-        state: &PlanResolverState,
-    ) -> PlanResult<LogicalPlan> {
-        let names = Self::input_column_names(&input, state);
-        if let Some(extra) = names.iter().find(|name| {
-            !table_schema
-                .fields()
-                .iter()
-                .any(|field| self.write_names_equal(field.name(), name))
-        }) {
-            return Err(extra_columns(&info.name, std::slice::from_ref(extra)));
-        }
-        let expr = table_schema
-            .fields()
-            .iter()
-            .map(|field| {
-                let name = field.name();
-                let mut matches = input
-                    .schema()
-                    .columns()
-                    .into_iter()
-                    .zip(&names)
-                    .filter(|(_, input_name)| self.write_names_equal(input_name, name));
-                let Some((column, _)) = matches.next() else {
-                    return Err(cannot_find_data(&info.name, name));
-                };
-                if matches.next().is_some() {
-                    return Err(PlanError::invalid(format!("ambiguous column: {name}")));
-                }
-                let expr =
-                    self.store_assign(col(column), field, fields, &info.name, input.schema())?;
-                Ok(Self::make_nullable_if_needed(expr, field, input.schema())?.alias(name))
-            })
-            .collect::<PlanResult<Vec<_>>>()?;
-        Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
     }
 
     /// Rewrite the write input when the target table has column-level expressions
@@ -1162,32 +1108,13 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let table_field_count = info.columns.len();
-        let optional_count = info
-            .columns
-            .iter()
-            .filter(|c| info.column_is_omittable(c, &column_match))
-            .count();
         let identity_count = info.columns.iter().filter(|c| c.identity.is_some()).count();
-        let required_count = table_field_count - optional_count;
-        let input_field_count = input.schema().fields().len();
-        let fields = match column_match {
-            WriteColumnMatch::ByName => FieldMatch::Name,
-            WriteColumnMatch::ByPosition => FieldMatch::Position,
-            WriteColumnMatch::ByColumns { .. } => FieldMatch::PositionInColumnList,
-        };
+        let fields = column_match.of_fields();
 
         // Determine, for each table column, whether the user provided a value (`Some(expr)`
         // where `expr` is taken from the input plan) or not (`None`, generated cols only).
         // This produces a deterministic mapping regardless of the column-match strategy.
-        let provided_by_input = self.classify_input_to_table_columns(
-            &input,
-            &column_match,
-            info,
-            input_field_count,
-            table_field_count,
-            required_count,
-            state,
-        )?;
+        let provided_by_input = self.match_write_columns(&input, &column_match, info, state)?;
         let default_input_exprs = self.resolve_default_input_expressions(info, state).await?;
         let input = self.rewrite_default_column_values_in_input(
             input,
@@ -1256,10 +1183,7 @@ impl PlanResolver<'_> {
             } else if info.column_is_omittable(col, &column_match) {
                 default_input_exprs[idx].clone()
             } else {
-                return Err(PlanError::invalid(format!(
-                    "INSERT is missing value for non-generated column `{}`",
-                    col.name
-                )));
+                return Err(cannot_find_data(&info.name, &col.name));
             };
             let cast_expr =
                 self.store_assign(input_expr, &col.field(), fields, &info.name, input.schema())?;
@@ -1394,155 +1318,76 @@ impl PlanResolver<'_> {
             .build()?)
     }
 
-    /// Build an `Expr` for each table column that references a user-provided input
-    /// value (if any). `None` indicates the user did not supply a value for that
-    /// table column (only valid for generated columns and identity columns).
+    /// The column of the input that gives each column of the table its value. One without is that of
+    /// a generated, default or identity column, or becomes NULL.
     ///
-    /// Rules per `column_match`:
-    ///
-    /// - `ByPosition`:
-    ///   - If input has `table_field_count` fields: column `i` maps to input `i`.
-    ///   - If input has `required_count` fields: the input lines up with the
-    ///     required table columns in table order; generated/default/identity columns get `None`.
-    ///   - Otherwise: error.
-    /// - `ByName`: each table column looks up (case-insensitive) in the input schema.
-    ///   Columns not found map to `None` (allowed only for generated/default/identity cols).
-    /// - `ByColumns { columns }`: `columns` enumerates the table columns being
-    ///   provided. Input field `i` binds to the table column whose name matches
-    ///   `columns[i]` (case-insensitive). Anything not listed maps to `None`.
-    fn classify_input_to_table_columns(
+    /// By position, an input has either all columns of the table or those alone that need a value.
+    fn match_write_columns(
         &self,
         input: &LogicalPlan,
         column_match: &WriteColumnMatch,
         info: &TableInfo,
-        input_field_count: usize,
-        table_field_count: usize,
-        required_count: usize,
         state: &PlanResolverState,
     ) -> PlanResult<Vec<Option<Expr>>> {
-        let input_cols = input.schema().columns();
-        let mut out: Vec<Option<Expr>> = vec![None; table_field_count];
-        match column_match {
+        let input_columns = input.schema().columns();
+        let mut values: Vec<Option<Expr>> = vec![None; info.columns.len()];
+        let names = match column_match {
             WriteColumnMatch::ByPosition => {
-                if input_field_count == table_field_count {
-                    if let Some(column) = info.columns.iter().find(|c| {
-                        c.identity
-                            .as_ref()
-                            .is_some_and(|i| !i.allow_explicit_insert)
-                    }) {
-                        return Err(PlanError::invalid(format!(
-                            "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
-                            column.name
-                        )));
-                    }
-                    for (i, input_col) in input_cols.iter().enumerate() {
-                        out[i] = Some(col(input_col.clone()));
-                    }
-                } else if input_field_count == required_count {
-                    let mut required_idx = 0usize;
-                    for (i, table_col) in info.columns.iter().enumerate() {
-                        if info.column_is_omittable(table_col, column_match) {
-                            continue;
-                        }
-                        out[i] = Some(col(input_cols[required_idx].clone()));
-                        required_idx += 1;
-                    }
-                } else {
+                let is_required =
+                    |column: &&TableColumnStatus| !info.column_is_omittable(column, column_match);
+                let takes_all = input_columns.len() == info.columns.len();
+                if !takes_all
+                    && input_columns.len() != info.columns.iter().filter(is_required).count()
+                {
                     let columns = info.columns.iter().map(|c| c.name.clone()).collect();
                     return Err(Self::arity_mismatch(info, columns, input, state));
                 }
-            }
-            WriteColumnMatch::ByName => {
-                if let Some(extra) = input.schema().fields().iter().find(|f| {
-                    !info
-                        .columns
-                        .iter()
-                        .any(|c| self.write_names_equal(&c.name, f.name()))
-                }) {
-                    return Err(extra_columns(&info.name, &[extra.name().clone()]));
-                }
-                for (i, table_col) in info.columns.iter().enumerate() {
-                    let mut matches = input
-                        .schema()
-                        .fields()
-                        .iter()
-                        .filter(|f| self.write_names_equal(f.name(), &table_col.name));
-                    let first = matches.next();
-                    if matches.next().is_some() {
-                        return Err(PlanError::invalid(format!(
-                            "ambiguous column for INSERT by name: {}",
-                            table_col.name
-                        )));
-                    }
-                    if let Some(f) = first {
-                        out[i] = Some(col(Column::from_name(f.name())));
-                        if table_col
-                            .identity
-                            .as_ref()
-                            .is_some_and(|identity| !identity.allow_explicit_insert)
-                        {
-                            return Err(PlanError::invalid(format!(
-                                "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
-                                table_col.name
-                            )));
-                        }
-                    } else if !info.column_is_omittable(table_col, column_match) {
-                        return Err(cannot_find_data(&info.name, &table_col.name));
+                let mut input_columns = input_columns.into_iter();
+                for (column, value) in info.columns.iter().zip(&mut values) {
+                    if takes_all || is_required(&column) {
+                        check_identity_is_given(column)?;
+                        *value = input_columns.next().map(col);
                     }
                 }
+                return Ok(values);
             }
-            WriteColumnMatch::ByColumns { columns } => {
-                if columns.len() != input_field_count {
-                    let columns = columns.iter().map(|c| c.as_ref().to_string()).collect();
+            WriteColumnMatch::ByName | WriteColumnMatch::ByNameOrNull => {
+                let names = Self::input_column_names(input, state);
+                if names.len() > info.columns.len() {
+                    let columns = info.columns.iter().map(|c| c.name.clone()).collect();
                     return Err(Self::arity_mismatch(info, columns, input, state));
                 }
-                let name_to_pos: HashMap<String, usize> = info
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| (c.name.to_lowercase(), i))
-                    .collect();
-                for (input_col, user_col) in input_cols.iter().zip(columns.iter()) {
-                    let key = user_col.as_ref().to_lowercase();
-                    let Some(&pos) = name_to_pos.get(&key) else {
-                        return Err(PlanError::invalid(format!(
-                            "column not found in target table: {}",
-                            user_col.as_ref()
-                        )));
-                    };
-                    if out[pos].is_some() {
-                        return Err(PlanError::invalid(format!(
-                            "column `{}` specified more than once in INSERT column list",
-                            user_col.as_ref()
-                        )));
-                    }
-                    if info.columns[pos]
-                        .identity
-                        .as_ref()
-                        .is_some_and(|identity| !identity.allow_explicit_insert)
-                    {
-                        return Err(PlanError::invalid(format!(
-                            "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
-                            info.columns[pos].name
-                        )));
-                    }
-                    out[pos] = Some(col(input_col.clone()));
-                }
-                for table_col in &info.columns {
-                    if !info.column_is_omittable(table_col, column_match)
-                        && !columns
-                            .iter()
-                            .any(|name| name.as_ref().eq_ignore_ascii_case(&table_col.name))
-                    {
-                        return Err(PlanError::invalid(format!(
-                            "INSERT is missing value for non-generated column `{}`",
-                            table_col.name
-                        )));
-                    }
-                }
+                names
             }
+            WriteColumnMatch::ByColumns { columns } => {
+                let names = (columns.iter())
+                    .map(|name| name.as_ref().to_string())
+                    .collect::<Vec<_>>();
+                if names.len() != input_columns.len() {
+                    return Err(Self::arity_mismatch(info, names, input, state));
+                }
+                names
+            }
+        };
+        let mut extra = vec![];
+        for (input_column, name) in input_columns.into_iter().zip(names) {
+            let position = (info.columns.iter())
+                .position(|column| self.write_names_equal(&column.name, &name));
+            let Some(position) = position else {
+                extra.push(name);
+                continue;
+            };
+            let column = &info.columns[position];
+            if values[position].is_some() {
+                return Err(ambiguous_column_name(&info.name, &column.name));
+            }
+            check_identity_is_given(column)?;
+            values[position] = Some(col(input_column));
         }
-        Ok(out)
+        match extra.is_empty() {
+            true => Ok(values),
+            false => Err(extra_columns(&info.name, &extra)),
+        }
     }
 
     async fn resolve_default_input_expressions(
@@ -2036,6 +1881,8 @@ pub(super) struct TableInfo {
     pub(super) lakehouse_table: Option<LakehouseExecutionContext>,
     pub(super) columns: Vec<TableColumnStatus>,
     pub(super) default_values: HashMap<String, ScalarValue>,
+    /// Whether a column without a default that an `INSERT` does not name is NULL.
+    pub(super) missing_columns_are_null: bool,
     pub(super) location: Option<String>,
     pub(super) format: String,
     pub(super) partition_by: Vec<CatalogPartitionField>,
@@ -2049,6 +1896,16 @@ impl TableInfo {
         column.default.is_some() || self.default_values.contains_key(&column.name)
     }
 
+    /// Whether a column without a default can be missing in the input, and then is NULL.
+    fn nulls_are_written_for_missing(&self, column_match: &WriteColumnMatch) -> bool {
+        self.missing_columns_are_null
+            && match column_match {
+                WriteColumnMatch::ByPosition => false,
+                WriteColumnMatch::ByName => self.format.eq_ignore_ascii_case("iceberg"),
+                WriteColumnMatch::ByNameOrNull | WriteColumnMatch::ByColumns { .. } => true,
+            }
+    }
+
     fn column_is_omittable(
         &self,
         column: &TableColumnStatus,
@@ -2057,9 +1914,7 @@ impl TableInfo {
         column.generated_always_as.is_some()
             || self.has_column_default(column)
             || column.identity.is_some()
-            || (self.format.eq_ignore_ascii_case("iceberg")
-                && column.nullable
-                && !matches!(column_match, WriteColumnMatch::ByPosition))
+            || (column.nullable && self.nulls_are_written_for_missing(column_match))
     }
 
     pub(super) fn schema(&self) -> Schema {
