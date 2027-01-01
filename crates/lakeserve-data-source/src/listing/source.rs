@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -21,8 +21,10 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
-use lakeserve_common::error_condition::condition_message;
+use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common_datafusion::catalog::CatalogPartitionField;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
+use lakeserve_common_datafusion::variant::is_variant_storage_field;
 use lakeserve_source::datasource::{
     DataSource, FileSample, OptionLayer, SinkInfo, SinkMode, SourceInfo, find_path_in_options,
     get_partition_columns_and_file_schema,
@@ -51,6 +53,16 @@ pub trait FormatFactory: Debug + Send + Sync + 'static {
     /// The name of the format.
     fn name() -> &'static str;
 
+    /// The name of the format in an error message.
+    fn title() -> &'static str {
+        Self::name()
+    }
+
+    /// Whether the files of the format can have a column of the type of `field`.
+    fn stores(_field: &Field) -> bool {
+        true
+    }
+
     /// Whether the values of type `from` in files of the format can be read as values of type `to`.
     fn can_read_as(_from: &DataType, _to: &DataType) -> bool {
         false
@@ -61,6 +73,18 @@ pub trait FormatFactory: Debug + Send + Sync + 'static {
 
     /// Creates the write format.
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write>;
+}
+
+/// Whether `stored` holds for the types in `field` that are not nested. A VARIANT is one of them.
+pub(crate) fn each_type(field: &Field, stored: fn(&Field) -> bool) -> bool {
+    match field.data_type() {
+        _ if is_variant_storage_field(field) => stored(field),
+        DataType::List(item) | DataType::LargeList(item) | DataType::Map(item, _) => {
+            each_type(item, stored)
+        }
+        DataType::Struct(fields) => fields.iter().all(|field| each_type(field, stored)),
+        _ => stored(field),
+    }
 }
 
 /// A trait for format-specific logic for reading listing files.
@@ -208,6 +232,35 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
 
     fn can_read_as(&self, from: &DataType, to: &DataType) -> bool {
         T::can_read_as(from, to)
+    }
+
+    fn title(&self) -> &str {
+        T::title()
+    }
+
+    fn check_columns(
+        &self,
+        columns: &[FieldRef],
+        partition_by: &[CatalogPartitionField],
+    ) -> Result<()> {
+        let mut stored = columns.iter().filter(|column| {
+            let mut partitions = partition_by.iter();
+            !partitions.any(|by| by.column.eq_ignore_ascii_case(column.name()))
+        });
+        match stored.find(|column| !T::stores(column)) {
+            Some(column) => plan_err!(
+                "{}",
+                condition_message(
+                    "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+                    &[
+                        ("format", T::title()),
+                        ("columnName", &quoted_name(&[column.name()])),
+                        ("columnType", &format!("\"{}\"", spark_sql_type(column))),
+                    ],
+                )
+            ),
+            None => Ok(()),
+        }
     }
 
     fn sample_files(
@@ -471,6 +524,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 ExistingFiles::KeepUnless(partition_condition(condition.expr, &partition_by)?)
             }
         };
+        self.check_columns(input.schema().fields(), &partition_by)?;
         let input = with_partition_texts(ctx, input, &partition_by)?;
         let write_format = T::write(ctx, options)?;
         Ok(LogicalPlan::Extension(Extension {

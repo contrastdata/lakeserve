@@ -12,7 +12,7 @@ use datafusion::arrow::datatypes::{DataType, Fields};
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
 use lakeserve_common_datafusion::display::spark_f64_to_string;
 
-use crate::scalar::text_columns::{Column, Struct, push_other};
+use crate::scalar::text_columns::{Column, Struct};
 use crate::scalar::text_format::{
     ReadMode, TextFormats, TextOptions, is_java_blank, parse_decimal,
 };
@@ -563,7 +563,12 @@ impl Column {
         formats: &TextFormats,
     ) -> Scanned<bool> {
         if let Token::Null = token {
-            self.append_null();
+            match self {
+                Self::Variant(variants, _) => {
+                    variants.append_json("null");
+                }
+                column => column.append_null(),
+            }
             return Ok(true);
         }
         Ok(match (self, token) {
@@ -702,8 +707,25 @@ impl Column {
                 column.read(json, formats)?;
                 true
             }
-            (Self::Other(data_type, values), Token::String(text)) => {
-                text.with(|text| push_other(data_type, values, text))
+            (column @ (Self::Interval(..) | Self::Other(..)), Token::String(text)) => {
+                text.with(|text| column.push_plain(text))
+            }
+            (Self::Variant(variants, _), token) => {
+                let start = json.token_at;
+                let mut copy = Scanner {
+                    mismatch: false,
+                    ..*json
+                };
+                json.skip(token)?;
+                // Numbers keep their digits if the text is read as it is, which only works for
+                // JSON without any of the additions that the options allow.
+                let text = &json.text[start..json.at];
+                variants.append_json(text).is_some() || {
+                    let mut plain = vec![];
+                    copy.copy(token, &mut plain)?;
+                    let plain = String::from_utf8_lossy(&plain);
+                    variants.append_json(&plain).is_some()
+                }
             }
             (_, other) => {
                 json.skip(other)?;

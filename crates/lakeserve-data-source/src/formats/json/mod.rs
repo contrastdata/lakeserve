@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
+use lakeserve_common_datafusion::type_name::is_calendar_interval;
 use lakeserve_function::scalar::json::JsonFileReader;
 use lakeserve_function::scalar::text_files::TextFileReader;
 use lakeserve_source::datasource::OptionLayer;
 
 use crate::formats::text::rows_read::TextRowsReadFormat;
 use crate::formats::text::{TextFileWriteFormat, write_compression};
-use crate::listing::source::{FormatFactory, ListingDataSource};
+use crate::listing::source::{FormatFactory, ListingDataSource, each_type};
 use crate::options::ResolveOptions;
 use crate::options::r#gen::{JsonReadOptions, JsonWriteOptions};
 
@@ -29,6 +30,14 @@ impl FormatFactory for JsonFormatFactory {
 
     fn name() -> &'static str {
         "json"
+    }
+
+    fn title() -> &'static str {
+        "JSON"
+    }
+
+    fn stores(field: &Field) -> bool {
+        each_type(field, |field| !is_calendar_interval(field))
     }
 
     /// The files have texts, which are read as the type of the column.

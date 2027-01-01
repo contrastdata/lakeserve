@@ -286,3 +286,12 @@ fn time_unit_to_string(unit: &TimeUnit) -> &'static str {
         TimeUnit::Nanosecond => "nanosecond",
     }
 }
+
+/// Whether the type of `field` is INTERVAL, which has months, days and microseconds. The interval
+/// types with fields are numbers of one unit, which more formats can store.
+pub fn is_calendar_interval(field: &Field) -> bool {
+    matches!(
+        field.data_type(),
+        DataType::Interval(IntervalUnit::MonthDayNano | IntervalUnit::DayTime)
+    )
+}

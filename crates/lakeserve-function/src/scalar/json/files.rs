@@ -4,15 +4,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Fields, SchemaRef};
-use datafusion_common::{Result, internal_err, not_impl_err};
+use datafusion_common::{Result, internal_err};
 
 use crate::scalar::json::infer::{InferOptions, RowInference};
 use crate::scalar::json::json_reader::{Scanner, Syntax, read_rows};
 use crate::scalar::text_columns::rows_to_batch;
 use crate::scalar::text_files::TextTypes;
-use crate::scalar::text_format::{
-    ReadMode, SchemaReader, TextFormats, TextOptions, has_variant, parse_schema,
-};
+use crate::scalar::text_format::{ReadMode, SchemaReader, TextFormats, TextOptions, parse_schema};
 
 /// The options that a read of JSON files sets. It is what workers receive.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -67,9 +65,6 @@ impl JsonFileReader {
 
     /// Reads the texts of a file into the rows of a schema.
     pub fn rows(&self, schema: SchemaRef) -> Result<JsonRows> {
-        if let Some(field) = schema.fields().iter().find(|f| has_variant(f.data_type())) {
-            return not_impl_err!("the VARIANT column `{}` of JSON files", field.name());
-        }
         Ok(JsonRows {
             syntax: self.syntax()?,
             formats: self.formats()?,

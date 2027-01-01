@@ -188,6 +188,7 @@ mod tests {
     mod tables_by_path;
     mod temporary_view_names;
 
+    mod text_file_types;
     mod text_files;
     mod text_of_structs;
     mod text_readers;

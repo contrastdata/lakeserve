@@ -85,16 +85,23 @@ pub(crate) fn check_change<C: SessionExtensionAccessor>(
     if any(|change| matches!(change, ColumnChange::Rename { .. })) {
         return Err(unsupported(table, "RENAME COLUMN"));
     }
-    // The columns of a CSV file are known by their position.
+    // The columns of a CSV file are known by their position. A line can lack the last ones.
     let moves_columns = any(|change| {
         use ColumnChange::{Add, Drop, Position};
-        matches!(change, Add { .. } | Drop { .. } | Position { .. })
+        matches!(
+            change,
+            Add {
+                position: Some(_),
+                ..
+            } | Drop { .. }
+                | Position { .. }
+        )
     });
     if format.eq_ignore_ascii_case("csv")
         && (moves_columns || matches!(options, AlterTableOptions::ReplaceColumns { .. }))
     {
         return Err(CatalogError::NotSupported(
-            "CSV column additions, drops, reordering and replacement require rewriting existing files"
+            "Columns of a CSV table can only be added after the others: its files have them by position"
                 .to_string(),
         ));
     }

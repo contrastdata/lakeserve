@@ -6,16 +6,23 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, BooleanBufferBuilder,
-    ListArray, MapArray, PrimitiveArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
-    new_empty_array,
+    Int64Array, ListArray, MapArray, PrimitiveArray, RecordBatch, RecordBatchOptions, StringArray,
+    StructArray, new_empty_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, Decimal128Type, FieldRef, Fields, Float32Type, Float64Type, Int8Type,
-    Int16Type, Int32Type, Int64Type, SchemaRef, TimeUnit, TimestampMicrosecondType,
+    DataType, Date32Type, Decimal128Type, Field, FieldRef, Fields, Float32Type, Float64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, IntervalUnit, SchemaRef, TimeUnit,
+    TimestampMicrosecondType,
 };
 use datafusion_common::cast::as_struct_array;
 use datafusion_common::{Result, ScalarValue, exec_err};
+use lakeserve_common_datafusion::variant::is_variant_storage_field;
+
+use crate::scalar::datetime::spark_interval::string_to_calendar_interval;
+use crate::scalar::spark_string_to_interval::IntervalFormat;
+use crate::scalar::spark_temporal_cast::from_counts;
+use crate::scalar::variant::json_writer::VariantWriter;
 
 /// The values of a column of a primitive type.
 pub(crate) struct Primitive<T: ArrowPrimitiveType> {
@@ -194,6 +201,10 @@ pub(crate) enum Column {
         valid: BooleanBufferBuilder,
     },
     Struct(Struct),
+    /// The months or microseconds of intervals.
+    Interval(IntervalFormat, Vec<Option<i64>>, DataType),
+    /// Variants, and the fields of their type.
+    Variant(Box<VariantWriter>, Fields),
     /// A type without a parser of its own.
     Other(DataType, Vec<ScalarValue>),
 }
@@ -218,6 +229,12 @@ macro_rules! primitive {
 
 impl Column {
     pub(crate) fn try_new(data_type: &DataType, capacity: usize) -> Result<Self> {
+        Self::of_field(&Field::new("", data_type.clone(), true), capacity)
+    }
+
+    /// A column for the values of a field, whose metadata says more about some types.
+    fn of_field(field: &Field, capacity: usize) -> Result<Self> {
+        let data_type = field.data_type();
         Ok(match data_type {
             DataType::Boolean => Self::Boolean(
                 BooleanBufferBuilder::new(capacity),
@@ -243,7 +260,7 @@ impl Column {
             DataType::Binary => Self::Binary(Bytes::new(capacity)),
             DataType::List(field) => Self::List {
                 field: Arc::clone(field),
-                values: Box::new(Self::try_new(field.data_type(), capacity)?),
+                values: Box::new(Self::of_field(field, capacity)?),
                 offsets: offsets(capacity),
                 valid: BooleanBufferBuilder::new(capacity),
             },
@@ -262,16 +279,24 @@ impl Column {
                     field: Arc::clone(field),
                     sorted: *sorted,
                     keys: Bytes::new(capacity),
-                    values: Box::new(Self::try_new(value.data_type(), capacity)?),
+                    values: Box::new(Self::of_field(value, capacity)?),
                     offsets: offsets(capacity),
                     valid: BooleanBufferBuilder::new(capacity),
                 }
+            }
+            DataType::Duration(TimeUnit::Microsecond)
+            | DataType::Interval(IntervalUnit::YearMonth) => {
+                let format = IntervalFormat::try_new(field)?;
+                Self::Interval(format, Vec::with_capacity(capacity), data_type.clone())
+            }
+            DataType::Struct(fields) if is_variant_storage_field(field) => {
+                Self::Variant(Box::default(), fields.clone())
             }
             DataType::Struct(fields) => Self::Struct(Struct {
                 fields: fields.clone(),
                 columns: fields
                     .iter()
-                    .map(|field| Self::try_new(field.data_type(), capacity))
+                    .map(|field| Self::of_field(field, capacity))
                     .collect::<Result<_>>()?,
                 valid: BooleanBufferBuilder::new(capacity),
                 by_name: (fields.len() > 16).then(|| {
@@ -289,6 +314,8 @@ impl Column {
             Self::Boolean(_, valid) | Self::List { valid, .. } | Self::Map { valid, .. } => valid.len(),
             Self::String(bytes) | Self::Binary(bytes) => bytes.valid.len(),
             Self::Struct(column) => column.valid.len(),
+            Self::Interval(_, values, _) => values.len(),
+            Self::Variant(variants, _) => variants.len(),
             Self::Other(_, values) => values.len(),
         )
     }
@@ -308,6 +335,8 @@ impl Column {
                 valid.append(false);
             }
             Self::Struct(column) => column.append(false),
+            Self::Interval(_, values, _) => values.push(None),
+            Self::Variant(variants, _) => variants.append_null(),
             Self::Other(_, values) => values.push(ScalarValue::Null),
         )
     }
@@ -335,6 +364,8 @@ impl Column {
                 valid.truncate(len);
             }
             Self::Struct(column) => column.truncate(len),
+            Self::Interval(_, values, _) => values.truncate(len),
+            Self::Variant(variants, _) => variants.truncate(len),
             Self::Other(_, values) => values.truncate(len),
         )
     }
@@ -371,6 +402,19 @@ impl Column {
                 let columns = column.columns.into_iter().map(Self::finish).collect::<Result<_>>()?;
                 Arc::new(StructArray::try_new_with_length(column.fields, columns, nulls, len)?)
             }
+            Self::Interval(_, values, data_type) => {
+                from_counts(Int64Array::from(values), &data_type)?
+            }
+            Self::Variant(variants, fields) => {
+                // Each part of a variant is found by its name.
+                let (names, parts, nulls) = variants.finish()?.into_parts();
+                let columns = fields.iter().map(|field| match names.find(field.name()) {
+                    Some((part, _)) => Ok(Arc::clone(&parts[part])),
+                    None => exec_err!("a variant has no `{}`", field.name()),
+                });
+                let columns = columns.collect::<Result<_>>()?;
+                Arc::new(StructArray::try_new(fields, columns, nulls)?)
+            }
             Self::Other(data_type, values) => {
                 let null = ScalarValue::try_new_null(&data_type)?;
                 let values = values.into_iter().map(|value| match value {
@@ -402,12 +446,30 @@ pub(crate) fn rows_to_batch(rows: &ArrayRef, schema: &SchemaRef) -> Result<Recor
     )?)
 }
 
-/// Appends a value of a type without a parser of its own, and returns whether there is one.
-pub(crate) fn push_other(data_type: &DataType, values: &mut Vec<ScalarValue>, text: &str) -> bool {
-    let value = match data_type.is_nested() {
-        true => None,
-        false => ScalarValue::try_from_string(text.to_string(), data_type).ok(),
-    };
-    values.extend(value.clone());
-    value.is_some()
+impl Column {
+    /// Appends a value whose text is the same in all formats, and returns whether there is one.
+    /// Each format reads the other types in its own way.
+    pub(crate) fn push_plain(&mut self, text: &str) -> bool {
+        match self {
+            Self::Interval(format, values, _) => {
+                let count = format.parse(text).ok();
+                values.extend(count.map(Some));
+                count.is_some()
+            }
+            Self::Other(data_type, values) => {
+                let value = match data_type {
+                    DataType::Interval(IntervalUnit::MonthDayNano) => {
+                        let interval = string_to_calendar_interval(text).ok();
+                        interval.map(|interval| ScalarValue::IntervalMonthDayNano(Some(interval)))
+                    }
+                    _ if data_type.is_nested() => None,
+                    _ => ScalarValue::try_from_string(text.to_string(), data_type).ok(),
+                };
+                let any = value.is_some();
+                values.extend(value);
+                any
+            }
+            _ => false,
+        }
+    }
 }

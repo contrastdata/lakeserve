@@ -1,5 +1,6 @@
 //! Schema and option handling shared by the JSON, XML and CSV functions.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -7,12 +8,16 @@ use chrono::{NaiveDate, NaiveTime};
 use chrono_tz::Tz;
 use datafusion::arrow::array::{Array, MapArray, StringArray, StructArray};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Fields, IntervalUnit, TimeUnit};
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, not_impl_err, plan_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, exec_err, not_impl_err, plan_datafusion_err, plan_err,
+};
 use lakeserve_common::spec::{
     self, ARROW_LIST_FIELD_NAME, ARROW_MAP_FIELD_NAME, ARROW_MAP_KEY_FIELD_NAME,
-    ARROW_MAP_VALUE_FIELD_NAME,
+    ARROW_MAP_VALUE_FIELD_NAME, SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata,
 };
-use lakeserve_common_datafusion::variant::variant_metadata_field;
+use lakeserve_common_datafusion::variant::{
+    is_marked_variant_storage_type, variant_metadata_field,
+};
 use lakeserve_sql_analyzer::data_type::from_ast_data_type;
 use lakeserve_sql_analyzer::{parser as lakeserve_parser, schema_text};
 
@@ -87,11 +92,40 @@ pub(crate) fn parse_ddl_type(
     spec_to_arrow_data_type(&spec_dt, session_timezone, reader)
 }
 
+/// A field of a schema argument, whose metadata has the fields of an interval type.
+pub(crate) fn spec_to_arrow_field(
+    name: &str,
+    data_type: &spec::DataType,
+    nullable: bool,
+    session_timezone: &str,
+    reader: SchemaReader,
+) -> Result<Field> {
+    let arrow = spec_to_arrow_data_type(data_type, session_timezone, reader)?;
+    let field = Field::new(name, arrow, nullable);
+    let spec::DataType::Interval {
+        interval_unit,
+        start_field,
+        end_field,
+    } = data_type
+    else {
+        return Ok(field);
+    };
+    let interval = SparkIntervalMetadata::try_new(*interval_unit, *start_field, *end_field)
+        .and_then(|interval| interval.map(SparkIntervalMetadata::to_json).transpose())
+        .map_err(|error| plan_datafusion_err!("{error}"))?;
+    Ok(match interval {
+        Some(interval) => field.with_metadata(HashMap::from([(
+            SPARK_INTERVAL_METADATA_KEY.to_string(),
+            interval,
+        )])),
+        None => field,
+    })
+}
+
 /// Converts a type of a schema argument to the Arrow type the reader builds.
 ///
-/// `from_json` and `from_xml` read a day-time interval as a microsecond duration and accept
-/// geospatial, variant and user-defined types; `from_csv` keeps `Interval(DayTime)` and rejects
-/// those types.
+/// `from_json` and `from_xml` accept geospatial, variant and user-defined types, which `from_csv`
+/// rejects.
 pub(crate) fn spec_to_arrow_data_type(
     dt: &spec::DataType,
     session_timezone: &str,
@@ -149,7 +183,6 @@ pub(crate) fn spec_to_arrow_data_type(
         SDT::Duration { time_unit: u } => Ok(DataType::Duration(to_time_unit(u))),
         SDT::Interval { interval_unit, .. } => match interval_unit {
             spec::IntervalUnit::YearMonth => Ok(DataType::Interval(IntervalUnit::YearMonth)),
-            spec::IntervalUnit::DayTime if csv => Ok(DataType::Interval(IntervalUnit::DayTime)),
             spec::IntervalUnit::DayTime => Ok(DataType::Duration(TimeUnit::Microsecond)),
             spec::IntervalUnit::MonthDayNano => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
         },
@@ -158,39 +191,47 @@ pub(crate) fn spec_to_arrow_data_type(
         SDT::List {
             data_type,
             nullable,
-        } => Ok(DataType::List(Arc::new(Field::new(
+        } => Ok(DataType::List(Arc::new(spec_to_arrow_field(
             ARROW_LIST_FIELD_NAME,
-            spec_to_arrow_data_type(data_type.as_ref(), session_timezone, reader)?,
+            data_type.as_ref(),
             *nullable,
-        )))),
+            session_timezone,
+            reader,
+        )?))),
         SDT::FixedSizeList {
             data_type,
             nullable,
             length,
         } => Ok(DataType::FixedSizeList(
-            Arc::new(Field::new(
+            Arc::new(spec_to_arrow_field(
                 ARROW_LIST_FIELD_NAME,
-                spec_to_arrow_data_type(data_type.as_ref(), session_timezone, reader)?,
+                data_type.as_ref(),
                 *nullable,
-            )),
+                session_timezone,
+                reader,
+            )?),
             *length,
         )),
         SDT::LargeList {
             data_type,
             nullable,
-        } => Ok(DataType::LargeList(Arc::new(Field::new(
+        } => Ok(DataType::LargeList(Arc::new(spec_to_arrow_field(
             ARROW_LIST_FIELD_NAME,
-            spec_to_arrow_data_type(data_type.as_ref(), session_timezone, reader)?,
+            data_type.as_ref(),
             *nullable,
-        )))),
+            session_timezone,
+            reader,
+        )?))),
         SDT::Struct { fields } => {
             let mut out: Vec<Arc<Field>> = Vec::with_capacity(fields.len());
             for f in fields.iter() {
-                out.push(Arc::new(Field::new(
-                    f.name.clone(),
-                    spec_to_arrow_data_type(&f.data_type, session_timezone, reader)?,
+                out.push(Arc::new(spec_to_arrow_field(
+                    &f.name,
+                    &f.data_type,
                     f.nullable,
-                )));
+                    session_timezone,
+                    reader,
+                )?));
             }
             Ok(DataType::Struct(Fields::from(out)))
         }
@@ -201,16 +242,20 @@ pub(crate) fn spec_to_arrow_data_type(
             keys_sorted,
         } => {
             let fields = Fields::from(vec![
-                Arc::new(Field::new(
+                Arc::new(spec_to_arrow_field(
                     ARROW_MAP_KEY_FIELD_NAME,
-                    spec_to_arrow_data_type(key_type.as_ref(), session_timezone, reader)?,
+                    key_type.as_ref(),
                     false,
-                )),
-                Arc::new(Field::new(
+                    session_timezone,
+                    reader,
+                )?),
+                Arc::new(spec_to_arrow_field(
                     ARROW_MAP_VALUE_FIELD_NAME,
-                    spec_to_arrow_data_type(value_type.as_ref(), session_timezone, reader)?,
+                    value_type.as_ref(),
                     *value_type_nullable,
-                )),
+                    session_timezone,
+                    reader,
+                )?),
             ]);
             Ok(DataType::Map(
                 Arc::new(Field::new(
@@ -244,18 +289,12 @@ pub(crate) fn default_parsing_format(pattern: &'static str) -> DateTimeFormat {
 
 /// Whether a type has a VARIANT in it.
 pub(crate) fn has_variant(data_type: &DataType) -> bool {
-    let fields = match data_type {
-        DataType::Struct(fields) => fields,
-        DataType::List(field) | DataType::Map(field, _) => return has_variant(field.data_type()),
-        _ => return false,
-    };
-    let required = |name| {
-        fields.iter().any(|field| {
-            field.name() == name && field.data_type() == &DataType::Binary && !field.is_nullable()
-        })
-    };
-    fields.len() == 2 && required("metadata") && required("value")
-        || fields.iter().any(|field| has_variant(field.data_type()))
+    match data_type {
+        _ if is_marked_variant_storage_type(data_type) => true,
+        DataType::Struct(fields) => fields.iter().any(|field| has_variant(field.data_type())),
+        DataType::List(field) | DataType::Map(field, _) => has_variant(field.data_type()),
+        _ => false,
+    }
 }
 
 /// Any value can be missing, so Spark ignores that a schema declares it without NULLs.
@@ -265,6 +304,7 @@ pub(crate) fn nullable(data_type: &DataType) -> DataType {
         Arc::new(field.clone().with_data_type(data_type).with_nullable(true))
     };
     match data_type {
+        _ if is_marked_variant_storage_type(data_type) => data_type.clone(),
         DataType::List(item) => DataType::List(field(item)),
         DataType::Struct(fields) => {
             DataType::Struct(fields.iter().map(|item| field(item)).collect())
@@ -825,23 +865,21 @@ mod tests {
     }
 
     #[test]
-    fn readers_differ_in_day_time_intervals_and_extension_types() -> Result<()> {
+    fn readers_differ_in_extension_types() -> Result<()> {
         let day_time = spec::DataType::Interval {
             interval_unit: spec::IntervalUnit::DayTime,
             start_field: None,
             end_field: None,
         };
-        for reader in [SchemaReader::Json, SchemaReader::Xml] {
+        for reader in [SchemaReader::Json, SchemaReader::Xml, SchemaReader::Csv] {
             assert_eq!(
                 spec_to_arrow_data_type(&day_time, "UTC", reader)?,
                 DataType::Duration(TimeUnit::Microsecond)
             );
+        }
+        for reader in [SchemaReader::Json, SchemaReader::Xml] {
             assert!(spec_to_arrow_data_type(&spec::DataType::Variant, "UTC", reader).is_ok());
         }
-        assert_eq!(
-            spec_to_arrow_data_type(&day_time, "UTC", SchemaReader::Csv)?,
-            DataType::Interval(IntervalUnit::DayTime)
-        );
         let Err(error) =
             spec_to_arrow_data_type(&spec::DataType::Variant, "UTC", SchemaReader::Csv)
         else {

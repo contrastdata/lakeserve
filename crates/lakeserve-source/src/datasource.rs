@@ -472,6 +472,11 @@ pub trait DataSource: Send + Sync {
     /// Returns the name of the data source.
     fn name(&self) -> &str;
 
+    /// The name of this data source in an error message.
+    fn title(&self) -> &str {
+        self.name()
+    }
+
     /// Returns this data source's lake capability, if supported.
     ///
     /// The owned receiver keeps the source alive while callers use the
@@ -486,6 +491,16 @@ pub trait DataSource: Send + Sync {
         ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<Arc<dyn TableSource>>;
+
+    /// Fails if the files of this data source cannot have a column of the type of one of `columns`.
+    /// The columns in `partition_by` are not in the files.
+    fn check_columns(
+        &self,
+        _columns: &[FieldRef],
+        _partition_by: &[CatalogPartitionField],
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Whether the values of type `from` in the files of a table can be read as values of type `to`,
     /// so that `ALTER TABLE` can change the type of their column.

@@ -1,3 +1,4 @@
+use datafusion::arrow::datatypes::Field;
 use datafusion::catalog::Session;
 use datafusion_common::{DataFusionError, Result};
 use lakeserve_source::datasource::OptionLayer;
@@ -31,6 +32,14 @@ impl FormatFactory for TextFormatFactory {
 
     fn name() -> &'static str {
         "text"
+    }
+
+    fn title() -> &'static str {
+        "Text"
+    }
+
+    fn stores(field: &Field) -> bool {
+        field.data_type().is_string()
     }
 
     fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read> {

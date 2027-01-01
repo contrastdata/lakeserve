@@ -1,4 +1,4 @@
-mod json_writer;
+pub(crate) mod json_writer;
 pub mod spark_cast_to_variant;
 pub mod spark_is_valid_variant;
 pub mod spark_is_variant_null;

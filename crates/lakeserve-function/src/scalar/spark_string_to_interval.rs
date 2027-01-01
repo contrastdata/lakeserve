@@ -37,7 +37,7 @@ pub(super) fn cast_strings_to_intervals(
             intervals.collect::<Result<IntervalMonthDayNanoArray>>()?,
         ));
     }
-    let format = Format::try_new(to)?;
+    let format = IntervalFormat::try_new(to)?;
     let counts = strings.map(|value| match value.map(|value| format.parse(value)) {
         Some(Err(error)) if mode != SparkCastMode::Null => Err(error),
         count => Ok(count.and_then(Result::ok)),
@@ -46,7 +46,7 @@ pub(super) fn cast_strings_to_intervals(
 }
 
 /// The text of the values of an interval type.
-struct Format {
+pub(crate) struct IntervalFormat {
     start: IntervalFieldType,
     regex: Regex,
     /// What the text looks like, for an error message.
@@ -78,8 +78,8 @@ fn count_of(field: IntervalFieldType) -> i64 {
     }
 }
 
-impl Format {
-    fn try_new(to: &Field) -> Result<Self> {
+impl IntervalFormat {
+    pub(crate) fn try_new(to: &Field) -> Result<Self> {
         let metadata = to.metadata().get(SPARK_INTERVAL_METADATA_KEY);
         let interval = metadata
             .map(|json| SparkIntervalMetadata::from_json(json))
@@ -132,7 +132,7 @@ impl Format {
     }
 
     /// The months or microseconds in the interval with this text.
-    fn parse(&self, text: &str) -> Result<i64> {
+    pub(crate) fn parse(&self, text: &str) -> Result<i64> {
         let trimmed = spark_trim_all(text);
         match self.regex.captures(trimmed) {
             Some(groups) => self.count(trimmed, &groups),

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{Field, FieldRef};
 use datafusion_expr::LogicalPlan;
 use lakeserve_catalog::command::CatalogCommand;
 use lakeserve_catalog::manager::CatalogManager;
@@ -14,7 +17,9 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 use lakeserve_common_datafusion::type_metadata::TypeMetadata;
+use lakeserve_common_datafusion::type_name::{is_calendar_interval, spark_sql_type};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
+use lakeserve_common_datafusion::variant::is_variant_storage_field;
 use lakeserve_source::datasource::{DataSourceRegistry, is_lakehouse_format, is_path_option};
 
 use crate::error::{PlanError, PlanResult};
@@ -29,6 +34,19 @@ struct TableLayout {
     partition_by: Vec<CatalogPartitionField>,
     sort_by: Vec<CatalogTableSort>,
     bucket_by: Option<CatalogTableBucketBy>,
+}
+
+impl TableLayout {
+    fn fields(&self) -> Vec<FieldRef> {
+        let fields = self.columns.iter().map(|column| {
+            Arc::new(Field::new(
+                &column.name,
+                column.data_type.clone(),
+                column.nullable,
+            ))
+        });
+        fields.collect()
+    }
 }
 
 impl PlanResolver<'_> {
@@ -159,9 +177,10 @@ impl PlanResolver<'_> {
         let format = self.resolve_catalog_data_source_format(file_format, &defaults)?;
         if layout.columns.is_empty() && location.is_none() && !is_lakehouse_format(&format) {
             // There are no files that would tell which columns the table has.
+            let sources = self.ctx.extension::<DataSourceRegistry>()?;
             return Err(PlanError::condition(
                 "UNABLE_TO_INFER_SCHEMA",
-                &[("format", format_title(&format))],
+                &[("format", sources.get_data_source(&format)?.title())],
             ));
         }
         let location = match location {
@@ -172,7 +191,7 @@ impl PlanResolver<'_> {
         self.check_layout(
             &table,
             &format,
-            layout.columns.iter().map(|column| column.name.as_str()),
+            &layout.fields(),
             &mut layout.partition_by,
             layout.bucket_by.as_mut(),
         )?;
@@ -318,8 +337,8 @@ impl PlanResolver<'_> {
             },
         };
         let mut partition_by = self.resolve_write_partition_by_expressions(partition_by_exprs)?;
-        let names = column_names.iter().map(String::as_str);
-        self.check_layout(&table, &format, names, &mut partition_by, None)?;
+        let columns = input.schema().fields();
+        self.check_layout(&table, &format, columns, &mut partition_by, None)?;
         let builder = WritePlanBuilder::new()
             .with_target(WriteTarget::Table {
                 table,
@@ -430,22 +449,21 @@ impl PlanResolver<'_> {
         Ok(result)
     }
 
-    /// Fails if a table of files in `format` cannot be partitioned or bucketed as it says: by
-    /// columns that it does not have, by one of them twice, or by all of them. Otherwise names
-    /// these columns as the table does, which can be in another case. Lakehouse formats have rules
-    /// of their own.
-    fn check_layout<'a>(
+    /// Fails if files in `format` cannot have the columns of a table, or if it cannot be partitioned
+    /// or bucketed as it says: by columns that it does not have or whose type has no text for a
+    /// directory, by one of them twice, or by all of them. Otherwise names these columns as the
+    /// table does, which can be in another case. Lakehouse formats have rules of their own.
+    fn check_layout(
         &self,
         table: &spec::ObjectName,
         format: &str,
-        columns: impl IntoIterator<Item = &'a str>,
+        columns: &[FieldRef],
         partition_by: &mut [CatalogPartitionField],
         bucket_by: Option<&mut CatalogTableBucketBy>,
     ) -> PlanResult<()> {
         if is_lakehouse_format(format) {
             return Ok(());
         }
-        let columns = columns.into_iter().collect::<Vec<_>>();
         let partition_names = partition_by.iter_mut().map(|field| &mut field.column);
         let bucket_names = bucket_by.into_iter().flat_map(|by| &mut by.columns);
         for (kind, names) in [
@@ -457,14 +475,21 @@ impl PlanResolver<'_> {
                 let key = self.merge_name_key(name);
                 let column = columns
                     .iter()
-                    .find(|column| self.merge_name_key(column) == key);
+                    .find(|column| self.merge_name_key(column.name()) == key);
                 if let Some(column) = column {
-                    *name = column.to_string();
+                    if kind == "partition" && !names_a_directory(column) {
+                        let data_type = format!("\"{}\"", spark_sql_type(column));
+                        return Err(PlanError::condition(
+                            "INVALID_PARTITION_COLUMN_DATA_TYPE",
+                            &[("type", &data_type)],
+                        ));
+                    }
+                    *name = column.name().clone();
                     continue;
                 }
                 let manager = self.ctx.extension::<CatalogManager>()?;
                 let table = manager.resolve_fully_qualified_object_name(table.parts())?;
-                let columns = columns.iter().map(|column| quoted_name(&[column]));
+                let columns = columns.iter().map(|column| quoted_name(&[column.name()]));
                 return Err(PlanError::condition(
                     "COLUMN_NOT_DEFINED_IN_TABLE",
                     &[
@@ -482,6 +507,10 @@ impl PlanResolver<'_> {
                 &[],
             ));
         }
+        let sources = self.ctx.extension::<DataSourceRegistry>()?;
+        sources
+            .get_data_source(format)?
+            .check_columns(columns, partition_by)?;
         Ok(())
     }
 
@@ -952,16 +981,13 @@ fn check_collation(properties: &[(String, String)]) -> PlanResult<()> {
     Ok(())
 }
 
-/// The name of a format in the text of an error.
-fn format_title(format: &str) -> &str {
-    match format.to_ascii_lowercase().as_str() {
-        "parquet" => "Parquet",
-        "csv" => "CSV",
-        "json" => "JSON",
-        "avro" => "Avro",
-        "xml" => "XML",
-        _ => format,
-    }
+/// Whether the values of a partition column are the names of directories: a nested value, an
+/// INTERVAL of months, days and microseconds and a column of NULL are not.
+fn names_a_directory(column: &Field) -> bool {
+    is_variant_storage_field(column)
+        || !(column.data_type().is_nested()
+            || column.data_type().is_null()
+            || is_calendar_interval(column))
 }
 
 /// Takes the path that the options of a table can give as its location: it is not an option of the

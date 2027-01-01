@@ -673,7 +673,7 @@ fn or_overflow(
 }
 
 /// A field of the type with a name that [`spark_field_type_to_string`] gives.
-pub(super) fn field_of_name(data_type: &DataType, name: &str) -> Result<Field> {
+pub(crate) fn field_of_name(data_type: &DataType, name: &str) -> Result<Field> {
     let field = Field::new("value", data_type.clone(), true);
     Ok(match spark_interval_type(name) {
         Some(interval) if is_interval(data_type) => {
