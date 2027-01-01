@@ -1,4 +1,5 @@
-//! `sameSemantics`, `semanticHash`, `cache` and `storageLevel` of DataFrames. The expected answers
+//! `sameSemantics`, `semanticHash`, `cache`, `storageLevel` and the metadata of the `schema` of
+//! DataFrames. The expected answers
 //! are those of Spark 4.2 unless a comment says otherwise.
 #![expect(clippy::unwrap_used)]
 
@@ -7,9 +8,10 @@ mod dataframe;
 use dataframe::{Client, relation, sql, with_client};
 use lakeserve_spark_connect::spark::connect as sc;
 use lakeserve_spark_connect::spark::connect::analyze_plan_request::{
-    Analyze, GetStorageLevel, Persist, SameSemantics, SemanticHash, Unpersist,
+    Analyze, GetStorageLevel, Persist, SameSemantics, Schema, SemanticHash, Unpersist,
 };
 use lakeserve_spark_connect::spark::connect::analyze_plan_response::Result as Analyzed;
+use lakeserve_spark_connect::spark::connect::expression::{Alias, ExprType, ExpressionString};
 use lakeserve_spark_connect::spark::connect::relation::RelType;
 
 /// The levels by their names in Spark.
@@ -243,6 +245,61 @@ async fn cached_tables_have_a_storage_level() {
         assert_eq!(level(client, &v).await, "MEMORY_ONLY");
         unpersist(client, &v).await;
         assert_eq!(level(client, &v).await, "NONE");
+    })
+    .await;
+}
+
+/// The metadata of each column of `input`, as JSON.
+async fn metadata(client: &mut Client, input: sc::Relation) -> Vec<String> {
+    let request = Analyze::Schema(Schema { plan: plan(input) });
+    let schema = match analyze(client, request).await.unwrap() {
+        Analyzed::Schema(schema) => schema.schema.unwrap(),
+        other => unreachable!("{other:?}"),
+    };
+    let Some(sc::data_type::Kind::Struct(columns)) = schema.kind else {
+        unreachable!("the schema of a DataFrame is a struct");
+    };
+    let metadata = columns.fields.into_iter().map(|field| field.metadata);
+    metadata.map(Option::unwrap_or_default).collect()
+}
+
+/// `input.select(name, (name + 1).alias("next"))`, where `name` has the metadata `metadata`.
+fn with_metadata(input: sc::Relation, name: &str, metadata: &str) -> sc::Relation {
+    let text = |expression: String| sc::Expression {
+        common: None,
+        expr_type: Some(ExprType::ExpressionString(ExpressionString { expression })),
+    };
+    let named = Alias {
+        expr: Some(Box::new(text(name.to_string()))),
+        name: vec![name.to_string()],
+        metadata: Some(metadata.to_string()),
+    };
+    let named = sc::Expression {
+        common: None,
+        expr_type: Some(ExprType::Alias(Box::new(named))),
+    };
+    relation(RelType::Project(Box::new(sc::Project {
+        input: Some(Box::new(input)),
+        expressions: vec![named, text(format!("{name} + 1 AS next"))],
+    })))
+}
+
+#[tokio::test]
+async fn schemas_have_the_metadata_of_their_columns() {
+    with_client(|mut client| async move {
+        client
+            .run(&["CREATE TABLE commented (id INT COMMENT 'the id', n STRING)"])
+            .await;
+        let comment = r#"{"comment":"the id"}"#;
+        let query = sql("SELECT id AS z, n, id + 1 AS i FROM commented WHERE id > 1");
+        let found = metadata(&mut client, query).await;
+        assert_eq!(found, [comment, "", ""]);
+        let query = with_metadata(table("commented"), "id", r#"{"k":1}"#);
+        let found = metadata(&mut client, query).await;
+        assert_eq!(found, [r#"{"k":1}"#, ""]);
+        let query = with_metadata(table("commented"), "n", r#"{"comment":"a name"}"#);
+        let found = metadata(&mut client, query).await;
+        assert_eq!(found, [r#"{"comment":"a name"}"#, ""]);
     })
     .await;
 }

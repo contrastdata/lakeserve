@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use lakeserve_common_datafusion::catalog::{TableColumnStatus, TemporaryViewSource, ViewPlan};
+use lakeserve_common_datafusion::column_metadata::{column_comment, output_fields};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
-use crate::provider::{CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions};
+use crate::provider::CreateTemporaryViewOptions;
 use crate::utils::match_pattern;
 
 #[derive(Debug, Clone)]
@@ -77,7 +78,6 @@ impl TemporaryViewManager {
         let name = name.to_lowercase();
         let CreateTemporaryViewOptions {
             input,
-            columns,
             if_not_exists,
             replace,
             comment,
@@ -95,41 +95,21 @@ impl TemporaryViewManager {
                 ));
             }
         }
-        let comments = if columns.is_empty() {
-            vec![None; input.schema().fields().len()]
-        } else if input.schema().fields().len() != columns.len() {
-            return Err(CatalogError::InvalidArgument(
-                "temporary view column count do not match input schema".to_string(),
-            ));
-        } else {
-            columns
-                .into_iter()
-                .map(|column| {
-                    let CreateTemporaryViewColumnOptions { comment } = column;
-                    comment
-                })
-                .collect()
-        };
-        let columns = input
-            .schema()
-            .fields()
-            .iter()
-            .zip(comments)
-            .map(|(field, comment)| {
-                Ok(TableColumnStatus {
-                    name: field.name().clone(),
-                    data_type: field.data_type().clone(),
-                    nullable: field.is_nullable(),
-                    comment,
-                    default: None,
-                    generated_always_as: None,
-                    identity: None,
-                    is_partition: false,
-                    is_bucket: false,
-                    is_cluster: false,
-                })
+        let columns = output_fields(input.plan())
+            .into_iter()
+            .map(|field| TableColumnStatus {
+                name: field.name().clone(),
+                data_type: field.data_type().clone(),
+                nullable: field.is_nullable(),
+                comment: column_comment(&field),
+                default: None,
+                generated_always_as: None,
+                identity: None,
+                is_partition: false,
+                is_bucket: false,
+                is_cluster: false,
             })
-            .collect::<CatalogResult<Vec<_>>>()?;
+            .collect();
         let view = TemporaryView {
             plan: input,
             columns,

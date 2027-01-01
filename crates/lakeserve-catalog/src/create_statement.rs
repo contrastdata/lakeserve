@@ -5,7 +5,7 @@ use std::fmt::Write;
 use lakeserve_common_datafusion::catalog::{
     CatalogPartitionField, PartitionTransform, TableColumnStatus, TableKind, TableStatus,
 };
-use lakeserve_common_datafusion::type_name::spark_sql_type;
+use lakeserve_common_datafusion::type_name::{spark_sql_type, string_literal};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::utils::{quote_name_if_needed, quote_names_if_needed};
@@ -201,8 +201,4 @@ pub(crate) fn partition_field(field: &CatalogPartitionField) -> String {
 fn names(names: &[String]) -> String {
     let names = names.iter().map(|name| quote_name_if_needed(name));
     names.collect::<Vec<_>>().join(", ")
-}
-
-fn string_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }

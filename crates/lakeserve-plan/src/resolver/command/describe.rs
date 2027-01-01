@@ -9,6 +9,7 @@ use datafusion_expr::LogicalPlan;
 use lakeserve_catalog::create_statement::create_statement;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::column_metadata::{column_comment, output_fields};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::type_name::spark_field_type_to_string;
 
@@ -16,9 +17,6 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::table_properties::View;
 use crate::resolver::state::PlanResolverState;
-
-/// The metadata in which a field keeps the comment of its column. Iceberg calls it a doc.
-const COMMENTS: [&str; 2] = ["comment", "doc"];
 
 impl PlanResolver<'_> {
     /// The names, types and comments of a query's columns.
@@ -31,12 +29,9 @@ impl PlanResolver<'_> {
         let names = Self::get_field_names(query.schema(), state)?;
         let mut types = vec![];
         let mut comments = vec![];
-        for field in query.schema().fields() {
-            types.push(Some(spark_field_type_to_string(field)?));
-            let comment = COMMENTS
-                .iter()
-                .find_map(|key| field.metadata().get(key).cloned());
-            comments.push(comment);
+        for field in output_fields(&query) {
+            types.push(Some(spark_field_type_to_string(&field)?));
+            comments.push(column_comment(&field));
         }
         self.strings_plan([
             ("col_name", names.into_iter().map(Some).collect()),

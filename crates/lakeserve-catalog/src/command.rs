@@ -252,7 +252,6 @@ fn tracked_view_options(
 ) -> CatalogResult<CreateTemporaryViewOptions> {
     Ok(CreateTemporaryViewOptions {
         input: manager.get_tracked_view_plan(options.input)?,
-        columns: options.columns,
         if_not_exists: options.if_not_exists,
         replace: options.replace,
         comment: options.comment,

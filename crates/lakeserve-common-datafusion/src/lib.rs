@@ -6,6 +6,7 @@ pub mod array;
 pub mod catalog;
 pub mod column_change;
 pub mod column_features;
+pub mod column_metadata;
 pub mod command;
 pub mod display;
 pub mod error;

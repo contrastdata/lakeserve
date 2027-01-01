@@ -10,6 +10,7 @@ use lakeserve_common::spec::{
     SparkIntervalMetadata,
 };
 
+use crate::column_metadata::column_comment;
 use crate::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 
 /// Spark's name of the type of `field`, as `typeof` gives it. The field tells the units of an interval,
@@ -30,7 +31,10 @@ pub fn spark_sql_type(field: &Field) -> String {
         DataType::Struct(fields) => {
             let field = |field: &Arc<Field>| {
                 let null = if field.is_nullable() { "" } else { " NOT NULL" };
-                format!("{}: {}{null}", field.name(), spark_sql_type(field))
+                let comment =
+                    column_comment(field).map(|x| format!(" COMMENT {}", string_literal(&x)));
+                let (name, comment) = (field.name(), comment.unwrap_or_default());
+                format!("{name}: {}{null}{comment}", spark_sql_type(field))
             };
             let fields = fields.iter().map(field).collect::<Vec<_>>();
             format!("STRUCT<{}>", fields.join(", "))
@@ -49,6 +53,11 @@ pub fn spark_sql_type(field: &Field) -> String {
             .unwrap_or_else(|_| other.to_string())
             .to_uppercase(),
     }
+}
+
+/// `text` as a string of SQL.
+pub fn string_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// Columns as the tree that Spark's `printSchema` shows.

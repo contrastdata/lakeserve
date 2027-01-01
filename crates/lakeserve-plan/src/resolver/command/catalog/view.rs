@@ -8,13 +8,16 @@ use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::manager::tracker::CatalogViewPlanId;
 use lakeserve_catalog::manager::view::ViewChange;
 use lakeserve_catalog::provider::{
-    CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions, CreateViewColumnOptions,
-    CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
+    CreateTemporaryViewOptions, CreateViewColumnOptions, CreateViewOptions,
+    DropTemporaryViewOptions, DropViewOptions,
 };
 use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
 use lakeserve_common_datafusion::catalog::{TableKind, TemporaryViewSource, ViewPlan};
+use lakeserve_common_datafusion::column_metadata::{
+    column_comment, output_fields, with_column_comments,
+};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
@@ -46,32 +49,18 @@ impl PlanResolver<'_> {
         let schema = resolved_input.schema();
         let names = Self::get_field_names(schema, state)?;
         let names = self.view_column_names(&view, columns.as_deref(), names)?;
-        let columns = if let Some(columns) = columns {
-            columns
-                .into_iter()
-                .zip(schema.fields().iter())
-                .map(|(x, field)| {
-                    let spec::ViewColumnDefinition { name, comment } = x;
-                    CreateViewColumnOptions {
-                        name,
-                        data_type: field.data_type().clone(),
-                        nullable: field.is_nullable(),
-                        comment,
-                    }
-                })
-                .collect()
-        } else {
-            names
-                .into_iter()
-                .zip(schema.fields().iter())
-                .map(|(name, field)| CreateViewColumnOptions {
-                    name,
-                    data_type: field.data_type().clone(),
-                    nullable: field.is_nullable(),
-                    comment: None,
-                })
-                .collect()
-        };
+        // A column without a comment of its own has that of the column that the query reads.
+        let mut comments = columns.into_iter().flatten().map(|column| column.comment);
+        let columns = names
+            .into_iter()
+            .zip(output_fields(&resolved_input))
+            .map(|(name, field)| CreateViewColumnOptions {
+                name,
+                data_type: field.data_type().clone(),
+                nullable: field.is_nullable(),
+                comment: comments.next().flatten().or_else(|| column_comment(&field)),
+            })
+            .collect();
         let command = CatalogCommand::CreateView {
             view: view.into(),
             options: CreateViewOptions {
@@ -247,15 +236,9 @@ impl PlanResolver<'_> {
         let fields = Self::get_field_names(input.schema(), state)?;
         let name = spec::ObjectName::bare(view.clone());
         let fields = self.view_column_names(&name, columns.as_deref(), fields)?;
-        let columns = columns
-            .into_iter()
-            .flatten()
-            .map(|x| {
-                let spec::ViewColumnDefinition { name: _, comment } = x;
-                CreateTemporaryViewColumnOptions { comment }
-            })
-            .collect::<Vec<_>>();
+        let comments = columns.into_iter().flatten().map(|column| column.comment);
         let input = rename_logical_plan(input, &fields)?;
+        let input = with_column_comments(input, &comments.collect::<Vec<_>>())?;
         // A view may read the one before it, so that a session's views nest without end.
         make_room_to_resolve(&input).await?;
         let manager = self.ctx.extension::<CatalogManager>()?;
@@ -263,7 +246,6 @@ impl PlanResolver<'_> {
             manager.track_view_plan(ViewPlan::new(Arc::new(input), reads))?;
         Ok(CreateTemporaryViewOptions {
             input,
-            columns,
             if_not_exists,
             replace,
             comment,

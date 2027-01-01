@@ -315,7 +315,6 @@ async fn check(
     }
     let view = CreateTemporaryViewOptions {
         input: Arc::new(scan(&fields, &values)?).into(),
-        columns: vec![],
         if_not_exists: false,
         replace: true,
         comment: None,
