@@ -12,6 +12,7 @@
 
 pub mod action;
 pub mod bootstrap;
+pub mod commit_branch;
 pub mod commit_retry;
 pub(crate) mod dangling_deletes;
 mod dv_merge;
@@ -29,6 +30,7 @@ pub mod write;
 
 pub use action::*;
 pub use bootstrap::*;
+pub use commit_branch::CommitBranch;
 pub use snapshot::*;
 pub use statement::CommitStatement;
 

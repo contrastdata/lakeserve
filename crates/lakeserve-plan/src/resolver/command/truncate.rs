@@ -56,7 +56,10 @@ impl PlanResolver<'_> {
                 }
             },
             Err(CatalogError::NotFound(_, _)) if path_format.is_some() => true,
-            Err(error) => return Err(error.into()),
+            Err(error) => match self.selected_write_table(&table).await? {
+                Some(_) => true,
+                None => return Err(error.into()),
+            },
         };
         if !transactional {
             return self.resolve_catalog_command(CatalogCommand::TruncateTable {

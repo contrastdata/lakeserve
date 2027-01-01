@@ -626,6 +626,7 @@ mod tests {
                 current_schema_id: 0,
                 last_partition_id: 1000,
                 current_snapshot_id: Some(42),
+                branch: Default::default(),
             };
             let metadata = RowLevelFileMetadata {
                 partition: partition.clone(),

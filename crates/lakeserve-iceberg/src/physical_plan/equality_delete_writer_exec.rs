@@ -30,7 +30,7 @@ use crate::physical_plan::delete_writer_common::{self, IcebergDeleteWriterConfig
 use crate::physical_plan::write_context::{IcebergBaseWriteContext, IcebergWriteContext};
 use crate::physical_plan::writer_store::WriterStore;
 use crate::spec::types::{PrimitiveType, Type};
-use crate::spec::{DataContentType, DataFile, FormatVersion, MAIN_BRANCH, TableRequirement};
+use crate::spec::{DataContentType, DataFile, FormatVersion, TableRequirement};
 
 #[derive(Debug, Clone)]
 pub struct IcebergEqualityDeleteWriterExec {
@@ -487,9 +487,8 @@ fn commit_requirements(base_table_context: &IcebergBaseWriteContext) -> Vec<Tabl
         TableRequirement::DefaultSpecIdMatch {
             default_spec_id: base_table_context.default_spec_id,
         },
-        TableRequirement::RefSnapshotIdMatch {
-            r#ref: MAIN_BRANCH.to_string(),
-            snapshot_id: base_table_context.current_snapshot_id.filter(|id| *id >= 0),
-        },
+        base_table_context
+            .branch
+            .requirement(base_table_context.current_snapshot_id.filter(|id| *id >= 0)),
     ]
 }

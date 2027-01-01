@@ -55,6 +55,15 @@ impl LakeRelation {
     }
 }
 
+/// A snapshot of the table itself that a relation suffix names, such as Iceberg's
+/// `branch_<name>`, by the options that select it.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct LakeTableSelection {
+    pub read_options: Vec<(String, String)>,
+    /// The options of a write that builds on the snapshot, or `None` where it can only be read.
+    pub write_options: Option<Vec<(String, String)>>,
+}
+
 /// Result of asking a lake source to interpret a relation suffix.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum LakeRelationResolution {
@@ -64,6 +73,8 @@ pub enum LakeRelationResolution {
     Unsupported { reason: String },
     /// The suffix is implemented and can be materialized by the provider.
     Supported(LakeRelation),
+    /// The suffix selects a snapshot of the table, which is read and written as the table is.
+    Selected(LakeTableSelection),
 }
 
 /// Format-owned named relations, such as Iceberg metadata tables.

@@ -293,6 +293,7 @@ impl IcebergPlanBuilder {
                 snapshot_update_kind,
             )
             .with_output(self.output)
+            .with_branch(self.table_config.options.branch.clone())
             .with_expected_snapshot_id(self.expected_snapshot_id)
             .with_validation(self.validation.clone())
             .with_removed_data_file_paths(self.removed_data_file_paths.clone())

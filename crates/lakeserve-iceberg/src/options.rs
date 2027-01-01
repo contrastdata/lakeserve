@@ -169,7 +169,6 @@ mod tests {
     #[test]
     fn write_options_that_change_the_write_are_rejected() {
         for key in [
-            "branch",
             "wap-id",
             "snapshot-property.job-id",
             "Snapshot-Property.job-id",

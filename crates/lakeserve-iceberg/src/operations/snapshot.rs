@@ -18,7 +18,7 @@ use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{ActionCommit, Transaction};
+use super::{ActionCommit, CommitBranch, Transaction};
 use crate::datasource::scan::snapshot_files::{
     cached_manifest_list, load_snapshot_files_in_background,
 };
@@ -27,9 +27,8 @@ use crate::operation_metrics::IcebergOperation;
 use crate::spec::manifest::ManifestEntry;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
-    DataFile, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestFile, ManifestStatus,
-    Operation, PartitionSpec, Schema, SnapshotBuilder, SnapshotReference, SnapshotRetention,
-    TableRequirement, TableUpdate,
+    DataFile, FormatVersion, ManifestContentType, ManifestFile, ManifestStatus, Operation,
+    PartitionSpec, Schema, SnapshotBuilder, SnapshotReference, SnapshotRetention, TableUpdate,
 };
 use crate::utils::join_table_uri;
 
@@ -298,7 +297,8 @@ pub struct SnapshotProducer<'a> {
     /// The sketches of the snapshot's columns, for its statistics file.
     statistics: Option<super::statistics_file::SnapshotSketches>,
     /// The table's `main` reference before the commit, whose retention the commit keeps.
-    base_main_reference: Option<SnapshotReference>,
+    branch: CommitBranch,
+    base_reference: Option<SnapshotReference>,
 }
 
 /// One attempt's snapshot: the catalog updates that add it and the objects it references.
@@ -435,15 +435,21 @@ impl<'a> SnapshotProducer<'a> {
             manifest_merge: Default::default(),
             action_summary_properties: Default::default(),
             statistics: None,
-            base_main_reference: None,
+            branch: CommitBranch::default(),
+            base_reference: None,
         }
     }
 
-    /// Sets the table's `main` reference before the commit. As in Iceberg, moving `main` to the
-    /// new snapshot keeps the branch's retention settings, which other engines'
-    /// `expire_snapshots` read; without it the branch gets none.
-    pub fn with_base_main_reference(mut self, reference: Option<&SnapshotReference>) -> Self {
-        self.base_main_reference = reference.cloned();
+    /// Commits to `branch`, which `reference` is before the commit. As in Iceberg, moving a branch
+    /// to the new snapshot keeps the branch's retention settings, which other engines'
+    /// `expire_snapshots` read; without a reference the branch gets none.
+    pub fn with_branch(
+        mut self,
+        branch: CommitBranch,
+        reference: Option<&SnapshotReference>,
+    ) -> Self {
+        self.branch = branch;
+        self.base_reference = reference.cloned();
         self
     }
 
@@ -597,10 +603,10 @@ impl<'a> SnapshotProducer<'a> {
         update_kind: SnapshotUpdateKind,
         statement: &mut super::CommitStatement,
     ) -> Result<PreparedSnapshotCommit, String> {
-        if let Some(reference) = &self.base_main_reference
+        if let Some(reference) = &self.base_reference
             && !reference.is_branch()
         {
-            return Err(format!("Ref {MAIN_BRANCH} is a tag, not a branch"));
+            return Err(format!("Ref {} is a tag, not a branch", self.branch.name()));
         }
         let removed_data_file_paths = self
             .removed_data_file_paths
@@ -911,7 +917,7 @@ impl<'a> SnapshotProducer<'a> {
                 .with_added_rows(snapshot_added_rows);
         }
         let new_snapshot = snapshot_builder.build()?;
-        let retention = match &self.base_main_reference {
+        let retention = match &self.base_reference {
             Some(reference) => reference.retention.clone(),
             None => SnapshotRetention::Branch {
                 min_snapshots_to_keep: None,
@@ -924,7 +930,7 @@ impl<'a> SnapshotProducer<'a> {
                 snapshot: new_snapshot.clone(),
             },
             TableUpdate::SetSnapshotRef {
-                ref_name: MAIN_BRANCH.to_string(),
+                ref_name: self.branch.name().to_string(),
                 reference: SnapshotReference {
                     snapshot_id,
                     retention,
@@ -932,10 +938,7 @@ impl<'a> SnapshotProducer<'a> {
             },
         ];
         updates.extend(statistics_update);
-        let requirements = vec![TableRequirement::RefSnapshotIdMatch {
-            r#ref: MAIN_BRANCH.to_string(),
-            snapshot_id: parent_snapshot_id,
-        }];
+        let requirements = vec![self.branch.requirement(parent_snapshot_id)];
         Ok(PreparedSnapshotCommit {
             action_commit: ActionCommit::new(updates, requirements),
             manifest_list,

@@ -22,6 +22,7 @@ use parquet::file::properties::{BloomFilterPosition, WriterProperties, WriterPro
 use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 
+use crate::operations::CommitBranch;
 use crate::operations::write::config::VariantShreddingConfig;
 use crate::operations::write::encoding::MAX_PAGE_ROWS;
 use crate::options::r#gen::IcebergWriteOptions;
@@ -94,6 +95,9 @@ pub struct IcebergWriterExecOptions {
     /// MERGE WITH SCHEMA EVOLUTION asks.
     #[serde(default)]
     pub evolve_schema: bool,
+    /// The branch the write's snapshot is committed to.
+    #[serde(default, skip_serializing_if = "CommitBranch::is_main")]
+    pub branch: CommitBranch,
     pub write_data_path: Option<String>,
     pub write_folder_storage_path: Option<String>,
     pub table_properties: Vec<(String, String)>,
@@ -164,6 +168,7 @@ impl Default for IcebergWriterExecOptions {
             merge_schema: false,
             overwrite_schema: false,
             evolve_schema: false,
+            branch: CommitBranch::default(),
             write_data_path: None,
             write_folder_storage_path: None,
             table_properties: vec![],
@@ -199,6 +204,7 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             merge_schema: options.merge_schema,
             overwrite_schema: options.overwrite_schema,
             evolve_schema: false,
+            branch: CommitBranch::default(),
             write_data_path: options.write_data_path,
             write_folder_storage_path: options.write_folder_storage_path,
             table_properties: vec![],

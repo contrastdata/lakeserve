@@ -50,6 +50,7 @@ use lakeserve_source::datasource::{
 use lakeserve_source::lakeprocedure::LakeProcedureProvider;
 use lakeserve_source::lakerelation::{
     LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
+    LakeTableSelection,
 };
 use lakeserve_source::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
@@ -70,6 +71,7 @@ use crate::datasource::type_converter::{
 use crate::io::StoreContext;
 use crate::logical::IcebergTableSource;
 use crate::metadata_relation::{IcebergMetadataRelationType, metadata_relation_provider};
+use crate::operations::CommitBranch;
 use crate::operations::bootstrap::{
     NewTableMetadataStyle, prepare_empty_table_metadata, prepare_empty_table_replacement,
 };
@@ -237,11 +239,40 @@ impl DataSource for IcebergLakeSource {
     }
 }
 
+/// The snapshot that a name after a table's selects, as Iceberg's Spark catalog reads it.
+fn table_selection(name: &str) -> Option<LakeTableSelection> {
+    let option = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
+    if let Some(branch) = name.strip_prefix("branch_") {
+        return Some(LakeTableSelection {
+            read_options: option("branch", branch),
+            write_options: Some(option("branch", branch)),
+        });
+    }
+    let number = |prefix| {
+        name.strip_prefix(prefix)
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let read_options = if let Some(tag) = name.strip_prefix("tag_") {
+        option("tag", tag)
+    } else if let Some(id) = number("snapshot_id_") {
+        option("snapshot-id", id)
+    } else {
+        option("as-of-timestamp", number("at_timestamp_")?)
+    };
+    Some(LakeTableSelection {
+        read_options,
+        write_options: None,
+    })
+}
+
 #[async_trait]
 impl LakeRelationProvider for IcebergLakeSource {
     fn resolve_relation(&self, name: &str) -> LakeRelationResolution {
         let Some(relation_type) = IcebergMetadataRelationType::parse(name) else {
-            return LakeRelationResolution::Unrecognized;
+            return match table_selection(name) {
+                Some(selection) => LakeRelationResolution::Selected(selection),
+                None => LakeRelationResolution::Unrecognized,
+            };
         };
         LakeRelationResolution::Supported(LakeRelation::new(
             relation_type.name(),
@@ -1141,7 +1172,7 @@ pub(crate) async fn plan_iceberg_write(
         _ => {}
     }
 
-    let table = if let Ok(metadata_path) = &exists_res {
+    let mut table = if let Ok(metadata_path) = &exists_res {
         Some(
             Table::load_with_metadata_location(
                 ctx.runtime_env().as_ref(),
@@ -1154,6 +1185,16 @@ pub(crate) async fn plan_iceberg_write(
     } else {
         None
     };
+    let branch = CommitBranch::of_write(
+        iceberg_options.write_branch.as_deref(),
+        table
+            .as_ref()
+            .filter(|_| !replace)
+            .map(|table| table.metadata()),
+    )?;
+    if let Some(table) = &mut table {
+        table.read_through(&branch)?;
+    }
     if let Some(expected) = expected_table_uuid
         && table.as_ref().and_then(|table| table.metadata().table_uuid) != Some(expected)
     {
@@ -1360,6 +1401,7 @@ pub(crate) async fn plan_iceberg_write(
         iceberg_options,
         variant_shredding_option_presence,
     );
+    options.branch = branch;
     options.table_properties = table_properties;
     // A deferred coordinator commit must use the execution-time access session rather than the
     // planning session serialized into worker commit metadata.

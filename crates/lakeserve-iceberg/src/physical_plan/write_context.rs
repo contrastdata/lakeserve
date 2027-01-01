@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::datasource::type_converter::{arrow_schema_to_iceberg, iceberg_schema_to_arrow};
+use crate::operations::CommitBranch;
 use crate::operations::helpers::{SchemaFor, check_schema_format_version};
 use crate::physical_plan::write_location;
 use crate::physical_plan::writer_options::IcebergWriterExecOptions;
@@ -31,11 +32,14 @@ pub struct IcebergBaseWriteContext {
     pub last_column_id: i32,
     pub current_schema_id: i32,
     pub last_partition_id: i32,
+    /// The head of `branch`.
     pub current_snapshot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "CommitBranch::is_main")]
+    pub branch: CommitBranch,
 }
 
 impl IcebergBaseWriteContext {
-    fn from_metadata(metadata: &TableMetadata) -> Self {
+    fn new(metadata: &TableMetadata, branch: &CommitBranch) -> Self {
         Self {
             format_version: metadata.format_version,
             partition_specs: metadata.partition_specs.clone(),
@@ -45,6 +49,7 @@ impl IcebergBaseWriteContext {
             current_schema_id: metadata.current_schema_id,
             last_partition_id: metadata.last_partition_id,
             current_snapshot_id: metadata.current_snapshot_id,
+            branch: branch.clone(),
         }
     }
 
@@ -313,7 +318,8 @@ pub fn prepare_iceberg_write_context(
         bloom_probe_fields: base_metadata
             .map(crate::bloom_workload::ranked)
             .unwrap_or_default(),
-        base_table: base_metadata.map(IcebergBaseWriteContext::from_metadata),
+        base_table: base_metadata
+            .map(|metadata| IcebergBaseWriteContext::new(metadata, &options.branch)),
         writer_schema,
         writer_partition_spec,
         data_location: data_location.to_string(),

@@ -29,6 +29,7 @@ use crate::cache::IcebergMetadataCache;
 use crate::datasource::scan::IcebergScan;
 use crate::equality_index::{INDEXED_TARGET_FILE_SIZE, IndexConfig};
 use crate::io::StoreContext;
+use crate::operations::CommitBranch;
 use crate::operations::purge::is_not_found;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::spec::snapshots::MAIN_BRANCH;
@@ -258,6 +259,14 @@ impl Table {
             string_views,
             make,
         )
+    }
+
+    /// Makes the head of `branch` the current snapshot of the table as the caller sees it.
+    pub(crate) fn read_through(&mut self, branch: &CommitBranch) -> Result<()> {
+        if let Cow::Owned(metadata) = branch.view(&self.metadata)? {
+            self.metadata = Arc::new(metadata);
+        }
+        Ok(())
     }
 
     fn select_snapshot(&self, options: &IcebergReadOptions) -> Result<Option<(Schema, Snapshot)>> {

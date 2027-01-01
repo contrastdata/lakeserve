@@ -911,6 +911,7 @@ impl RemoteExecutionCodec {
                 staged_table_json,
                 remove_dangling_deletes,
                 expected_table_uuid,
+                branch_json,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -919,6 +920,7 @@ impl RemoteExecutionCodec {
                 } else {
                     Some(self.try_decode_json(&validation_json, "Iceberg commit validation")?)
                 };
+                let branch = self.try_decode_json(&branch_json, "Iceberg commit branch")?;
                 let table_url = Url::parse(&table_url)
                     .map_err(|e| plan_datafusion_err!("failed to parse table URL: {e}"))?;
                 let staged_table = staged_table_json
@@ -936,6 +938,7 @@ impl RemoteExecutionCodec {
 
                 let commit =
                     IcebergCommitExec::new(input, table_url, lakehouse_table, snapshot_update_kind)
+                        .with_branch(branch)
                         .with_expected_snapshot_id(
                             validate_read_snapshot.then_some(expected_snapshot_id),
                         )

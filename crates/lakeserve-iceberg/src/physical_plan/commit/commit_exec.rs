@@ -69,16 +69,17 @@ use crate::operations::metadata_commit::{
 use crate::operations::purge::is_not_found;
 use crate::operations::staged::StagedTable;
 use crate::operations::statistics_file::{WrittenStatistics, snapshot_statistics};
-use crate::operations::{CommitStatement, SnapshotProducer, SnapshotUpdateKind, Transaction};
+use crate::operations::{
+    CommitBranch, CommitStatement, SnapshotProducer, SnapshotUpdateKind, Transaction,
+};
 use crate::physical_plan::action_schema::{CommitMeta, decode_actions_and_meta_from_batch};
 use crate::physical_plan::commit::IcebergCommitInfo;
 use crate::physical_plan::commit::validation::{CommitValidation, PendingCommit};
 use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
 use crate::spec::{
-    DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, MAIN_BRANCH, PartitionKey,
-    PartitionSpec, Schema as IcebergSchema, Snapshot, StructType, TableMetadata, TableRequirement,
-    Type,
+    DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, PartitionKey, PartitionSpec,
+    Schema as IcebergSchema, Snapshot, StructType, TableMetadata, TableRequirement, Type,
 };
 use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
@@ -230,6 +231,7 @@ pub struct IcebergCommitExec {
     table_url: Url,
     lakehouse_table: Option<LakehouseExecutionContext>,
     snapshot_update_kind: SnapshotUpdateKind,
+    branch: CommitBranch,
     expected_snapshot_id: Option<Option<i64>>,
     validation: Option<CommitValidation>,
     /// The id of the snapshot the commit adds, the same in every attempt and every run.
@@ -269,6 +271,7 @@ impl IcebergCommitExec {
             table_url,
             lakehouse_table,
             snapshot_update_kind,
+            branch: CommitBranch::default(),
             expected_snapshot_id: None,
             validation: None,
             snapshot_id: crate::utils::snapshot_id::generate_snapshot_id(),
@@ -301,6 +304,16 @@ impl IcebergCommitExec {
 
     pub fn output(&self) -> CommandOutput {
         self.output
+    }
+
+    /// Commits to `branch`, whose head the expected snapshot and the validation are about.
+    pub fn with_branch(mut self, branch: CommitBranch) -> Self {
+        self.branch = branch;
+        self
+    }
+
+    pub fn branch(&self) -> &CommitBranch {
+        &self.branch
     }
 
     pub fn with_expected_snapshot_id(mut self, expected_snapshot_id: Option<Option<i64>>) -> Self {
@@ -1046,6 +1059,7 @@ impl ExecutionPlan for IcebergCommitExec {
             self.snapshot_update_kind,
         )
         .with_commit_permit(self.permit.clone())
+        .with_branch(self.branch.clone())
         .with_expected_snapshot_id(self.expected_snapshot_id)
         .with_validation(self.validation.clone())
         .with_snapshot_id(self.snapshot_id)
@@ -1091,6 +1105,7 @@ impl ExecutionPlan for IcebergCommitExec {
         let table_url = self.table_url.clone();
         let lakehouse_table = self.lakehouse_table.clone();
         let snapshot_update_kind = self.snapshot_update_kind;
+        let branch = self.branch.clone();
         let expected_snapshot_id = self.expected_snapshot_id;
         let validation = self.validation.clone();
         let planned_removed_data_file_paths = self.removed_data_file_paths.clone();
@@ -1523,13 +1538,14 @@ impl ExecutionPlan for IcebergCommitExec {
                     crate::properties::validate_write_properties(&table_meta.properties)?;
                 }
                 crate::catalog_tables::check_base(&context, &table_meta, None)?;
+                let base = branch.view(&table_meta)?;
                 if dynamic_partition_overwrite {
                     let default_spec = table_meta.default_partition_spec().ok_or_else(|| {
                         DataFusionError::Plan(
                             "Iceberg table metadata has no default partition spec".to_string(),
                         )
                     })?;
-                    let live_files = Self::current_live_files(&store_ctx, &table_meta).await?;
+                    let live_files = Self::current_live_files(&store_ctx, &base).await?;
                     let current_schema = table_meta.current_schema().ok_or_else(|| {
                         DataFusionError::Plan(
                             "Iceberg table metadata has no current schema".to_string(),
@@ -1548,14 +1564,14 @@ impl ExecutionPlan for IcebergCommitExec {
                 }
                 if let Some(validation) = &validation {
                     if validation.removes_matching_files
-                        && table_meta
+                        && base
                             .current_snapshot()
                             .map(|snapshot| snapshot.snapshot_id())
                             != expected_snapshot_id.flatten()
                     {
                         removed_data_file_paths = validation
                             .filter
-                            .matching_live_files(&store_ctx, &table_meta)
+                            .matching_live_files(&store_ctx, &base)
                             .await?;
                     }
                     let pending = PendingCommit {
@@ -1566,7 +1582,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         removed_data_file_paths: &removed_data_file_paths,
                     };
                     validation
-                        .validate(&store_ctx, &table_meta, &pending)
+                        .validate(&store_ctx, &base, &pending)
                         .await?;
                 }
                 // The files a rewrite adds keep the data sequence number of the snapshot it
@@ -1582,7 +1598,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 {
                     removed_delete_files = dangling_delete_files(
                         &store_ctx,
-                        &table_meta,
+                        &base,
                         &removed_data_file_paths,
                         &commit_info.data_files,
                         sequence_number,
@@ -1665,7 +1681,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         metadata_updates.push(TableUpdate::SetDefaultSpec { spec_id });
                     }
                 }
-                let maybe_snapshot = table_meta.current_snapshot().cloned();
+                let maybe_snapshot = branch.view(&table_meta)?.current_snapshot().cloned();
                 let schema_iceberg = table_meta.current_schema().cloned().ok_or_else(|| {
                     DataFusionError::Plan("No current schema in table metadata".to_string())
                 })?;
@@ -1964,7 +1980,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         match snapshot_statistics(
                             written,
                             commit_info.row_count,
-                            &table_meta,
+                            branch.view(&table_meta)?.as_ref(),
                             &store_ctx,
                             statement.metadata_cache().map(|cache| cache.as_ref()),
                         )
@@ -2003,7 +2019,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 .with_row_lineage_start_row_id(row_lineage_start_row_id)
                 .with_added_data_sequence_number(added_data_sequence_number)
                 .mark_dynamic_partition_overwrite(dynamic_partition_overwrite)
-                .with_base_main_reference(table_meta.refs.get(MAIN_BRANCH))
+                .with_branch(branch.clone(), branch.reference(&table_meta)?)
                 .with_table_properties(&table_meta.properties)
                 .map_err(DataFusionError::Plan)?
                 .prepare(commit_info.snapshot_update_kind, &mut statement)

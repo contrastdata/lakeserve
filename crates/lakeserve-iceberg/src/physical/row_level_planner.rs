@@ -19,7 +19,7 @@ use crate::lake_source::{
     IcebergLakeSource, catalog_managed_iceberg_from_options, metadata_location_from_options,
     resolve_iceberg_metadata_location, split_iceberg_write_options_and_table_properties,
 };
-use crate::operations::SnapshotUpdateKind;
+use crate::operations::{CommitBranch, SnapshotUpdateKind};
 use crate::options::r#gen::IcebergWriteOptions;
 use crate::physical_plan::action_schema::{CommitMeta, encode_commit_meta};
 use crate::physical_plan::commit::validation::{CommitValidation, ConflictFilter};
@@ -38,22 +38,9 @@ pub(crate) async fn plan_iceberg_row_level_write(
     physical_inputs: &[Arc<dyn ExecutionPlan>],
 ) -> Result<Arc<dyn ExecutionPlan>> {
     crate::scoped::reject_storage_option_layers(node.target_options(), "Iceberg row-level writes")?;
+    let target = RowLevelTable::load(session, node).await?;
     if node.command() == RowLevelCommand::Truncate {
-        let table_url =
-            IcebergLakeSource::parse_table_url(vec![node.target_location().to_string()]).await?;
-        let metadata_location = resolve_iceberg_metadata_location(
-            node.target_lakehouse_table(),
-            metadata_location_from_options(node.target_options()),
-            catalog_managed_iceberg_from_options(node.target_options()),
-        )?;
-        let table = Table::load_with_metadata_location(
-            session.runtime_env().as_ref(),
-            IcebergMetadataCache::of(session.config())?.as_ref(),
-            table_url.clone(),
-            metadata_location,
-        )
-        .await?;
-        return plan_metadata_delete(session, node, &table, &table_url)
+        return plan_metadata_delete(session, node, &target)
             .await?
             .ok_or_else(|| {
                 datafusion_common::internal_datafusion_err!(
@@ -63,10 +50,10 @@ pub(crate) async fn plan_iceberg_row_level_write(
     }
     match node.mode() {
         RowLevelWriteMode::MergeOnRead => {
-            plan_iceberg_merge_on_read(session, node, physical_inputs).await
+            plan_iceberg_merge_on_read(session, node, target, physical_inputs).await
         }
         RowLevelWriteMode::CopyOnWrite => {
-            plan_iceberg_copy_on_write(session, node, physical_inputs).await
+            plan_iceberg_copy_on_write(session, node, target, physical_inputs).await
         }
     }
 }
@@ -74,35 +61,24 @@ pub(crate) async fn plan_iceberg_row_level_write(
 async fn plan_iceberg_merge_on_read(
     session: &dyn Session,
     node: &RowLevelWriteNode,
+    target: RowLevelTable,
     physical_inputs: &[Arc<dyn ExecutionPlan>],
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let [write_plan] = physical_inputs else {
         return plan_err!("Iceberg merge-on-read requires exactly one write-plan input");
     };
-    let table_url =
-        IcebergLakeSource::parse_table_url(vec![node.target_location().to_string()]).await?;
-    let metadata_location = metadata_location_from_options(node.target_options());
-    let catalog_managed_table = catalog_managed_iceberg_from_options(node.target_options());
-    let metadata_location_for_load = resolve_iceberg_metadata_location(
-        node.target_lakehouse_table(),
-        metadata_location,
-        catalog_managed_table,
-    )?;
-    let table = Table::load_with_metadata_location(
-        session.runtime_env().as_ref(),
-        IcebergMetadataCache::of(session.config())?.as_ref(),
-        table_url.clone(),
-        metadata_location_for_load,
-    )
-    .await?;
-    ensure_current_row_level_mode(&table, node)?;
+    ensure_current_row_level_mode(&target.table, node)?;
     if node.command() == RowLevelCommand::Delete
-        && let Some(plan) = plan_metadata_delete(session, node, &table, &table_url).await?
+        && let Some(plan) = plan_metadata_delete(session, node, &target).await?
     {
         return Ok(plan);
     }
+    let RowLevelTable {
+        table,
+        table_url,
+        options: writer_options,
+    } = target;
     let partition_columns = IcebergLakeSource::partition_columns_from_metadata(&table)?;
-    let writer_options = resolve_row_level_writer_options(session, node)?;
 
     let table_schema = crate::datasource::type_converter::iceberg_schema_to_arrow(
         table.metadata().current_schema().ok_or_else(|| {
@@ -154,6 +130,7 @@ async fn plan_iceberg_merge_on_read(
             row_level_snapshot_update_kind(node),
         )
         .with_output(node.output())
+        .with_branch(writer_options.branch.clone())
         .with_expected_snapshot_id(node.expected_snapshot_id())
         .with_validation(Some(row_level_validation(node, &table)?)),
     ))
@@ -162,33 +139,24 @@ async fn plan_iceberg_merge_on_read(
 async fn plan_iceberg_copy_on_write(
     session: &dyn Session,
     node: &RowLevelWriteNode,
+    target: RowLevelTable,
     physical_inputs: &[Arc<dyn ExecutionPlan>],
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let table_url =
-        IcebergLakeSource::parse_table_url(vec![node.target_location().to_string()]).await?;
-    let metadata_location = resolve_iceberg_metadata_location(
-        node.target_lakehouse_table(),
-        metadata_location_from_options(node.target_options()),
-        catalog_managed_iceberg_from_options(node.target_options()),
-    )?;
-    let table = Table::load_with_metadata_location(
-        session.runtime_env().as_ref(),
-        IcebergMetadataCache::of(session.config())?.as_ref(),
-        table_url.clone(),
-        metadata_location,
-    )
-    .await?;
-    ensure_current_row_level_mode(&table, node)?;
+    ensure_current_row_level_mode(&target.table, node)?;
     let [input] = physical_inputs else {
         return plan_err!("Iceberg copy-on-write requires exactly one write-plan input");
     };
     if node.command() == RowLevelCommand::Delete
-        && let Some(plan) = plan_metadata_delete(session, node, &table, &table_url).await?
+        && let Some(plan) = plan_metadata_delete(session, node, &target).await?
     {
         return Ok(plan);
     }
+    let RowLevelTable {
+        table,
+        table_url,
+        options: writer_options,
+    } = target;
     let partition_columns = IcebergLakeSource::partition_columns_from_metadata(&table)?;
-    let writer_options = resolve_row_level_writer_options(session, node)?;
     let table_schema = crate::datasource::type_converter::iceberg_schema_to_arrow(
         table.metadata().current_schema().ok_or_else(|| {
             datafusion_common::plan_datafusion_err!("missing current Iceberg schema")
@@ -235,6 +203,7 @@ async fn plan_iceberg_copy_on_write(
             row_level_snapshot_update_kind(node),
         )
         .with_output(node.output())
+        .with_branch(writer_options.branch.clone())
         .with_expected_snapshot_id(node.expected_snapshot_id())
         .with_validation(Some(row_level_validation(node, &table)?)),
     ))
@@ -307,9 +276,13 @@ fn row_level_snapshot_update_kind(node: &RowLevelWriteNode) -> SnapshotUpdateKin
 async fn plan_metadata_delete(
     session: &dyn Session,
     node: &RowLevelWriteNode,
-    table: &Table,
-    table_url: &url::Url,
+    target: &RowLevelTable,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let RowLevelTable {
+        table,
+        table_url,
+        options,
+    } = target;
     let predicate = node
         .condition()
         .map(|condition| condition.expr.clone())
@@ -341,7 +314,6 @@ async fn plan_metadata_delete(
     // `DeleteFiles` by a row filter: a commit after concurrent ones removes the files the
     // filter selects then.
     let filter = ConflictFilter::new(scan.iceberg_schema(), &predicate);
-    let writer_options = resolve_row_level_writer_options(session, node)?;
     let partition_columns = IcebergLakeSource::partition_columns_from_metadata(table)?;
     let schema = table.metadata().current_schema().ok_or_else(|| {
         datafusion_common::plan_datafusion_err!("Iceberg table metadata is missing current schema")
@@ -350,7 +322,7 @@ async fn plan_metadata_delete(
     let write_context = prepare_iceberg_write_context(
         table_url,
         Some(table.metadata()),
-        &writer_options,
+        options,
         &partition_columns,
         &PhysicalSinkMode::Append,
         &schema,
@@ -362,8 +334,8 @@ async fn plan_metadata_delete(
         // ordinary metadata DELETE whose original predicate prunes all files.
         skip_empty_commit,
         requirements: write_context.requirements,
-        table_properties: writer_options.table_properties.clone(),
-        lakehouse_table: writer_options.lakehouse_table.clone(),
+        table_properties: options.table_properties.clone(),
+        lakehouse_table: options.lakehouse_table.clone(),
         ..Default::default()
     })?;
     let input = MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], batch.schema(), None)?;
@@ -371,7 +343,7 @@ async fn plan_metadata_delete(
         IcebergCommitExec::new(
             input,
             table_url.clone(),
-            writer_options.lakehouse_table,
+            options.lakehouse_table.clone(),
             if node.command() == RowLevelCommand::Truncate {
                 SnapshotUpdateKind::Truncate
             } else {
@@ -379,6 +351,7 @@ async fn plan_metadata_delete(
             },
         )
         .with_output(node.output())
+        .with_branch(options.branch.clone())
         .with_expected_snapshot_id(node.expected_snapshot_id())
         .with_validation(Some(CommitValidation {
             starting_snapshot_id: node.expected_snapshot_id().flatten(),
@@ -400,19 +373,49 @@ fn ensure_current_row_level_mode(table: &Table, node: &RowLevelWriteNode) -> Res
     Ok(())
 }
 
-fn resolve_row_level_writer_options(
-    session: &dyn Session,
-    node: &RowLevelWriteNode,
-) -> Result<IcebergWriterExecOptions> {
-    let (clean_options, table_properties) =
-        split_iceberg_write_options_and_table_properties(node.target_options().to_vec())?;
-    let variant_presence =
-        IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
-    let iceberg_options = IcebergWriteOptions::resolve(session, clean_options)?;
-    let mut writer_options =
-        IcebergWriterExecOptions::for_session(session, iceberg_options, variant_presence);
-    writer_options.table_properties = table_properties;
-    writer_options.lakehouse_table = node.target_lakehouse_table().cloned();
-    writer_options.evolve_schema = node.with_schema_evolution();
-    Ok(writer_options)
+/// The table a row-level write changes, as the branch it commits to has it.
+struct RowLevelTable {
+    table: Table,
+    table_url: url::Url,
+    options: IcebergWriterExecOptions,
+}
+
+impl RowLevelTable {
+    async fn load(session: &dyn Session, node: &RowLevelWriteNode) -> Result<Self> {
+        let table_url =
+            IcebergLakeSource::parse_table_url(vec![node.target_location().to_string()]).await?;
+        let metadata_location = resolve_iceberg_metadata_location(
+            node.target_lakehouse_table(),
+            metadata_location_from_options(node.target_options()),
+            catalog_managed_iceberg_from_options(node.target_options()),
+        )?;
+        let mut table = Table::load_with_metadata_location(
+            session.runtime_env().as_ref(),
+            IcebergMetadataCache::of(session.config())?.as_ref(),
+            table_url.clone(),
+            metadata_location,
+        )
+        .await?;
+        let (clean_options, table_properties) =
+            split_iceberg_write_options_and_table_properties(node.target_options().to_vec())?;
+        let variant_presence =
+            IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
+        let write_options = IcebergWriteOptions::resolve(session, clean_options)?;
+        let branch = CommitBranch::of_write(
+            write_options.write_branch.as_deref(),
+            Some(table.metadata()),
+        )?;
+        table.read_through(&branch)?;
+        let mut options =
+            IcebergWriterExecOptions::for_session(session, write_options, variant_presence);
+        options.branch = branch;
+        options.table_properties = table_properties;
+        options.lakehouse_table = node.target_lakehouse_table().cloned();
+        options.evolve_schema = node.with_schema_evolution();
+        Ok(Self {
+            table,
+            table_url,
+            options,
+        })
+    }
 }

@@ -40,7 +40,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 | Time travel by timestamp | Experimental | SQL `TIMESTAMP AS OF`, the `timestampAsOf` read option and Iceberg's `as-of-timestamp` read option. |
 | Branches and tags | Stable | `ALTER TABLE ... CREATE`, `REPLACE` and `DROP BRANCH` or `TAG`, with Iceberg's retention clauses. Reads of a branch or tag. The `fast_forward` procedure. |
 | Snapshot expiry | Experimental | The `expire_snapshots` procedure, run when called. See [Maintenance and file deletion](#maintenance-and-file-deletion). |
-| Writes to a branch | Not implemented | The `branch` write option is rejected, and so is writing to `table.branch_<name>`. |
+| Writes to a branch | Experimental | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` of `table.branch_<name>`, and the `branch` write option. See [Branches](#branches). |
 | Write-audit-publish | Not implemented | The `wap-id` write option is rejected. A table with `write.wap.enabled=true` rejects every write. `publish_changes` and `cherrypick_snapshot` are not implemented. |
 | Name mapping | Stable | `schema.name-mapping.default` resolves columns of data files without field IDs. Schema changes update the mapping. |
 | Sort order and distribution | Stable | `ALTER TABLE ... WRITE ORDERED BY`, `LOCALLY ORDERED BY`, `DISTRIBUTED BY PARTITION` and `UNORDERED`. Writes follow `write.distribution-mode` as Iceberg's Spark integration does. |
@@ -79,6 +79,25 @@ SELECT * FROM events TIMESTAMP AS OF '2019-01-29 00:37:58';
   as-of-timestamp to select which table snapshot to scan` (naming the other option).
 - A time before the first snapshot log entry fails with `Cannot find a snapshot older than` and
   the time, such as `2017-11-16T22:31:08.123+00:00`.
+
+### Branches
+
+```sql
+ALTER TABLE events CREATE BRANCH audit;
+INSERT INTO events.branch_audit SELECT * FROM staged_events;
+SELECT count(*) FROM events.branch_audit;
+CALL system.fast_forward('events', 'main', 'audit');
+```
+
+- `table.branch_<name>` reads and writes the branch. `table.tag_<name>`, `table.snapshot_id_<id>`
+  and `table.at_timestamp_<milliseconds>` can only be read: a write fails with `Cannot write to
+  table with time travel`. The prefixes are lowercase, and a name with one cannot be combined with
+  `VERSION AS OF` or `TIMESTAMP AS OF`.
+- Every statement that writes rows takes a branch: `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`,
+  `MERGE` and `TRUNCATE`. So does a DataFrame write with the option `branch`. The branch must exist.
+- A write reads, checks for conflicts and commits against the branch alone: commits to `main`
+  neither conflict with it nor appear in it.
+- The schema, partitioning and properties belong to the table, so all branches share them.
 
 ### Storage credentials
 
@@ -817,7 +836,8 @@ Option names are case-insensitive.
 | `compression-level` | `write.parquet.compression-level` | Overrides the table's compression level for this write. | Stable |
 | `shred-variants` (`shredVariants`, `shred_variants`) | `write.parquet.shred-variants` | Overrides whether `variant` columns are written shredded. | Experimental |
 | `variant-inference-buffer-size` (`variantInferenceBufferSize`, `variant_inference_buffer_size`) | `write.parquet.variant-inference-buffer-size` | Overrides the rows buffered to infer the shredding schema. | Experimental |
-| `branch`, `wap-id` | unset | Rejected. See [Rejected options](#rejected-options). | Not implemented |
+| `branch` | `main` | Branch the write commits to, which must exist. See [Branches](#branches). | Experimental |
+| `wap-id` | unset | Rejected. See [Rejected options](#rejected-options). | Not implemented |
 
 ### Rejected options
 
@@ -829,7 +849,6 @@ Ignoring these would change a result, so a read or write that sets one fails at 
 | `start-snapshot-id`, `end-snapshot-id` | read | Incremental reads of the rows appended after one snapshot, up to another. | Not implemented |
 | `start-timestamp`, `end-timestamp` | read | Changelog reads between two times. | Not implemented |
 | `scan-task-set-id` | read | Reads a scan task set that a Spark procedure planned. | Not implemented |
-| `branch` | write | Writes to a branch. | Not implemented |
 | `wap-id` | write | Stages the write for write-audit-publish. | Not implemented |
 | `snapshot-property.<key>` | write | Custom snapshot summary properties. | Not implemented |
 | `rewritten-file-scan-task-set-id` | write | Files that a rewrite replaces. | Not implemented |

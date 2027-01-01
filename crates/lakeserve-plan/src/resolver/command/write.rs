@@ -295,7 +295,30 @@ impl PlanResolver<'_> {
                 table,
                 column_match,
             } => {
-                let mut info = self.resolve_table_info(&table).await?;
+                // Use the existing table metadata when the table exists and the mode is
+                // "append or truncate" (as opposed to "replace or create").
+                let use_existing = matches!(
+                    mode,
+                    WriteMode::Append { .. }
+                        | WriteMode::Truncate
+                        | WriteMode::TruncateIf { .. }
+                        | WriteMode::TruncatePartitions
+                );
+                let found = self.resolve_table_info(&table).await;
+                let (table, mut info) = match found {
+                    found @ Ok(Some(_)) => (table, found?),
+                    found if !use_existing => (table, found?),
+                    missing => match self.selected_write_table(&table).await? {
+                        Some((base, options)) => {
+                            sink_info
+                                .options
+                                .push(OptionLayer::OptionList { items: options });
+                            let info = self.resolve_table_info(&base).await?;
+                            (base, info)
+                        }
+                        None => (table, missing?),
+                    },
+                };
                 if let Some(version) = self.buffered_target {
                     let current = info
                         .as_mut()
@@ -353,15 +376,6 @@ impl PlanResolver<'_> {
 
                 let mut static_partition_condition = None;
 
-                // Use the existing table metadata when the table exists and the mode is
-                // "append or truncate" (as opposed to "replace or create").
-                let use_existing = matches!(
-                    mode,
-                    WriteMode::Append { .. }
-                        | WriteMode::Truncate
-                        | WriteMode::TruncateIf { .. }
-                        | WriteMode::TruncatePartitions
-                );
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
                     let (partition_input, column_match, condition) = self
                         .rewrite_insert_partition(

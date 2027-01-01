@@ -243,6 +243,7 @@ impl PlanResolver<'_> {
             Ok(state.pin_table_status(name, status))
         };
         let status = lookup(state, &reference).await;
+        let mut selected = vec![];
         let (status, catalog_reference, lake_relation) = match status {
             Ok(status) => (status, reference.clone(), None),
             // A catalog without nested namespaces may fail the request for
@@ -278,6 +279,15 @@ impl PlanResolver<'_> {
                     LakeRelationResolution::Unsupported { reason } => {
                         return Err(PlanError::unsupported(reason));
                     }
+                    LakeRelationResolution::Selected(_) if temporal.is_some() => {
+                        return Err(PlanError::analysis(format!(
+                            "Cannot do time-travel based on both table identifier and AS OF: {candidate_name}"
+                        )));
+                    }
+                    LakeRelationResolution::Selected(selection) => {
+                        selected = selection.read_options;
+                        (base_status, base_reference.to_vec(), None)
+                    }
                     LakeRelationResolution::Supported(relation) => (
                         base_status,
                         base_reference.to_vec(),
@@ -289,13 +299,16 @@ impl PlanResolver<'_> {
         };
         let table_reference = match table_reference {
             Ok(table_reference) => table_reference,
-            Err(_) if lake_relation.is_some() => state.register_relation_name(reference.clone()),
+            Err(_) if lake_relation.is_some() || !selected.is_empty() => {
+                state.register_relation_name(reference.clone())
+            }
             Err(error) => return Err(error),
         };
         // What a catalog has under a name may change at any time: a read of a table is recorded
         // where its source is made, to be asked again. Nothing else is.
         let recorded = matches!(status.kind, TableKind::Table { .. })
             && lake_relation.is_none()
+            && selected.is_empty()
             && temporal.is_none()
             && sample.is_none();
         if let Some(inputs) = &mut state.inputs {
@@ -348,6 +361,7 @@ impl PlanResolver<'_> {
                     OptionLayer::OptionList {
                         items: temporal_options,
                     },
+                    OptionLayer::OptionList { items: selected },
                 ];
                 let source_key = (catalog_reference.clone(), options.clone());
                 let reads_lake_relation = lake_relation.is_some();

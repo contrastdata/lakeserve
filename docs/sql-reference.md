@@ -85,6 +85,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `TABLESAMPLE SYSTEM (n PERCENT)` | Experimental | Keeps whole data files, each with the sample's probability. Only on a direct table reference. Not with `REPEATABLE`, `ROWS` or `BUCKET`. |
 | `TABLESAMPLE (n ROWS)` | Stable | As in Spark, a limit: any `n` rows of the table. `REPEATABLE` has no effect on it. |
 | `VERSION AS OF`, `FOR SYSTEM_VERSION AS OF` | Stable | Iceberg tables: a snapshot ID, or a branch or tag name. |
+| `table.branch_<name>`, `table.tag_<name>`, `table.snapshot_id_<id>`, `table.at_timestamp_<ms>` | Experimental | Iceberg tables: the table as a [branch](iceberg.md#branches), tag, snapshot or time has it. A branch can also be written. |
 | `TIMESTAMP AS OF`, `FOR SYSTEM_TIME AS OF` | Experimental | Iceberg tables. The value is a constant expression. |
 | Table-valued functions | Stable | `range` and the generator functions (`explode`, `inline`, `stack`, ...) in `FROM`. Named arguments are rejected except for generator functions. |
 | `REPARTITION` and `COALESCE` hints | Stable | `/*+ REPARTITION(n, col, ...) */` and `/*+ COALESCE(n) */`. Without a count, `REPARTITION` uses the query's partitions. |

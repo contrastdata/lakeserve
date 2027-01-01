@@ -12,7 +12,7 @@ use object_store::{
 };
 
 use super::*;
-use crate::operations::CommitStatement;
+use crate::operations::{CommitBranch, CommitStatement};
 use crate::spec::manifest::{ManifestMetadata, ManifestWriterBuilder};
 use crate::spec::types::values::{Literal, PrimitiveLiteral};
 use crate::spec::types::{NestedField, PrimitiveType, Type};
@@ -1484,7 +1484,7 @@ fn main_after_append(base_main: Option<SnapshotReference>) -> Result<SnapshotRef
             Some(manifest_metadata),
         )
         .with_partition_specs(vec![partition_spec])
-        .with_base_main_reference(base_main.as_ref())
+        .with_branch(CommitBranch::default(), base_main.as_ref())
         .commit(SnapshotUpdateKind::FastAppend)
         .await?;
         let snapshot_id = action_commit
@@ -1502,7 +1502,7 @@ fn main_after_append(base_main: Option<SnapshotReference>) -> Result<SnapshotRef
                 TableUpdate::SetSnapshotRef {
                     ref_name,
                     reference,
-                } if ref_name == MAIN_BRANCH => Some(reference.clone()),
+                } if ref_name == crate::spec::MAIN_BRANCH => Some(reference.clone()),
                 _ => None,
             })
             .expect("main update");

@@ -763,6 +763,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `table.branch_<name>` reads and writes an [Iceberg branch](docs/iceberg.md#branches): `INSERT`,
+  `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` commit to it and leave `main` alone,
+  as does a DataFrame write with the option `branch`. `table.tag_<name>`, `table.snapshot_id_<id>` and
+  `table.at_timestamp_<milliseconds>` are read.
+
 - `INSERT INTO t BY NAME REPLACE WHERE ...` matches the columns of the query by name, as in Spark.
   Without `BY NAME` it still matches them by position.
 

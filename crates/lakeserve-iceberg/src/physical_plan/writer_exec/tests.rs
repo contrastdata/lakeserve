@@ -318,6 +318,7 @@ fn v3_merge_colocates_source_files_and_distributes_inserts() {
             current_schema_id: 0,
             last_partition_id: 1000,
             current_snapshot_id: Some(1),
+            branch: Default::default(),
         });
         let writer = IcebergWriterExec::new_merge(
             original.input,

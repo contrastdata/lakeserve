@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion_common::TableReference;
@@ -7,6 +8,7 @@ use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, RowLevelTarget, SourceInfo};
+use lakeserve_source::lakerelation::LakeRelationResolution;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -57,6 +59,46 @@ impl PlanResolver<'_> {
         )?))
     }
 
+    /// The table and write options that `name` stands for if it is no table itself but names a
+    /// part of one to write to, such as the Iceberg branch in `table.branch_<name>`.
+    pub(super) async fn selected_write_table(
+        &self,
+        name: &spec::ObjectName,
+    ) -> PlanResult<Option<(spec::ObjectName, Vec<(String, String)>)>> {
+        let Some((suffix, base)) = name.parts().split_last() else {
+            return Ok(None);
+        };
+        if base.is_empty() {
+            return Ok(None);
+        }
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let Ok(status) = manager.get_table_or_view(base).await else {
+            return Ok(None);
+        };
+        let TableKind::Table { format, .. } = &status.kind else {
+            return Ok(None);
+        };
+        let Some(relations) = self
+            .ctx
+            .extension::<DataSourceRegistry>()?
+            .get_lake_source_if_supported(format)?
+            .and_then(|source| source.relation_provider())
+        else {
+            return Ok(None);
+        };
+        let LakeRelationResolution::Selected(selection) =
+            relations.resolve_relation(suffix.as_ref())
+        else {
+            return Ok(None);
+        };
+        let Some(options) = selection.write_options else {
+            return Err(PlanError::analysis(
+                "Cannot write to table with time travel",
+            ));
+        };
+        Ok(Some((spec::ObjectName::from(base.to_vec()), options)))
+    }
+
     pub(super) async fn resolve_row_level_target(
         &self,
         table: &spec::ObjectName,
@@ -96,10 +138,17 @@ impl PlanResolver<'_> {
         }
 
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-        let mut status = catalog_manager
-            .get_table_or_view(table.parts())
-            .await
-            .map_err(PlanError::from)?;
+        let (table, selected, mut status) =
+            match catalog_manager.get_table_or_view(table.parts()).await {
+                Ok(status) => (Cow::Borrowed(table), vec![], status),
+                Err(error) => match self.selected_write_table(table).await? {
+                    Some((base, options)) => {
+                        let status = catalog_manager.get_table_or_view(base.parts()).await?;
+                        (Cow::Owned(base), options, status)
+                    }
+                    None => return Err(error.into()),
+                },
+            };
         if matches!(status.kind, TableKind::Table { .. }) {
             // A write builds on the catalog's current state of the table, not state held for reads.
             status = catalog_manager
@@ -119,7 +168,7 @@ impl PlanResolver<'_> {
                 let location = location.ok_or_else(|| {
                     PlanError::invalid(format!("table does not have a location: {table:?}"))
                 })?;
-                let table_name: Vec<String> = table.clone().into();
+                let table_name: Vec<String> = table.into_owned().into();
                 let lakehouse_table = self
                     .resolve_lakehouse_table_context(
                         &table_name,
@@ -133,7 +182,10 @@ impl PlanResolver<'_> {
                     format: normalized_format,
                     location,
                     partition_by: partition_by.into_iter().map(|field| field.column).collect(),
-                    options: vec![OptionLayer::TablePropertyList { items: properties }],
+                    options: vec![
+                        OptionLayer::TablePropertyList { items: properties },
+                        OptionLayer::OptionList { items: selected },
+                    ],
                     lakehouse_table: Some(lakehouse_table),
                 })
             }

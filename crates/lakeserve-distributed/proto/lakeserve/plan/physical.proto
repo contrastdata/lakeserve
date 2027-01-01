@@ -961,6 +961,8 @@ message IcebergCommitExecNode {
   bool remove_dangling_deletes = 13;
   // The UUID the table must have for the commit to go ahead, if any.
   optional string expected_table_uuid = 14;
+  // The branch the snapshot is committed to, as JSON.
+  string branch_json = 15;
 }
 
 message IcebergMetadataScanExecNode {

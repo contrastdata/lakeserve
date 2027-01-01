@@ -684,6 +684,7 @@ fn test_round_trip_iceberg_copy_on_write_mode() -> Result<()> {
         current_schema_id: 0,
         last_partition_id: 999,
         current_snapshot_id: Some(42),
+        branch: Default::default(),
     });
     write_context.operation = Some(lakeserve_iceberg::operation_metrics::IcebergOperation::Merge);
     let plan = Arc::new(IcebergWriterExec::new_copy_on_write(
@@ -829,6 +830,7 @@ fn test_round_trip_iceberg_rewrite_of_data_files() -> Result<()> {
                 None,
                 SnapshotUpdateKind::RewriteDataFiles,
             )
+            .with_branch("audit".to_string().into())
             .with_expected_snapshot_id(Some(Some(42)))
             .with_validation(Some(CommitValidation {
                 starting_snapshot_id: Some(42),
@@ -850,6 +852,7 @@ fn test_round_trip_iceberg_rewrite_of_data_files() -> Result<()> {
             SnapshotUpdateKind::RewriteDataFiles
         );
         assert_eq!(commit.remove_dangling_deletes(), dangling);
+        assert_eq!(commit.branch().name(), "audit");
         assert_eq!(commit.removed_data_file_paths(), &["data/old.parquet"]);
         assert_eq!(
             commit
@@ -982,6 +985,7 @@ fn test_round_trip_iceberg_equality_delete_writer_preserves_write_context() -> R
         current_schema_id: 0,
         last_partition_id: 999,
         current_snapshot_id: Some(7),
+        branch: Default::default(),
     });
     write_context.commit_writer_schema = false;
     write_context.commit_writer_partition_spec = false;

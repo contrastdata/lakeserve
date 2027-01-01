@@ -428,22 +428,24 @@
       keys: [aggregate-push-down-enabled]
       parser: crate::options::parsers::parse_bool
 
-### Iceberg Write Options Not Implemented ###
-# Writes to a branch, write-audit-publish, snapshot summary properties, file rewrites and a chosen
-# output partition spec are rejected. The format, file size, compression, distribution and
-# ordering options only shape the files written, and the check options only relax checks that
-# Lakeserve keeps; those are ignored.
-
 - key: write_branch
-  description: Select a branch for writes.
-  supported: false
-  reject: Lakeserve does not implement writes to Iceberg branches
+  description: Commit the write to this branch, which the table must have, instead of `main`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
   rust_type: "Option<String>"
   scopes: [write]
   origins:
     - type: option
       keys: [branch]
       parser: crate::options::parsers::parse_optional_string
+
+### Iceberg Write Options Not Implemented ###
+# Write-audit-publish, snapshot summary properties, file rewrites and a chosen
+# output partition spec are rejected. The format, file size, compression, distribution and
+# ordering options only shape the files written, and the check options only relax checks that
+# Lakeserve keeps; those are ignored.
 
 - key: wap_id
   description: Stage the write for write-audit-publish under this id.
