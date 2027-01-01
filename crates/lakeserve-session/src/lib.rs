@@ -58,6 +58,7 @@ mod tests {
     mod grouping_sets;
     mod hexadecimal_numbers;
     mod insert;
+    mod insert_into_several_tables;
     mod insert_partition;
     mod joined_ranges;
     mod kept_plans;
@@ -69,7 +70,6 @@ mod tests {
     mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
-    mod multi_insert;
 
     mod percentile_frequency;
 
