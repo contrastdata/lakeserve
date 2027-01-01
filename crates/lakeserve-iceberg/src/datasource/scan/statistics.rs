@@ -118,10 +118,20 @@ impl IcebergScan {
                 .parse()
                 .ok()
         };
-        let num_rows = match (&self.appends, &self.snapshot) {
-            (Some(appends), _) => appends
-                .iter()
-                .map(|append| counted(append, "added-records"))
+        let num_rows = match (&self.changes, &self.snapshot) {
+            (Some(changes), _) => (changes.snapshots.iter())
+                .flat_map(|snapshot| {
+                    let deleted = changes
+                        .deletions
+                        .then(|| counted(snapshot, "deleted-records"));
+                    // A snapshot that deletes nothing has no count of it.
+                    [
+                        counted(snapshot, "added-records"),
+                        deleted
+                            .map(|count| Some(count.unwrap_or(0)))
+                            .unwrap_or(Some(0)),
+                    ]
+                })
                 .sum(),
             (None, Some(snapshot)) => counted(snapshot, "total-records"),
             (None, None) => None,

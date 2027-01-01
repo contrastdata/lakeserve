@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod changes;
 pub(crate) mod files;
 pub mod metadata_loader;
 
@@ -19,7 +20,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result, plan_err};
+use datafusion::common::{DataFusionError, Result};
 use lakeserve_common_datafusion::error::CommitValidationError;
 use lakeserve_maintenance::TARGET_FILE_SIZE;
 pub use metadata_loader::find_latest_metadata_file;
@@ -34,7 +35,7 @@ use crate::operations::purge::is_not_found;
 use crate::options::r#gen::IcebergReadOptions;
 use crate::properties::write_audit_publish;
 use crate::spec::snapshots::MAIN_BRANCH;
-use crate::spec::{Operation, PartitionSpec, Schema, Snapshot, TableMetadata};
+use crate::spec::{PartitionSpec, Schema, Snapshot, TableMetadata};
 use crate::utils::external_error;
 
 /// High-level representation of an Iceberg table backed by ObjectStore + metadata.
@@ -210,7 +211,7 @@ impl Table {
         let mut read_scan = match self.select_snapshot(options)? {
             Some((schema, snapshot)) => {
                 let appends = (options.start_snapshot_id)
-                    .map(|start| self.appends_after(start, &snapshot))
+                    .map(|start| changes::appends_after(&self.metadata, start, &snapshot))
                     .transpose()?;
                 IcebergScan::new(
                     self.table_url.to_string(),
@@ -219,7 +220,7 @@ impl Table {
                     specs,
                     self.metadata.default_spec_id,
                 )?
-                .with_appends(appends)
+                .with_changes(appends)
             }
             None => {
                 let schema = self.metadata.current_schema().cloned().ok_or_else(|| {
@@ -287,33 +288,6 @@ impl Table {
             self.metadata = Arc::new(metadata);
         }
         Ok(())
-    }
-
-    /// The snapshots after the one with id `start` up to `end` that only added files, newest first.
-    fn appends_after(&self, start: i64, end: &Snapshot) -> Result<Arc<[Snapshot]>> {
-        let by_id: HashMap<i64, &Snapshot> = (self.metadata.snapshots.iter())
-            .map(|snapshot| (snapshot.snapshot_id(), snapshot))
-            .collect();
-        let mut appends = vec![];
-        let mut next = Some(end);
-        // A snapshot has one parent, so a walk longer than the table has snapshots is a cycle.
-        for _ in 0..by_id.len() {
-            let Some(snapshot) = next else {
-                break;
-            };
-            if snapshot.summary().operation == Operation::Append {
-                appends.push(snapshot.clone());
-            }
-            // The start itself may have expired.
-            if snapshot.parent_snapshot_id() == Some(start) {
-                return Ok(appends.into());
-            }
-            next = (snapshot.parent_snapshot_id()).and_then(|parent| by_id.get(&parent).copied());
-        }
-        plan_err!(
-            "Starting snapshot (exclusive) {start} is not a parent ancestor of end snapshot {}",
-            end.snapshot_id()
-        )
     }
 
     fn select_snapshot(&self, options: &IcebergReadOptions) -> Result<Option<(Schema, Snapshot)>> {
@@ -498,6 +472,9 @@ fn names_snapshot(options: &IcebergReadOptions) -> bool {
         as_of_timestamp,
         start_snapshot_id,
         end_snapshot_id,
+        // Only a read of changes has these.
+        start_timestamp: _,
+        end_timestamp: _,
         metadata_as_data_read: _,
         wap_branch: _,
     } = options;
@@ -623,6 +600,8 @@ mod tests {
             as_of_timestamp: None,
             start_snapshot_id: None,
             end_snapshot_id: None,
+            start_timestamp: None,
+            end_timestamp: None,
             wap_branch: None,
         };
         let current = read(None);

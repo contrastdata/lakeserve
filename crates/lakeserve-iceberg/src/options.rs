@@ -11,13 +11,13 @@
 // limitations under the License.
 
 use datafusion::catalog::Session;
-use datafusion::common::DataFusionError;
+use datafusion::common::{DataFusionError, Result, plan_err};
 pub(crate) use lakeserve_data_source::options::{
     BuildPartialOptions, PartialOptions, ResolveOptions, parsers,
 };
 use lakeserve_source::datasource::OptionLayer;
 
-use crate::error::{DataSourceError, DataSourceResult};
+use crate::error::DataSourceResult;
 
 pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/iceberg.rs"));
@@ -29,15 +29,58 @@ impl ResolveOptions for r#gen::IcebergReadOptions {
         for layer in options {
             partial.merge(layer.build_partial_options()?);
         }
-        let options = partial.finalize()?;
-        check_snapshot_selection(&options)?;
-        Ok(options)
+        partial.finalize()
     }
 }
 
+/// Rejects options of a read of a table's `changes` that do not go together, or that it has not.
+pub(crate) fn check_changes(options: &r#gen::IcebergReadOptions) -> Result<()> {
+    for (id, of_id, timestamp, of_time) in [
+        (
+            options.start_snapshot_id,
+            "start-snapshot-id",
+            options.start_timestamp,
+            "start-timestamp",
+        ),
+        (
+            options.end_snapshot_id,
+            "end-snapshot-id",
+            options.end_timestamp,
+            "end-timestamp",
+        ),
+    ] {
+        if id.is_some() && timestamp.is_some() {
+            return plan_err!("Cannot set both {of_id} and {of_time} for changelogs");
+        }
+    }
+    if let (Some(start), Some(end)) = (options.start_timestamp, options.end_timestamp)
+        && start >= end
+    {
+        return plan_err!(
+            "Cannot set start-timestamp to be greater than end-timestamp for changelogs"
+        );
+    }
+    if options.snapshot_id.is_some()
+        || options.use_ref.is_some()
+        || options.timestamp_as_of.is_some()
+        || options.as_of_timestamp.is_some()
+    {
+        return plan_err!(
+            "Cannot select snapshot in table: CHANGES. Use `start-snapshot-id` and `end-snapshot-id`, or `start-timestamp` and `end-timestamp`."
+        );
+    }
+    Ok(())
+}
+
 /// Rejects options that select the snapshot together where Iceberg's Spark source does.
-fn check_snapshot_selection(options: &r#gen::IcebergReadOptions) -> DataSourceResult<()> {
-    let error = |message: String| Err(DataSourceError::DataFusion(DataFusionError::Plan(message)));
+pub(crate) fn check_snapshot_selection(options: &r#gen::IcebergReadOptions) -> Result<()> {
+    let error = |message: String| Err(DataFusionError::Plan(message));
+    if options.start_timestamp.is_some() || options.end_timestamp.is_some() {
+        return error(
+            "Only changelog scans support `start-timestamp` and `end-timestamp`. Use `start-snapshot-id` and `end-snapshot-id` for incremental scans."
+                .to_string(),
+        );
+    }
     let of_one_snapshot = [
         ("snapshot-id", options.snapshot_id.is_some()),
         ("as-of-timestamp", options.as_of_timestamp.is_some()),
@@ -89,6 +132,7 @@ mod tests {
     use datafusion::prelude::SessionContext;
 
     use super::*;
+    use crate::error::DataSourceError;
     use crate::options::r#gen::{IcebergReadOptions, IcebergWriteOptions};
 
     fn option_list(items: &[(&str, &str)]) -> Vec<OptionLayer> {
@@ -156,8 +200,9 @@ mod tests {
                 (key, value),
             ]));
             let error = result
-                .err()
-                .map(|error| error.to_string())
+                .map(|options| check_snapshot_selection(&options))
+                .map(|checked| checked.err().map(|error| error.to_string()))
+                .unwrap_or_default()
                 .unwrap_or_default();
             assert!(
                 error.contains(&format!(
@@ -170,12 +215,7 @@ mod tests {
 
     #[test]
     fn row_affecting_read_options_are_rejected() {
-        for key in [
-            "start-timestamp",
-            "end-timestamp",
-            "scan-task-set-id",
-            "Start-Timestamp",
-        ] {
+        for key in ["scan-task-set-id", "Scan-Task-Set-Id"] {
             assert_eq!(
                 rejected_key(read(option_list(&[(key, "1")]))).as_deref(),
                 Some(key)

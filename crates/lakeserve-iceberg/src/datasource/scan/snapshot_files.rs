@@ -207,14 +207,18 @@ impl CachedManifest {
         cache.insert(self.key.clone(), files).await;
     }
 
-    /// The files that the snapshot which wrote the manifest added, read past the cache.
-    pub(super) async fn added_files(&self, store_ctx: &StoreContext) -> Result<ResolvedManifest> {
+    /// The files that the snapshot which wrote the manifest gave `status`, read past the cache.
+    pub(super) async fn files_with(
+        &self,
+        status: &'static ManifestStatus,
+        store_ctx: &StoreContext,
+    ) -> Result<ResolvedManifest> {
         resolve_manifest(
             store_ctx.clone(),
             self.entry.manifest_path.clone(),
             self.key.clone(),
             true,
-            &[ManifestStatus::Added],
+            std::slice::from_ref(status),
         )
         .await
     }

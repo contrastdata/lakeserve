@@ -389,6 +389,7 @@ mod tests {
                 data_sequence_number: 1,
                 deletes: MatchedDeletes::default(),
                 residual: vec![],
+                change: None,
             }
         };
         vec![(0..count).map(task).collect()]

@@ -458,13 +458,9 @@ impl PlanResolver<'_> {
                     Some(_) => return Err(table_sample_system_no_scan()),
                     None => table_source,
                 };
-                let table_source = match reads_lake_relation {
-                    true => TableColumns::from(table_source),
-                    false => {
-                        let data_source = data_source_registry.get_data_source(format)?;
-                        self.with_metadata_columns(data_source.as_ref(), table_source, state)?
-                    }
-                };
+                let data_source = data_source_registry.get_data_source(format)?;
+                let table_source =
+                    self.with_metadata_columns(data_source.as_ref(), table_source, state)?;
                 self.resolve_table_source_with_rename(
                     table_source,
                     table_reference,

@@ -50,8 +50,7 @@ use lakeserve_source::datasource::{
 };
 use lakeserve_source::lakeprocedure::LakeProcedureProvider;
 use lakeserve_source::lakerelation::{
-    LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
-    LakeTableSelection,
+    LakeRelation, LakeRelationProvider, LakeRelationResolution, LakeTableSelection,
 };
 use lakeserve_source::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
@@ -86,6 +85,7 @@ use crate::operations::statistics_file::{
     listed_column_groups, snapshot_statistics_file,
 };
 use crate::options::r#gen::{IcebergReadOptions, IcebergWriteOptions};
+use crate::options::{check_changes, check_snapshot_selection};
 use crate::physical_plan::action_schema::iceberg_action_schema;
 use crate::physical_plan::commit::commit_exec::replaced_table_error;
 use crate::physical_plan::commit::validation::{CommitValidation, ConflictFilter, IsolationLevel};
@@ -288,7 +288,7 @@ impl LakeRelationProvider for IcebergLakeSource {
         };
         LakeRelationResolution::Supported(LakeRelation::new(
             relation_type.name(),
-            LakeRelationAccess::MetadataRead,
+            relation_type.access(),
             relation_type.time_travel(),
         ))
     }
@@ -307,6 +307,12 @@ impl LakeRelationProvider for IcebergLakeSource {
                 ))
             })?;
         crate::scoped::reject_storage_option_layers(&info.options, "Iceberg metadata tables")?;
+        if relation_type == IcebergMetadataRelationType::Changes {
+            let (table, options) =
+                load_iceberg_read_table(ctx, info, IcebergReadPurpose::Changes).await?;
+            let scan = table.changes(&options, reads_string_views(ctx))?;
+            return Ok(Arc::new(IcebergTableSource::new(Arc::new(scan))));
+        }
         let read = resolve_iceberg_read(
             ctx,
             info,
@@ -1897,21 +1903,25 @@ async fn resolve_iceberg_scan(ctx: &dyn Session, mut info: SourceInfo) -> Result
         read.metadata_location,
     )
     .await?;
-    let string_views = ctx
-        .config()
-        .options()
-        .execution
-        .parquet
-        .schema_force_view_types;
     Ok(table
-        .cached_scan(&cache, &table.audited(read.options), string_views)?
+        .cached_scan(
+            &cache,
+            &table.audited(read.options),
+            reads_string_views(ctx),
+        )?
         .with_scoped_read(scoped))
+}
+
+fn reads_string_views(ctx: &dyn Session) -> bool {
+    (ctx.config().options().execution.parquet).schema_force_view_types
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum IcebergReadPurpose {
     DataScan,
     MetadataRelation,
+    /// What the snapshots of a table changed.
+    Changes,
 }
 
 pub(crate) async fn load_iceberg_read_table(
@@ -1982,7 +1992,7 @@ async fn resolve_iceberg_read(
     } = info;
 
     match read_purpose {
-        IcebergReadPurpose::DataScan => {
+        IcebergReadPurpose::DataScan | IcebergReadPurpose::Changes => {
             validate_iceberg_read_lakehouse_context(lakehouse_table.as_ref(), vended)?
         }
         IcebergReadPurpose::MetadataRelation => {
@@ -1993,6 +2003,10 @@ async fn resolve_iceberg_read(
     let metadata_location = metadata_location_from_options(&options);
     let catalog_managed_table = catalog_managed_iceberg_from_options(&options);
     let iceberg_options = IcebergReadOptions::resolve(ctx, options)?;
+    match read_purpose {
+        IcebergReadPurpose::Changes => check_changes(&iceberg_options)?,
+        _ => check_snapshot_selection(&iceberg_options)?,
+    }
     let metadata_location = resolve_iceberg_metadata_location(
         lakehouse_table.as_ref(),
         metadata_location,
@@ -2334,7 +2348,7 @@ mod tests {
         LakehouseAuthority, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
         TableLifecycle, VendedStorageCredentials,
     };
-    use lakeserve_source::lakerelation::LakeRelationTimeTravel;
+    use lakeserve_source::lakerelation::{LakeRelationAccess, LakeRelationTimeTravel};
 
     use super::*;
 

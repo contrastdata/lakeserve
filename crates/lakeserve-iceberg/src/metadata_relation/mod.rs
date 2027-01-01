@@ -841,6 +841,7 @@ mod tests {
             "all_entries",
             "position_deletes",
             "statistics",
+            "changes",
         ];
         assert_eq!(
             IcebergMetadataRelationType::ALL

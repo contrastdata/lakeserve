@@ -836,6 +836,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   scans do. A grouped count over an indexed text search no longer decodes its grouping column on
   every run. Columns with few distinct strings take as little as a sixteenth of the memory.
 
+- `<table>.changes` of Iceberg tables lists the rows that each snapshot inserted and deleted, with
+  `_change_type`, `_change_ordinal` and `_commit_snapshot_id`. The options `start-snapshot-id`,
+  `end-snapshot-id`, `start-timestamp` and `end-timestamp` choose the snapshots. See
+  [Changes](docs/iceberg.md#changes).
+
 - Queries over strings that repeat within a batch of rows work once on each string: `LIKE`,
   the functions with a regular expression, `length`, and `count(*)` grouped by one string column.
   The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.

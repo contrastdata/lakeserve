@@ -208,7 +208,7 @@
       parser: crate::options::parsers::parse_usize
 
 ### Iceberg Read Options Not Implemented ###
-# Changelog reads and scan task sets are rejected. Split planning, vectorization,
+# Scan task sets are rejected. Split planning, vectorization,
 # locality and aggregate pushdown only tune performance, and the streaming options apply only to
 # streaming reads; those are ignored.
 
@@ -239,26 +239,30 @@
       parser: crate::options::parsers::parse_optional_i64
 
 - key: start_timestamp
-  description: Start timestamp for changelog scans.
-  supported: false
-  reject: Lakeserve does not implement Iceberg changelog reads; read one snapshot with snapshot-id or as-of-timestamp
-  rust_type: "Option<String>"
+  description: Reads from a `changes` table only the changes after this time, in milliseconds since the epoch.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
   scopes: [read]
   origins:
     - type: option
       keys: [start-timestamp]
-      parser: crate::options::parsers::parse_optional_string
+      parser: crate::options::parsers::parse_optional_i64
 
 - key: end_timestamp
-  description: End timestamp for changelog scans.
-  supported: false
-  reject: Lakeserve does not implement Iceberg changelog reads; read one snapshot with snapshot-id or as-of-timestamp
-  rust_type: "Option<String>"
+  description: Reads from a `changes` table only the changes up to this time, in milliseconds since the epoch.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
   scopes: [read]
   origins:
     - type: option
       keys: [end-timestamp]
-      parser: crate::options::parsers::parse_optional_string
+      parser: crate::options::parsers::parse_optional_i64
 
 
 - key: split_size

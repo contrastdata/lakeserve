@@ -1,7 +1,7 @@
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{Result, internal_err};
-use lakeserve_source::lakerelation::LakeRelationTimeTravel;
+use lakeserve_source::lakerelation::{LakeRelationAccess, LakeRelationTimeTravel};
 
 use super::{
     entries, files, history, manifests, metadata_log_entries, partitions, position_deletes, refs,
@@ -52,6 +52,9 @@ pub(crate) enum IcebergMetadataRelationType {
     /// The statistics files of retained snapshots, and how stale those of the current one are:
     /// a table of Lakeserve's own.
     Statistics,
+    /// The rows that the snapshots of the current one's history inserted and deleted, each with
+    /// its snapshot: a scan of data files, which the relation's provider does not read.
+    Changes,
 }
 
 impl IcebergMetadataRelationType {
@@ -74,6 +77,7 @@ impl IcebergMetadataRelationType {
         Self::AllEntries,
         Self::PositionDeletes,
         Self::Statistics,
+        Self::Changes,
     ];
 
     pub(crate) fn parse(name: &str) -> Option<Self> {
@@ -102,6 +106,7 @@ impl IcebergMetadataRelationType {
             Self::AllEntries => "all_entries",
             Self::PositionDeletes => "position_deletes",
             Self::Statistics => "statistics",
+            Self::Changes => "changes",
         }
     }
 
@@ -137,7 +142,8 @@ impl IcebergMetadataRelationType {
             | Self::Manifests
             | Self::Partitions
             | Self::AllManifests
-            | Self::Statistics => return None,
+            | Self::Statistics
+            | Self::Changes => return None,
         };
         Some((ManifestScope { snapshots, content }, selection))
     }
@@ -145,6 +151,14 @@ impl IcebergMetadataRelationType {
     /// Whether the relation's rows are those of manifest entries.
     pub(crate) fn lists_entries(self) -> bool {
         self.entries(None).is_some()
+    }
+
+    /// What a read of the relation reads.
+    pub(crate) fn access(self) -> LakeRelationAccess {
+        match self {
+            Self::Changes => LakeRelationAccess::DataRead,
+            _ => LakeRelationAccess::MetadataRead,
+        }
     }
 
     /// Whether the relation can be read as of an earlier snapshot. As in Iceberg, those that list
@@ -156,7 +170,8 @@ impl IcebergMetadataRelationType {
             | Self::AllFiles
             | Self::AllManifests
             | Self::AllEntries
-            | Self::Statistics => LakeRelationTimeTravel::Unsupported,
+            | Self::Statistics
+            | Self::Changes => LakeRelationTimeTravel::Unsupported,
             Self::Entries
             | Self::Files
             | Self::DataFiles
@@ -189,6 +204,7 @@ impl IcebergMetadataRelationType {
             Self::Manifests => manifests::schema(),
             Self::AllManifests => manifests::all_schema(),
             Self::Statistics => statistics::schema(),
+            Self::Changes => return internal_err!("{} is a scan of data files", self.name()),
         })
     }
 
@@ -214,6 +230,7 @@ impl IcebergMetadataRelationType {
             }
             Self::Partitions => partitions::batch(table, cache, scope).await,
             Self::Statistics => statistics::batch(table.metadata()),
+            Self::Changes => internal_err!("{} is a scan of data files", self.name()),
             Self::Entries
             | Self::Files
             | Self::DataFiles

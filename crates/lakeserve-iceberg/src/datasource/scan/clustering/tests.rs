@@ -28,6 +28,7 @@ fn file(i: usize, lo: i64, hi: i64) -> serde_json::Result<IcebergFileScanTask> {
         data_sequence_number: 1,
         deletes: MatchedDeletes::default(),
         residual: vec![],
+        change: None,
     })
 }
 

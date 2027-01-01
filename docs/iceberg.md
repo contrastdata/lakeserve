@@ -12,7 +12,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 [Status](README.md#status).
 
 > **Unknown option keys are ignored** without a warning, as in Iceberg's Spark source.
-> Unimplemented options that would change a result, such as changelog reads, fail the statement.
+> Unimplemented options that would change a result fail the statement.
 > See [Rejected options](#rejected-options) and [Options without effect](#options-without-effect).
 > Table properties are never rejected. An unimplemented standard property is stored and has no
 > effect.
@@ -48,6 +48,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 | Isolation levels | Stable | `serializable` (default) or `snapshot`, per command with `write.delete.isolation-level`, `write.update.isolation-level` and `write.merge.isolation-level`. Appends never conflict. `INSERT OVERWRITE` and dynamic overwrites are checked only when the `isolation-level` write option is set. |
 | Table statistics (Puffin) | Experimental | `compute_table_stats` and `ANALYZE TABLE ... FOR COLUMNS` write theta sketches (`apache-datasketches-theta-v1`) with `ndv`, which planning reads. Also two [Lakeserve blob types](#lakeserve-extensions). No partition statistics. |
 | Metadata tables | Stable | `entries`, `files`, `data_files`, `delete_files`, `history`, `manifests`, `metadata_log_entries`, `partitions`, `position_deletes`, `refs`, `snapshots`, and `statistics` (Lakeserve's own), read as `<table>.<name>`. `all_entries`, `all_files`, `all_data_files`, `all_delete_files` and `all_manifests` cover every retained snapshot. The `row` column of `position_deletes` is always NULL. |
+| Change feed | Experimental | `<table>.changes`: the rows that each snapshot inserted and deleted. See [Changes](#changes). |
 | Metadata columns | Stable | `_file`, `_pos`, `_spec_id` and `_partition` of each row and, in format version 3, `_row_id` and `_last_updated_sequence_number`. A query reads them by name, as in `SELECT *, _file FROM t`; `*` leaves them out. Not in the conditions and assignments of `UPDATE`, `DELETE` and `MERGE`. `_deleted`, which also returns deleted rows, is not supported. |
 | Time travel on metadata tables | Experimental | `<table>.files VERSION AS OF ...` and the read options of [time travel](#time-travel). `history`, `metadata_log_entries`, `refs` and `snapshots` are the same as of any snapshot, as in Spark. The `all_` tables and `statistics` are rejected. |
 | ORC and Avro data files | Not implemented | Lakeserve writes Parquet only, whatever `write.format.default` says. Reading ORC or Avro data files fails. |
@@ -135,6 +136,25 @@ CALL system.publish_changes('events', 'load_17');
   applies these to the table at once.
 - `CREATE TABLE ... AS SELECT` of a table that sets `write.wap.enabled=true` fails while one of the
   settings is set. Create the table first.
+
+### Changes
+
+`<table>.changes` has a row for each row that a snapshot of the table's history inserted or deleted:
+
+```sql
+SELECT id, _change_type, _commit_snapshot_id FROM events.changes ORDER BY _change_ordinal;
+```
+
+Beside the columns that the table has now, it has `_change_type` (`INSERT` or `DELETE`),
+`_change_ordinal` (the place of the snapshot among those read, from 0) and `_commit_snapshot_id`.
+
+- The read options `start-snapshot-id` (exclusive) and `end-snapshot-id`, or `start-timestamp`
+  (exclusive) and `end-timestamp` in epoch milliseconds, choose the snapshots:
+  `spark.read.option("start-snapshot-id", id).table("db.events.changes")`.
+- An update is a `DELETE` and an `INSERT`. Copy-on-write rewrites whole files, so the rows that it
+  only copies appear as both too, as in Spark.
+- Snapshots that only rewrite files, such as those of `rewrite_data_files`, change no row.
+- Tables whose snapshots have delete files (`merge-on-read`) fail with an error, as in Spark.
 
 ### Storage credentials
 
@@ -856,6 +876,7 @@ Option names are case-insensitive.
 | `as-of-timestamp` | unset | The same, in epoch milliseconds, as in Iceberg. Not allowed with `snapshot-id`, a branch or tag, or `timestampAsOf`. | Experimental |
 | `start-snapshot-id` | unset | An incremental read: only the rows that `append` snapshots after this one added, as they were added. Rows deleted or overwritten later are read too; what an `overwrite` or `delete` snapshot wrote is not. Ends at the current snapshot, or at the head of `branch`. The start must be an ancestor of the end. | Experimental |
 | `end-snapshot-id` | unset | The last snapshot of an incremental read. | Experimental |
+| `start-timestamp`, `end-timestamp` | unset | Only for [`<table>.changes`](#changes): the changes of snapshots after the one time, up to the other, in epoch milliseconds. | Experimental |
 | `metadata_as_data_read` (`metadataAsDataRead`; table property `option.metadata_as_data_read`) | `false` | No effect. Scans list their snapshot's files in the plan, and read them as they are listed when they are not cached (see `iceberg.stream_files`). Accepted so that reads and tables that set it keep working. | Not implemented |
 | storage options (`s3.*`, `gcs.*`, `adls.*`) | unset | Credentials of the read. See [Storage credentials](#storage-credentials). | Experimental |
 
@@ -885,7 +906,6 @@ Ignoring these would change a result, so a read or write that sets one fails at 
 
 | Option | Scope | Iceberg meaning | Status |
 |---|---|---|---|
-| `start-timestamp`, `end-timestamp` | read | Changelog reads between two times. | Not implemented |
 | `scan-task-set-id` | read | Reads a scan task set that a Spark procedure planned. | Not implemented |
 | `snapshot-property.<key>` | write | Custom snapshot summary properties. | Not implemented |
 | `rewritten-file-scan-task-set-id` | write | Files that a rewrite replaces. | Not implemented |

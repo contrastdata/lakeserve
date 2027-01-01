@@ -87,6 +87,7 @@ use crate::utils::conversions::{primitive_to_scalar_default, to_scalar};
 use crate::utils::{external_error, get_object_store_from_session, parse_table_uri};
 
 pub(crate) mod answered;
+pub(crate) mod changes;
 pub(crate) mod clustering;
 mod column_groups;
 mod delete_manifests;
@@ -106,6 +107,7 @@ pub(crate) mod snapshot_files;
 mod statistics;
 mod value_index;
 
+use changes::Changes;
 use column_groups::snapshot_column_groups;
 use equality::{FirstFile, LateScan};
 pub(crate) use frequencies::FrequentItems;
@@ -193,9 +195,9 @@ pub struct IcebergScan {
     index_config: Option<crate::equality_index::IndexConfig>,
     /// `TABLESAMPLE SYSTEM`: the data files the scan reads, with their deletes.
     file_sample: Option<FileSample>,
-    /// An incremental read: the snapshots whose added files are all that the scan reads, without
-    /// the deletes of any, though later snapshots up to the scan's own may have removed them.
-    appends: Option<Arc<[Snapshot]>>,
+    /// A read of the files that snapshots changed, rather than of those that the table has after
+    /// one.
+    changes: Option<Changes>,
     /// The first rows in an order that a top-N above the scan keeps, which only some files may
     /// hold.
     top_n: Option<TopNFiles>,
@@ -232,15 +234,15 @@ impl IcebergScan {
         self
     }
 
-    /// The scan reading only the files that `appends`, if given, added.
-    pub(crate) fn with_appends(mut self, appends: Option<Arc<[Snapshot]>>) -> Self {
-        self.appends = appends;
+    /// The scan reading only the files that `changes`, if given, has.
+    pub(crate) fn with_changes(mut self, changes: Option<Changes>) -> Self {
+        self.changes = changes;
         self
     }
 
     /// Whether the scan reads all files of its snapshot, as far as its filters need them.
     fn reads_snapshot(&self) -> bool {
-        self.file_sample.is_none() && self.appends.is_none()
+        self.file_sample.is_none() && self.changes.is_none()
     }
 
     /// The scan reading only the files that may hold the first rows of `top_n`, which a top-N
@@ -393,7 +395,7 @@ impl IcebergScan {
             bloom_workload_table: None,
             index_config: None,
             file_sample: None,
-            appends: None,
+            changes: None,
             top_n: None,
             unanswered: None,
             streamed: None,
@@ -455,7 +457,7 @@ impl IcebergScan {
             bloom_workload_table: None,
             index_config: None,
             file_sample: None,
-            appends: None,
+            changes: None,
             top_n: None,
             unanswered: None,
             streamed: None,

@@ -28,8 +28,20 @@ const SPEC_ID: &str = "__lakeserve_iceberg_spec_id";
 const PARTITION: &str = "__lakeserve_iceberg_partition";
 const FIRST_ROW_ID: &str = "__lakeserve_iceberg_first_row_id";
 const DATA_SEQUENCE_NUMBER: &str = "__lakeserve_iceberg_data_sequence_number";
+const CHANGE_TYPE: &str = "__lakeserve_iceberg_change_type";
+const CHANGE_ORDINAL: &str = "__lakeserve_iceberg_change_ordinal";
+const COMMIT_SNAPSHOT_ID: &str = "__lakeserve_iceberg_commit_snapshot_id";
 
-const FILE_CONSTANTS: [&str; 5] = [FILE, SPEC_ID, PARTITION, FIRST_ROW_ID, DATA_SEQUENCE_NUMBER];
+const FILE_CONSTANTS: [&str; 8] = [
+    FILE,
+    SPEC_ID,
+    PARTITION,
+    FIRST_ROW_ID,
+    DATA_SEQUENCE_NUMBER,
+    CHANGE_TYPE,
+    CHANGE_ORDINAL,
+    COMMIT_SNAPSHOT_ID,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MetadataColumn {
@@ -39,16 +51,27 @@ pub(super) enum MetadataColumn {
     Partition,
     RowId,
     LastUpdatedSequenceNumber,
+    ChangeType,
+    ChangeOrdinal,
+    CommitSnapshotId,
 }
 
 impl MetadataColumn {
-    const ALL: [Self; 6] = [
+    /// Those that a query of a table names.
+    const OF_TABLES: [Self; 6] = [
         Self::File,
         Self::Position,
         Self::SpecId,
         Self::Partition,
         Self::RowId,
         Self::LastUpdatedSequenceNumber,
+    ];
+
+    /// Those of a read of changes, which are among its columns without being named.
+    const OF_CHANGES: [Self; 3] = [
+        Self::ChangeType,
+        Self::ChangeOrdinal,
+        Self::CommitSnapshotId,
     ];
 
     /// The name that Iceberg reserves for the column.
@@ -60,6 +83,9 @@ impl MetadataColumn {
             Self::Partition => "_partition",
             Self::RowId => ROW_ID_COLUMN,
             Self::LastUpdatedSequenceNumber => LAST_UPDATED_SEQUENCE_COLUMN,
+            Self::ChangeType => "_change_type",
+            Self::ChangeOrdinal => "_change_ordinal",
+            Self::CommitSnapshotId => "_commit_snapshot_id",
         }
     }
 
@@ -80,6 +106,9 @@ impl MetadataColumn {
             Self::Position => &[],
             Self::RowId => &[FIRST_ROW_ID],
             Self::LastUpdatedSequenceNumber => &[FIRST_ROW_ID, DATA_SEQUENCE_NUMBER],
+            Self::ChangeType => &[CHANGE_TYPE],
+            Self::ChangeOrdinal => &[CHANGE_ORDINAL],
+            Self::CommitSnapshotId => &[COMMIT_SNAPSHOT_ID],
         }
     }
 
@@ -100,16 +129,35 @@ impl IcebergScan {
     /// The scan with those of the table's metadata columns that `names`, in lower case, has, after
     /// its own columns. A column of the table's own hides the metadata column of its name.
     pub(crate) fn with_metadata_columns(mut self, names: &HashSet<String>) -> Result<Self> {
-        let columns = (MetadataColumn::ALL.into_iter())
+        let columns = (MetadataColumn::OF_TABLES.into_iter())
             .filter(|column| names.contains(column.name()))
             .filter(|column| column.exists_in(self.format_version))
             .filter(|column| {
                 !(self.arrow_schema.fields().iter())
                     .any(|field| field.name().eq_ignore_ascii_case(column.name()))
             })
-            .collect::<Vec<_>>();
+            .filter(|column| !self.metadata_columns.contains(column))
+            .collect();
+        self.add_metadata_columns(columns)?;
+        Ok(self)
+    }
+
+    /// The scan of `changes`, with the columns that say what happened to each row.
+    pub(crate) fn of_changes(self, changes: Changes) -> Result<Self> {
+        let mut scan = self.with_changes(Some(changes));
+        for column in MetadataColumn::OF_CHANGES {
+            let name = column.name();
+            if scan.arrow_schema.field_with_name(name).is_ok() {
+                return plan_err!("the changes of a table with a column {name} cannot be read");
+            }
+        }
+        scan.add_metadata_columns(MetadataColumn::OF_CHANGES.to_vec())?;
+        Ok(scan)
+    }
+
+    fn add_metadata_columns(&mut self, columns: Vec<MetadataColumn>) -> Result<()> {
         if columns.is_empty() {
-            return Ok(self);
+            return Ok(());
         }
         let mut fields = self.output_schema.fields().to_vec();
         for column in &columns {
@@ -118,6 +166,9 @@ impl IcebergScan {
                 MetadataColumn::Position => (DataType::Int64, false),
                 MetadataColumn::SpecId => (DataType::Int32, false),
                 MetadataColumn::Partition => (self.partition_type()?.1, true),
+                MetadataColumn::ChangeType => (DataType::Utf8, false),
+                MetadataColumn::ChangeOrdinal => (DataType::Int32, false),
+                MetadataColumn::CommitSnapshotId => (DataType::Int64, false),
                 MetadataColumn::RowId | MetadataColumn::LastUpdatedSequenceNumber => {
                     (DataType::Int64, true)
                 }
@@ -126,8 +177,8 @@ impl IcebergScan {
         }
         let metadata = self.output_schema.metadata().clone();
         self.output_schema = Arc::new(ArrowSchema::new_with_metadata(fields, metadata));
-        self.metadata_columns = columns;
-        Ok(self)
+        self.metadata_columns.extend(columns);
+        Ok(())
     }
 
     /// The fields of every partition spec of the table, as the `partition` column of `.files`.
@@ -194,7 +245,9 @@ impl IcebergScan {
                     FILE => (DataType::Utf8, false),
                     SPEC_ID => (DataType::Int32, false),
                     PARTITION => (partition_type.clone(), true),
-                    DATA_SEQUENCE_NUMBER => (DataType::Int64, false),
+                    DATA_SEQUENCE_NUMBER | COMMIT_SNAPSHOT_ID => (DataType::Int64, false),
+                    CHANGE_TYPE => (DataType::Utf8, false),
+                    CHANGE_ORDINAL => (DataType::Int32, false),
                     _ => (DataType::Int64, true),
                 };
                 Arc::new(Field::new(*name, data_type, nullable))
@@ -234,7 +287,14 @@ impl IcebergScan {
                     PARTITION => partition_value(&self.partition_specs, data, &partition),
                     FIRST_ROW_ID => Ok(ScalarValue::Int64(data.first_row_id)),
                     DATA_SEQUENCE_NUMBER => Ok(ScalarValue::Int64(Some(task.data_sequence_number))),
-                    other => internal_err!("no constant {other} of an Iceberg file"),
+                    other => match (other, &task.change) {
+                        (CHANGE_TYPE, Some(change)) => Ok(ScalarValue::from(change.kind())),
+                        (CHANGE_ORDINAL, Some(change)) => Ok(ScalarValue::from(change.ordinal)),
+                        (COMMIT_SNAPSHOT_ID, Some(change)) => {
+                            Ok(ScalarValue::from(change.snapshot_id))
+                        }
+                        _ => internal_err!("no constant {other} of an Iceberg file"),
+                    },
                 })
                 .collect::<Result<_>>()?;
             if let Some(statistics) = file.statistics.take() {
@@ -295,6 +355,9 @@ impl IcebergScan {
                         MetadataColumn::File => column(FILE)?,
                         MetadataColumn::SpecId => column(SPEC_ID)?,
                         MetadataColumn::Partition => column(PARTITION)?,
+                        MetadataColumn::ChangeType => column(CHANGE_TYPE)?,
+                        MetadataColumn::ChangeOrdinal => column(CHANGE_ORDINAL)?,
+                        MetadataColumn::CommitSnapshotId => column(COMMIT_SNAPSHOT_ID)?,
                         MetadataColumn::Position => column(position.name())?,
                         MetadataColumn::RowId => lineage(
                             column(FIRST_ROW_ID)?,

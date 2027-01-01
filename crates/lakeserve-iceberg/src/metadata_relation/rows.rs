@@ -84,7 +84,7 @@ impl<'a> ManifestRows<'a> {
                 Self::PositionDeletes(PositionDeletesProjection::try_new(metadata, schema)?)
             }
             History | MetadataLogEntries | Snapshots | Refs | Manifests | Partitions
-            | AllManifests | Statistics => {
+            | AllManifests | Statistics | Changes => {
                 return internal_err!("{} does not list manifest entries", relation.name());
             }
         })

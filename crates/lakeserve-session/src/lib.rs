@@ -76,6 +76,7 @@ mod tests {
     mod generators_over_aggregates;
     mod grouping_sets;
     mod hexadecimal_numbers;
+    mod iceberg_changes;
     mod incremental_reads;
 
     mod having_conditions;
