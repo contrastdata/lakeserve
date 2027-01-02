@@ -170,11 +170,11 @@ tonic-reflection = "0.14.6"
 tonic-health = "0.14.6"
 tonic-types = "0.14.6"
 # The `prost` version must match the one used in `tonic` (replace `RELEASE` with the release we are using):
-#   https://github.com/hyperium/tonic/blob/vRELEASE/tonic/Cargo.toml
+#   https://github.com/grpc/grpc-rust/blob/vRELEASE/tonic/Cargo.toml
 prost-build = "0.14"
 prost = { version = "0.14", features = ["no-recursion-limit"] }
 # The `axum` version must match the one used in `tonic` (replace `RELEASE` with the release we are using):
-#   https://github.com/hyperium/tonic/blob/vRELEASE/tonic/Cargo.toml
+#   https://github.com/grpc/grpc-rust/blob/vRELEASE/tonic/Cargo.toml
 axum = "0.8.9"
 datafusion = { version = "56.0.0", default-features = false, features = [
     "nested_expressions",
